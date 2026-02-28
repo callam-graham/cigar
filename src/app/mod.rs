@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use anyhow::Result;
 use crossterm::event::{
-    self, Event, KeyCode, KeyEvent, KeyModifiers, KeyboardEnhancementFlags,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    self, Event, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -19,8 +19,18 @@ use ratatui::backend::CrosstermBackend;
 use regex::RegexBuilder;
 use ropey::Rope;
 
+use crate::editor::{Buffer, EditorState};
 use crate::lsp::{CompletionItemData, DiagnosticItem, LspManager};
 use crate::syntax::SyntaxEngine;
+use crate::theme::{Theme, THEMES, default_theme, find_theme};
+
+mod editor_input;
+mod helpers;
+
+use self::helpers::{
+    command_candidates, detect_git_branch, fuzzy_match_score, generate_hints, language_id_for_path,
+    line_col_to_char, normalize_path,
+};
 
 const POLL_MS: u64 = 100;
 const MAX_CANDIDATES: usize = 200;
@@ -38,6 +48,7 @@ pub enum MinibufferMode {
     BufferPicker,
     GotoLine,
     MarkPicker,
+    ThemePicker,
     FindFile,
     ConfirmCreateFile,
     Ripgrep,
@@ -56,6 +67,7 @@ pub enum CommandId {
     ConsultMark,
     ConsultFind,
     ConsultRipgrep,
+    SetTheme,
     JumpWord,
     FindFile,
     OpenFile,
@@ -109,6 +121,11 @@ const COMMANDS: &[CommandSpec] = &[
         id: CommandId::ConsultRipgrep,
         name: "consult-ripgrep",
         annotation: "Project text search",
+    },
+    CommandSpec {
+        id: CommandId::SetTheme,
+        name: "set-theme",
+        annotation: "Switch UI/syntax theme",
     },
     CommandSpec {
         id: CommandId::JumpWord,
@@ -183,326 +200,6 @@ const COMMANDS: &[CommandSpec] = &[
 ];
 
 #[derive(Clone, Debug)]
-struct BufferSnapshot {
-    text: String,
-    cursor: usize,
-}
-
-#[derive(Clone, Debug)]
-pub struct Buffer {
-    pub id: usize,
-    pub name: String,
-    pub path: Option<PathBuf>,
-    pub text: Rope,
-    pub cursor: usize,
-    pub mark_ring: Vec<usize>,
-    pub dirty: bool,
-    pub lsp_version: i32,
-    undo_stack: Vec<BufferSnapshot>,
-    redo_stack: Vec<BufferSnapshot>,
-}
-
-impl Buffer {
-    pub fn scratch(id: usize) -> Self {
-        Self {
-            id,
-            name: "*scratch*".to_string(),
-            path: None,
-            text: Rope::from_str("Welcome to Cigar.\n\nAlt+X or F4 opens the command minibuffer.\n"),
-            cursor: 0,
-            mark_ring: Vec::new(),
-            dirty: false,
-            lsp_version: 1,
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
-        }
-    }
-
-    pub fn from_path(id: usize, path: PathBuf) -> Result<Self> {
-        let content = fs::read_to_string(&path)?;
-        let name = path
-            .file_name()
-            .and_then(|v| v.to_str())
-            .unwrap_or("*buffer*")
-            .to_string();
-        Ok(Self {
-            id,
-            name,
-            path: Some(path),
-            text: Rope::from_str(&content),
-            cursor: 0,
-            mark_ring: Vec::new(),
-            dirty: false,
-            lsp_version: 1,
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
-        })
-    }
-
-    pub fn empty_for_path(id: usize, path: PathBuf) -> Self {
-        let name = path
-            .file_name()
-            .and_then(|v| v.to_str())
-            .unwrap_or("*buffer*")
-            .to_string();
-        Self {
-            id,
-            name,
-            path: Some(path),
-            text: Rope::new(),
-            cursor: 0,
-            mark_ring: Vec::new(),
-            dirty: false,
-            lsp_version: 1,
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
-        }
-    }
-
-    pub fn display_name(&self) -> String {
-        if self.dirty {
-            format!("{}*", self.name)
-        } else {
-            self.name.clone()
-        }
-    }
-
-    pub fn len_chars(&self) -> usize {
-        self.text.len_chars()
-    }
-
-    pub fn line_count(&self) -> usize {
-        self.text.len_lines().max(1)
-    }
-
-    pub fn insert_char(&mut self, ch: char) {
-        self.record_undo_snapshot();
-        self.text.insert_char(self.cursor, ch);
-        self.cursor += 1;
-        self.dirty = true;
-    }
-
-    pub fn insert_str(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        self.record_undo_snapshot();
-        self.text.insert(self.cursor, text);
-        self.cursor += text.chars().count();
-        self.dirty = true;
-    }
-
-    pub fn backspace(&mut self) {
-        if self.cursor > 0 {
-            self.record_undo_snapshot();
-            let start = self.cursor - 1;
-            self.text.remove(start..self.cursor);
-            self.cursor = start;
-            self.dirty = true;
-        }
-    }
-
-    pub fn delete_range(&mut self, start: usize, end: usize) {
-        if start >= end || end > self.len_chars() {
-            return;
-        }
-        self.record_undo_snapshot();
-        self.text.remove(start..end);
-        self.cursor = start;
-        self.dirty = true;
-    }
-
-    pub fn replace_range(&mut self, start: usize, end: usize, insert: &str) {
-        if start > end || end > self.len_chars() {
-            return;
-        }
-        self.record_undo_snapshot();
-        self.text.remove(start..end);
-        self.text.insert(start, insert);
-        self.cursor = start + insert.chars().count();
-        self.dirty = true;
-    }
-
-    pub fn text_range(&self, start: usize, end: usize) -> String {
-        if start >= end || end > self.len_chars() {
-            return String::new();
-        }
-        self.text.slice(start..end).to_string()
-    }
-
-    pub fn undo(&mut self) -> bool {
-        let Some(snapshot) = self.undo_stack.pop() else {
-            return false;
-        };
-        self.redo_stack.push(BufferSnapshot {
-            text: self.text.to_string(),
-            cursor: self.cursor,
-        });
-        self.text = Rope::from_str(&snapshot.text);
-        self.cursor = snapshot.cursor.min(self.text.len_chars());
-        self.dirty = true;
-        true
-    }
-
-    pub fn redo(&mut self) -> bool {
-        let Some(snapshot) = self.redo_stack.pop() else {
-            return false;
-        };
-        self.undo_stack.push(BufferSnapshot {
-            text: self.text.to_string(),
-            cursor: self.cursor,
-        });
-        self.text = Rope::from_str(&snapshot.text);
-        self.cursor = snapshot.cursor.min(self.text.len_chars());
-        self.dirty = true;
-        true
-    }
-
-    fn record_undo_snapshot(&mut self) {
-        self.undo_stack.push(BufferSnapshot {
-            text: self.text.to_string(),
-            cursor: self.cursor,
-        });
-        self.redo_stack.clear();
-    }
-
-    pub fn line_col(&self) -> (usize, usize) {
-        if self.len_chars() == 0 {
-            return (0, 0);
-        }
-        let len = self.len_chars();
-        let cursor = self.cursor.min(len);
-        if cursor == len {
-            let line = self.text.len_lines().saturating_sub(1);
-            let start = self.text.line_to_char(line);
-            let end = self.text.line_to_char(line + 1);
-            let mut max_col = end.saturating_sub(start);
-            if end > start && self.text.char(end.saturating_sub(1)) == '\n' {
-                max_col = max_col.saturating_sub(1);
-            }
-            return (line, max_col);
-        }
-
-        let line = self.text.char_to_line(cursor);
-        let col = cursor.saturating_sub(self.text.line_to_char(line));
-        (line, col)
-    }
-
-    pub fn set_cursor_line_col(&mut self, line: usize, col: usize) {
-        let line = line.min(self.text.len_lines().saturating_sub(1));
-        let start = self.text.line_to_char(line);
-        let end = self.text.line_to_char(line + 1);
-        let mut max_col = end.saturating_sub(start);
-        if end > start && self.text.char(end.saturating_sub(1)) == '\n' {
-            max_col = max_col.saturating_sub(1);
-        }
-        self.cursor = start + col.min(max_col);
-    }
-
-    pub fn move_left(&mut self) {
-        self.cursor = self.cursor.saturating_sub(1);
-    }
-
-    pub fn move_right(&mut self) {
-        self.cursor = (self.cursor + 1).min(self.len_chars().saturating_sub(1));
-    }
-
-    pub fn move_line_start(&mut self) {
-        let (line, _) = self.line_col();
-        self.cursor = self.text.line_to_char(line);
-    }
-
-    pub fn move_line_end(&mut self) {
-        let (line, _) = self.line_col();
-        let start = self.text.line_to_char(line);
-        let end = self.text.line_to_char(line + 1);
-        let mut pos = end.saturating_sub(1).max(start);
-        if end > start && self.text.char(end.saturating_sub(1)) == '\n' {
-            pos = end.saturating_sub(2).max(start);
-        }
-        self.cursor = pos;
-    }
-
-    pub fn move_word_left(&mut self) {
-        if self.cursor == 0 {
-            return;
-        }
-
-        let mut idx = self.cursor.saturating_sub(1);
-        while idx > 0 && !is_word_char(self.text.char(idx)) {
-            idx = idx.saturating_sub(1);
-        }
-        while idx > 0 && is_word_char(self.text.char(idx.saturating_sub(1))) {
-            idx = idx.saturating_sub(1);
-        }
-        self.cursor = idx;
-    }
-
-    pub fn move_word_right(&mut self) {
-        let len = self.len_chars();
-        if self.cursor >= len.saturating_sub(1) {
-            self.cursor = len.saturating_sub(1);
-            return;
-        }
-
-        let mut idx = self.cursor;
-        if is_word_char(self.text.char(idx)) {
-            while idx < len && is_word_char(self.text.char(idx)) {
-                idx += 1;
-            }
-        }
-        while idx < len && !is_word_char(self.text.char(idx)) {
-            idx += 1;
-        }
-        self.cursor = idx.min(len.saturating_sub(1));
-    }
-}
-
-#[derive(Debug)]
-pub struct EditorState {
-    pub buffers: Vec<Buffer>,
-    pub current_buffer: usize,
-    next_id: usize,
-}
-
-impl EditorState {
-    pub fn new() -> Self {
-        Self {
-            buffers: vec![Buffer::scratch(0)],
-            current_buffer: 0,
-            next_id: 1,
-        }
-    }
-
-    pub fn current(&self) -> &Buffer {
-        &self.buffers[self.current_buffer]
-    }
-
-    pub fn current_mut(&mut self) -> &mut Buffer {
-        &mut self.buffers[self.current_buffer]
-    }
-
-    pub fn alloc_id(&mut self) -> usize {
-        let id = self.next_id;
-        self.next_id += 1;
-        id
-    }
-
-    pub fn find_buffer_by_path(&self, path: &Path) -> Option<usize> {
-        self.buffers
-            .iter()
-            .enumerate()
-            .find(|(_, buffer)| buffer.path.as_deref() == Some(path))
-            .map(|(idx, _)| idx)
-    }
-
-    pub fn add_buffer(&mut self, buffer: Buffer) -> usize {
-        self.buffers.push(buffer);
-        self.buffers.len() - 1
-    }
-}
-
-#[derive(Clone, Debug)]
 pub enum CandidateAction {
     Command(CommandId),
     Buffer(usize),
@@ -510,6 +207,7 @@ pub enum CandidateAction {
     GotoLine(usize),
     File(PathBuf),
     Ripgrep { path: PathBuf, line: usize, col: usize },
+    Theme(String),
     Completion(CompletionItemData),
 }
 
@@ -562,18 +260,19 @@ pub struct App {
     pub diagnostics_panel: bool,
     pub status: String,
     pub syntax: SyntaxEngine,
+    pub theme: Theme,
     running: bool,
     clipboard: String,
-    preferred_col: Option<usize>,
     pub root_dir: PathBuf,
     git_branch: Option<String>,
     pub lsp: LspManager,
     lsp_completion_cache: Vec<Candidate>,
     pub viewport_top: usize,
     pub viewport_rows: usize,
-    selection_anchor: Option<usize>,
     leader_pending: bool,
     preview_origin: Option<(usize, usize)>,
+    theme_preview_origin: Option<&'static str>,
+    find_preview_buffer_id: Option<usize>,
     pending_create_path: Option<PathBuf>,
 }
 
@@ -581,6 +280,7 @@ impl App {
     pub fn new() -> Result<Self> {
         let root_dir = std::env::current_dir()?;
         let git_branch = detect_git_branch(&root_dir);
+        let theme = default_theme();
         Ok(Self {
             editor: EditorState::new(),
             focus: Focus::Editor,
@@ -589,19 +289,20 @@ impl App {
             hover_overlay: None,
             diagnostics_panel: false,
             status: "Ready".to_string(),
-            syntax: SyntaxEngine::new(),
+            syntax: SyntaxEngine::new(theme),
+            theme,
             running: true,
             clipboard: String::new(),
-            preferred_col: None,
             root_dir,
             git_branch,
             lsp: LspManager::default(),
             lsp_completion_cache: Vec::new(),
             viewport_top: 0,
             viewport_rows: 1,
-            selection_anchor: None,
             leader_pending: false,
             preview_origin: None,
+            theme_preview_origin: None,
+            find_preview_buffer_id: None,
             pending_create_path: None,
         })
     }
@@ -624,272 +325,6 @@ impl App {
             }
         }
         Ok(())
-    }
-
-    fn handle_key(&mut self, key: KeyEvent) {
-        match self.focus {
-            Focus::Editor => self.handle_editor_key(key),
-            Focus::Minibuffer(mode) => self.handle_minibuffer_key(key, mode),
-        }
-    }
-
-    fn handle_editor_key(&mut self, key: KeyEvent) {
-        if self.leader_pending {
-            self.leader_pending = false;
-            self.handle_leader_key(key);
-            return;
-        }
-
-        if key.code == KeyCode::Char('c')
-            && key.modifiers.contains(KeyModifiers::CONTROL)
-            && key.modifiers.contains(KeyModifiers::ALT)
-        {
-            self.leader_pending = true;
-            self.status = "Leader active: Ctrl+Alt+C buffer, f find, r ripgrep".to_string();
-            return;
-        }
-
-        if key.code == KeyCode::Esc {
-            if self.hover_overlay.take().is_some() {
-                self.status = "Hover closed".to_string();
-                return;
-            }
-            if self.diagnostics_panel {
-                self.diagnostics_panel = false;
-                self.status = "Diagnostics panel closed".to_string();
-                return;
-            }
-        }
-        let selecting = key.modifiers.contains(KeyModifiers::SHIFT);
-        match (key.code, key.modifiers) {
-            (KeyCode::Char('q'), KeyModifiers::CONTROL) => self.running = false,
-            (KeyCode::Char('x'), m)
-                if m.contains(KeyModifiers::ALT) && !m.contains(KeyModifiers::CONTROL) =>
-            {
-                self.clear_selection();
-                self.open_command_prompt("M-x ".to_string())
-            }
-            (KeyCode::Char('s'), KeyModifiers::CONTROL) => {
-                let _ = self.save_current_buffer();
-            }
-            (KeyCode::Char('x'), KeyModifiers::CONTROL) => {
-                self.cut_selection();
-            }
-            (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
-                self.copy_selection();
-            }
-            (KeyCode::Char('v'), KeyModifiers::CONTROL) => {
-                self.paste_clipboard();
-            }
-            (KeyCode::Char(ch), m)
-                if m.contains(KeyModifiers::CONTROL)
-                    && m.contains(KeyModifiers::SHIFT)
-                    && ch.eq_ignore_ascii_case(&'z') =>
-            {
-                self.redo_edit();
-            }
-            (KeyCode::Char('z'), KeyModifiers::CONTROL) => {
-                self.undo_edit();
-            }
-            (KeyCode::F(4), _) => {
-                self.clear_selection();
-                self.open_command_prompt("F4 ".to_string())
-            }
-            (KeyCode::Char('.'), m) if m.contains(KeyModifiers::ALT) => {
-                self.clear_selection();
-                self.lsp_goto_definition();
-            }
-            (KeyCode::Char('/'), m) if m.contains(KeyModifiers::ALT) => {
-                self.clear_selection();
-                self.lsp_complete();
-            }
-            (KeyCode::Char('k'), m) if m.contains(KeyModifiers::ALT) => {
-                self.clear_selection();
-                self.lsp_hover();
-            }
-            (KeyCode::Char('n'), m) if m.contains(KeyModifiers::ALT) => {
-                self.clear_selection();
-                self.lsp_diag_jump(true);
-            }
-            (KeyCode::Char('p'), m) if m.contains(KeyModifiers::ALT) => {
-                self.clear_selection();
-                self.lsp_diag_jump(false);
-            }
-            (KeyCode::Char(';'), m) if m.contains(KeyModifiers::ALT) => {
-                self.clear_selection();
-                self.open_jump_char_prompt();
-            }
-            (KeyCode::Char('f'), KeyModifiers::CONTROL) => {
-                self.clear_selection();
-                self.open_goto_line_prompt();
-            }
-            (KeyCode::Char('d'), m)
-                if m.contains(KeyModifiers::CONTROL) && m.contains(KeyModifiers::ALT) =>
-            {
-                self.clear_selection();
-                self.open_mark_picker();
-            }
-            (KeyCode::Char(' '), KeyModifiers::CONTROL) => {
-                self.push_mark_current();
-                self.status = "Mark pushed".to_string();
-            }
-            (KeyCode::Left, m) if m.contains(KeyModifiers::CONTROL) => {
-                self.move_with_selection(selecting, |buffer| buffer.move_word_left());
-            }
-            (KeyCode::Right, m) if m.contains(KeyModifiers::CONTROL) => {
-                self.move_with_selection(selecting, |buffer| buffer.move_word_right());
-            }
-            (KeyCode::Left, _) => {
-                self.move_with_selection(selecting, |buffer| buffer.move_left());
-            }
-            (KeyCode::Right, _) => {
-                self.move_with_selection(selecting, |buffer| buffer.move_right());
-            }
-            (KeyCode::Up, _) => self.move_vertical(-1, selecting),
-            (KeyCode::Down, _) => self.move_vertical(1, selecting),
-            (KeyCode::PageUp, _) => self.move_vertical(-(self.viewport_rows as isize), selecting),
-            (KeyCode::PageDown, _) => self.move_vertical(self.viewport_rows as isize, selecting),
-            (KeyCode::Home, _) => {
-                self.move_with_selection(selecting, |buffer| buffer.move_line_start());
-            }
-            (KeyCode::End, _) => {
-                self.move_with_selection(selecting, |buffer| buffer.move_line_end());
-            }
-            (KeyCode::Backspace, _) => {
-                if !self.delete_selection_if_any() {
-                    self.editor.current_mut().backspace();
-                }
-                self.on_current_buffer_changed();
-                self.clear_selection();
-                self.preferred_col = None;
-                self.ensure_cursor_visible();
-            }
-            (KeyCode::Enter, _) => {
-                self.delete_selection_if_any();
-                self.editor.current_mut().insert_char('\n');
-                self.on_current_buffer_changed();
-                self.clear_selection();
-                self.preferred_col = None;
-                self.ensure_cursor_visible();
-            }
-            (KeyCode::Char(ch), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
-                self.delete_selection_if_any();
-                self.editor.current_mut().insert_char(ch);
-                self.on_current_buffer_changed();
-                self.clear_selection();
-                self.preferred_col = None;
-                self.ensure_cursor_visible();
-            }
-            _ => {}
-        }
-    }
-
-    fn handle_leader_key(&mut self, key: KeyEvent) {
-        match (key.code, key.modifiers) {
-            (KeyCode::Char('c'), m)
-                if m.contains(KeyModifiers::CONTROL) && m.contains(KeyModifiers::ALT) =>
-            {
-                self.clear_selection();
-                self.open_buffer_picker();
-            }
-            (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'f') => {
-                self.clear_selection();
-                self.open_find_file_picker();
-            }
-            (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'r') => {
-                self.clear_selection();
-                self.open_ripgrep_picker();
-            }
-            (KeyCode::PageUp, _) => {
-                self.clear_selection();
-                self.editor.current_mut().set_cursor_line_col(0, 0);
-                self.center_cursor_in_view();
-                self.status = "Moved to top of file".to_string();
-            }
-            (KeyCode::PageDown, _) => {
-                self.clear_selection();
-                let last = self.editor.current().line_count().saturating_sub(1);
-                self.editor.current_mut().set_cursor_line_col(last, usize::MAX);
-                self.center_cursor_in_view();
-                self.status = "Moved to end of file".to_string();
-            }
-            (KeyCode::Esc, _) => {
-                self.status = "Leader cancelled".to_string();
-            }
-            _ => {
-                self.status = "Unknown leader key".to_string();
-            }
-        }
-    }
-
-    fn handle_minibuffer_key(&mut self, key: KeyEvent, mode: MinibufferMode) {
-        match key.code {
-            KeyCode::Esc => self.cancel_minibuffer("Cancelled"),
-            KeyCode::Enter => self.accept_minibuffer(mode),
-            KeyCode::Backspace => {
-                self.minibuffer.input.pop();
-                if matches!(mode, MinibufferMode::JumpCharHint) {
-                    if let Some(state) = &mut self.jump {
-                        state.input = self.minibuffer.input.clone();
-                    }
-                } else if self.minibuffer_has_completions() {
-                    self.refresh_candidates(mode);
-                    self.apply_minibuffer_preview(mode);
-                }
-            }
-            KeyCode::Up if self.minibuffer_has_completions() => {
-                self.minibuffer.selected = self.minibuffer.selected.saturating_sub(1);
-                self.apply_minibuffer_preview(mode);
-            }
-            KeyCode::Down if self.minibuffer_has_completions() => {
-                if self.minibuffer.selected + 1 < self.minibuffer.candidates.len() {
-                    self.minibuffer.selected += 1;
-                }
-                self.apply_minibuffer_preview(mode);
-            }
-            KeyCode::Tab if self.minibuffer_has_completions() => {
-                if let Some(next) = self
-                    .minibuffer
-                    .candidates
-                    .get(self.minibuffer.selected)
-                    .map(|c| c.label.clone())
-                {
-                    self.minibuffer.input = next;
-                    self.refresh_candidates(mode);
-                    self.apply_minibuffer_preview(mode);
-                }
-            }
-            KeyCode::Char(ch) => {
-                if matches!(mode, MinibufferMode::ConfirmCreateFile) {
-                    match ch.to_ascii_lowercase() {
-                        'y' => self.resolve_create_file_confirmation(true),
-                        'n' => self.resolve_create_file_confirmation(false),
-                        _ => self.status = "Type y or n".to_string(),
-                    }
-                    return;
-                }
-                if matches!(mode, MinibufferMode::JumpCharTarget) {
-                    self.open_jump_hint_prompt(ch);
-                    return;
-                }
-                self.minibuffer.input.push(ch);
-                if matches!(mode, MinibufferMode::JumpCharHint) {
-                    if let Some(state) = &mut self.jump {
-                        state.input = self.minibuffer.input.to_lowercase();
-                    }
-                    let matches = self.filtered_jump_targets();
-                    if matches.len() == 1 && matches[0].hint == self.minibuffer.input.to_lowercase() {
-                        self.jump_to_target(&matches[0]);
-                    } else if matches.is_empty() {
-                        self.status = "No jump matches".to_string();
-                    }
-                } else if self.minibuffer_has_completions() {
-                    self.refresh_candidates(mode);
-                    self.apply_minibuffer_preview(mode);
-                }
-            }
-            _ => {}
-        }
     }
 
     fn jump_to_target(&mut self, target: &JumpTarget) {
@@ -983,57 +418,12 @@ impl App {
                     | MinibufferMode::BufferPicker
                     | MinibufferMode::GotoLine
                     | MinibufferMode::MarkPicker
+                    | MinibufferMode::ThemePicker
                     | MinibufferMode::FindFile
                     | MinibufferMode::Ripgrep
                     | MinibufferMode::LspCompletion
             )
         )
-    }
-
-    fn move_vertical(&mut self, direction: isize, selecting: bool) {
-        self.update_selection_for_motion(selecting);
-        let (line, col) = self.editor.current().line_col();
-        let preferred = self.preferred_col.unwrap_or(col);
-        let target_line = if direction < 0 {
-            line.saturating_sub(direction.unsigned_abs())
-        } else {
-            line.saturating_add(direction as usize)
-        };
-        self.editor
-            .current_mut()
-            .set_cursor_line_col(target_line, preferred);
-        self.collapse_empty_selection();
-        self.preferred_col = Some(preferred);
-        self.ensure_cursor_visible();
-    }
-
-    fn move_with_selection<F>(&mut self, selecting: bool, f: F)
-    where
-        F: FnOnce(&mut Buffer),
-    {
-        self.update_selection_for_motion(selecting);
-        f(self.editor.current_mut());
-        self.collapse_empty_selection();
-        self.preferred_col = None;
-        self.ensure_cursor_visible();
-    }
-
-    fn update_selection_for_motion(&mut self, selecting: bool) {
-        if selecting {
-            if self.selection_anchor.is_none() {
-                self.selection_anchor = Some(self.editor.current().cursor);
-            }
-        } else {
-            self.clear_selection();
-        }
-    }
-
-    fn collapse_empty_selection(&mut self) {
-        if let Some(anchor) = self.selection_anchor
-            && anchor == self.editor.current().cursor
-        {
-            self.selection_anchor = None;
-        }
     }
 
     pub fn update_viewport_rows(&mut self, rows: usize) {
@@ -1076,10 +466,19 @@ impl App {
     }
 
     fn finish_minibuffer_preview(&mut self, commit: bool) {
+        if !commit {
+            if let Some(theme_name) = self.theme_preview_origin {
+                self.apply_theme(theme_name, false);
+            }
+            self.drop_find_preview_buffer();
+        }
         let Some((buffer_idx, cursor)) = self.preview_origin.take() else {
+            self.theme_preview_origin = None;
             return;
         };
         if commit {
+            self.find_preview_buffer_id = None;
+            self.theme_preview_origin = None;
             return;
         }
         if buffer_idx < self.editor.buffers.len() {
@@ -1122,18 +521,32 @@ impl App {
                     self.center_cursor_in_view();
                 }
             }
-            MinibufferMode::FindFile => {
-                let path = self
+            MinibufferMode::ThemePicker => {
+                let theme_name = self
                     .minibuffer
                     .candidates
                     .get(self.minibuffer.selected)
                     .and_then(|c| match &c.action {
-                        CandidateAction::File(path) => Some(path.clone()),
+                        CandidateAction::Theme(name) => Some(name.clone()),
                         _ => None,
                     });
+                if let Some(theme_name) = theme_name {
+                    self.apply_theme(&theme_name, false);
+                }
+            }
+            MinibufferMode::FindFile => {
+                let path = self.find_file_selected_candidate_action().and_then(|action| {
+                    if let CandidateAction::File(path) = action {
+                        Some(path)
+                    } else {
+                        None
+                    }
+                });
                 if let Some(path) = path {
-                    let _ = self.open_path_internal(path, false);
+                    let _ = self.preview_find_path(path);
                     self.center_cursor_in_view();
+                } else {
+                    self.drop_find_preview_buffer();
                 }
             }
             _ => {}
@@ -1175,12 +588,29 @@ impl App {
     }
 
     fn open_find_file_picker(&mut self) {
+        self.drop_find_preview_buffer();
         self.start_minibuffer_preview();
         self.focus = Focus::Minibuffer(MinibufferMode::FindFile);
         self.minibuffer.prompt = "consult-find ".to_string();
         self.minibuffer.input.clear();
         self.refresh_candidates(MinibufferMode::FindFile);
+        self.minibuffer.selected = if self.minibuffer.candidates.is_empty() {
+            0
+        } else {
+            1
+        };
         self.apply_minibuffer_preview(MinibufferMode::FindFile);
+    }
+
+    fn open_theme_picker(&mut self) {
+        if self.theme_preview_origin.is_none() {
+            self.theme_preview_origin = Some(self.theme.name);
+        }
+        self.focus = Focus::Minibuffer(MinibufferMode::ThemePicker);
+        self.minibuffer.prompt = "set-theme ".to_string();
+        self.minibuffer.input.clear();
+        self.refresh_candidates(MinibufferMode::ThemePicker);
+        self.apply_minibuffer_preview(MinibufferMode::ThemePicker);
     }
 
     fn open_ripgrep_picker(&mut self) {
@@ -1221,21 +651,12 @@ impl App {
         match mode {
             MinibufferMode::FindFile => {
                 let input = self.minibuffer.input.trim().to_string();
-                if !input.is_empty() && !self.find_candidate_exact_match(&input) {
-                    self.open_create_file_confirm(input);
-                    return;
-                }
-                let action = self
-                    .minibuffer
-                    .candidates
-                    .get(self.minibuffer.selected)
-                    .map(|c| c.action.clone());
+                let action = self.find_file_selected_candidate_action();
                 if let Some(action) = action {
                     self.execute_candidate(action);
                     self.finish_minibuffer_preview(true);
                 } else if !input.is_empty() {
-                    self.finish_minibuffer_preview(true);
-                    let _ = self.open_path(input);
+                    self.open_create_file_confirm(input);
                 } else {
                     self.status = "Expected file path".to_string();
                 }
@@ -1244,6 +665,7 @@ impl App {
             | MinibufferMode::BufferPicker
             | MinibufferMode::GotoLine
             | MinibufferMode::MarkPicker
+            | MinibufferMode::ThemePicker
             | MinibufferMode::Ripgrep
             | MinibufferMode::LspCompletion => {
                 let action = self
@@ -1343,6 +765,10 @@ impl App {
                 );
                 self.focus = Focus::Editor;
             }
+            CandidateAction::Theme(name) => {
+                self.apply_theme(&name, true);
+                self.focus = Focus::Editor;
+            }
             CandidateAction::Completion(item) => {
                 self.apply_completion(item);
                 self.on_current_buffer_changed();
@@ -1359,6 +785,7 @@ impl App {
             CommandId::ConsultMark => self.open_mark_picker(),
             CommandId::ConsultFind => self.open_find_file_picker(),
             CommandId::ConsultRipgrep => self.open_ripgrep_picker(),
+            CommandId::SetTheme => self.open_theme_picker(),
             CommandId::JumpWord => self.open_jump_char_prompt(),
             CommandId::FindFile | CommandId::OpenFile => self.open_open_file_prompt(),
             CommandId::SaveBuffer => {
@@ -1419,8 +846,8 @@ impl App {
                     annotation: buffer
                         .path
                         .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| "scratch".to_string()),
+                        .map(|p| format!("#{} {}", buffer.id, p.display()))
+                        .unwrap_or_else(|| format!("#{} scratch", buffer.id)),
                     action: CandidateAction::Buffer(idx),
                 })
                 .collect(),
@@ -1450,6 +877,7 @@ impl App {
                 })
                 .collect(),
             MinibufferMode::GotoLine => self.goto_line_candidates(),
+            MinibufferMode::ThemePicker => self.theme_candidates(),
             MinibufferMode::FindFile => self.find_file_candidates(),
             MinibufferMode::Ripgrep => self.ripgrep_candidates(),
             MinibufferMode::LspCompletion => self.lsp_completion_candidates(),
@@ -1481,10 +909,56 @@ impl App {
 
         candidates.truncate(MAX_CANDIDATES);
         self.minibuffer.candidates = candidates;
-        self.minibuffer.selected = self
-            .minibuffer
+        if matches!(mode, MinibufferMode::FindFile) {
+            let max_idx = self.minibuffer.candidates.len();
+            self.minibuffer.selected = self.minibuffer.selected.min(max_idx);
+        } else {
+            self.minibuffer.selected = self
+                .minibuffer
+                .selected
+                .min(self.minibuffer.candidates.len().saturating_sub(1));
+        }
+    }
+
+    pub(super) fn find_file_virtual_count(&self) -> usize {
+        self.minibuffer.candidates.len() + 1
+    }
+
+    pub(super) fn find_file_selected_candidate_action(&self) -> Option<CandidateAction> {
+        self.minibuffer
             .selected
-            .min(self.minibuffer.candidates.len().saturating_sub(1));
+            .checked_sub(1)
+            .and_then(|idx| self.minibuffer.candidates.get(idx))
+            .map(|candidate| candidate.action.clone())
+    }
+
+    fn theme_candidates(&self) -> Vec<Candidate> {
+        THEMES
+            .iter()
+            .map(|theme| Candidate {
+                label: theme.name.to_string(),
+                annotation: if theme.name == self.theme.name {
+                    "active".to_string()
+                } else {
+                    "theme".to_string()
+                },
+                action: CandidateAction::Theme(theme.name.to_string()),
+            })
+            .collect()
+    }
+
+    fn apply_theme(&mut self, theme_name: &str, committed: bool) {
+        let Some(theme) = find_theme(theme_name) else {
+            self.status = format!("Unknown theme: {theme_name}");
+            return;
+        };
+        self.theme = theme;
+        self.syntax.set_theme(theme);
+        if committed {
+            self.status = format!("Theme set to {}", theme.name);
+        } else {
+            self.status = format!("Previewing theme {}", theme.name);
+        }
     }
 
     fn open_path(&mut self, path: impl AsRef<Path>) -> Result<()> {
@@ -1523,6 +997,46 @@ impl App {
         Ok(())
     }
 
+    fn preview_find_path(&mut self, path: impl AsRef<Path>) -> Result<()> {
+        let path = normalize_path(path.as_ref(), &self.root_dir);
+        let current_path = self.editor.current().path.clone();
+        if current_path.as_deref() == Some(path.as_path()) {
+            return Ok(());
+        }
+        self.drop_find_preview_buffer();
+        if let Some(existing) = self.editor.find_buffer_by_path(&path) {
+            self.editor.current_buffer = existing;
+            self.clear_selection();
+            self.ensure_cursor_visible();
+            self.status = format!("Previewing {}", path.display());
+            return Ok(());
+        }
+
+        let id = self.editor.alloc_id();
+        let buffer = if path.exists() {
+            Buffer::from_path(id, path.clone())?
+        } else {
+            Buffer::empty_for_path(id, path.clone())
+        };
+
+        let idx = self.editor.add_buffer(buffer);
+        self.editor.current_buffer = idx;
+        self.find_preview_buffer_id = Some(id);
+        self.clear_selection();
+        self.viewport_top = 0;
+        self.status = format!("Previewing {}", path.display());
+        Ok(())
+    }
+
+    fn drop_find_preview_buffer(&mut self) {
+        let Some(id) = self.find_preview_buffer_id.take() else {
+            return;
+        };
+        if self.editor.remove_buffer_by_id(id).is_some() {
+            self.ensure_cursor_visible();
+        }
+    }
+
     fn save_current_buffer(&mut self) -> Result<()> {
         let (path, text) = {
             let buffer = self.editor.current_mut();
@@ -1546,6 +1060,7 @@ impl App {
             .hidden(false)
             .ignore(true)
             .parents(true)
+            .require_git(false)
             .git_ignore(true)
             .git_exclude(true)
             .git_global(true)
@@ -1555,7 +1070,7 @@ impl App {
                 continue;
             };
             let path = entry.path();
-            if !path.is_file() {
+            if !path.is_file() || is_in_git_dir(path) {
                 continue;
             }
             let rel = path.strip_prefix(&self.root_dir).unwrap_or(path);
@@ -1608,14 +1123,19 @@ impl App {
         let mut out = Vec::new();
         for result in WalkBuilder::new(&self.root_dir)
             .hidden(false)
+            .ignore(true)
+            .parents(true)
+            .require_git(false)
             .git_ignore(true)
+            .git_exclude(true)
+            .git_global(true)
             .build()
         {
             let Ok(entry) = result else {
                 continue;
             };
             let path = entry.path();
-            if !path.is_file() {
+            if !path.is_file() || is_in_git_dir(path) {
                 continue;
             }
             let Ok(content) = fs::read_to_string(path) else {
@@ -1865,25 +1385,15 @@ impl App {
     }
 
     fn clear_selection(&mut self) {
-        self.selection_anchor = None;
+        self.editor.current_mut().clear_selection();
     }
 
-    pub fn selection_range(&self) -> Option<(usize, usize)> {
-        let anchor = self.selection_anchor?;
-        let cursor = self.editor.current().cursor;
-        if anchor == cursor {
-            return None;
-        }
-        Some((anchor.min(cursor), anchor.max(cursor)))
+    pub fn selection_ranges(&self) -> Vec<(usize, usize)> {
+        self.editor.current().selection_ranges()
     }
 
     fn delete_selection_if_any(&mut self) -> bool {
-        let Some((start, end)) = self.selection_range() else {
-            return false;
-        };
-        self.editor.current_mut().delete_range(start, end);
-        self.clear_selection();
-        true
+        self.editor.current_mut().delete_selections()
     }
 
     fn push_mark_current(&mut self) {
@@ -1915,17 +1425,6 @@ impl App {
         }
     }
 
-    fn find_candidate_exact_match(&self, input: &str) -> bool {
-        let normalized = normalize_path(Path::new(input), &self.root_dir);
-        self.minibuffer.candidates.iter().any(|candidate| {
-            if let CandidateAction::File(path) = &candidate.action {
-                *path == normalized
-            } else {
-                false
-            }
-        })
-    }
-
     fn open_create_file_confirm(&mut self, input: String) {
         let path = normalize_path(Path::new(&input), &self.root_dir);
         self.pending_create_path = Some(path.clone());
@@ -1955,24 +1454,32 @@ impl App {
     }
 
     fn copy_selection(&mut self) {
-        let Some((start, end)) = self.selection_range() else {
+        let ranges = self.selection_ranges();
+        if ranges.is_empty() {
             self.status = "No selection to copy".to_string();
             return;
-        };
-        self.clipboard = self.editor.current().text_range(start, end);
+        }
+        self.clipboard = ranges
+            .into_iter()
+            .map(|(start, end)| self.editor.current().text_range(start, end))
+            .collect::<Vec<_>>()
+            .join("\n");
         self.status = format!("Copied {} chars", self.clipboard.chars().count());
     }
 
     fn cut_selection(&mut self) {
-        let Some((start, end)) = self.selection_range() else {
+        let ranges = self.selection_ranges();
+        if ranges.is_empty() {
             self.status = "No selection to cut".to_string();
             return;
-        };
-        self.clipboard = self.editor.current().text_range(start, end);
-        self.editor.current_mut().delete_range(start, end);
+        }
+        self.clipboard = ranges
+            .into_iter()
+            .map(|(start, end)| self.editor.current().text_range(start, end))
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.editor.current_mut().delete_selections();
         self.on_current_buffer_changed();
-        self.clear_selection();
-        self.preferred_col = None;
         self.ensure_cursor_visible();
         self.status = format!("Cut {} chars", self.clipboard.chars().count());
     }
@@ -1986,8 +1493,6 @@ impl App {
         let clip = self.clipboard.clone();
         self.editor.current_mut().insert_str(&clip);
         self.on_current_buffer_changed();
-        self.clear_selection();
-        self.preferred_col = None;
         self.ensure_cursor_visible();
         self.status = format!("Pasted {} chars", clip.chars().count());
     }
@@ -1995,8 +1500,6 @@ impl App {
     fn undo_edit(&mut self) {
         if self.editor.current_mut().undo() {
             self.on_current_buffer_changed();
-            self.clear_selection();
-            self.preferred_col = None;
             self.ensure_cursor_visible();
             self.status = "Undo".to_string();
         } else {
@@ -2007,130 +1510,11 @@ impl App {
     fn redo_edit(&mut self) {
         if self.editor.current_mut().redo() {
             self.on_current_buffer_changed();
-            self.clear_selection();
-            self.preferred_col = None;
             self.ensure_cursor_visible();
             self.status = "Redo".to_string();
         } else {
             self.status = "Nothing to redo".to_string();
         }
-    }
-}
-
-fn command_candidates() -> Vec<Candidate> {
-    COMMANDS
-        .iter()
-        .map(|spec| Candidate {
-            label: spec.name.to_string(),
-            annotation: spec.annotation.to_string(),
-            action: CandidateAction::Command(spec.id),
-        })
-        .collect()
-}
-
-fn detect_git_branch(root: &Path) -> Option<String> {
-    let output = ProcessCommand::new("git")
-        .arg("-C")
-        .arg(root)
-        .arg("rev-parse")
-        .arg("--abbrev-ref")
-        .arg("HEAD")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let branch = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if branch.is_empty() {
-        None
-    } else {
-        Some(branch)
-    }
-}
-
-fn fuzzy_match_score(candidate: &str, input: &str) -> Option<usize> {
-    let needle: Vec<char> = input.chars().flat_map(|c| c.to_lowercase()).collect();
-    if needle.is_empty() {
-        return Some(0);
-    }
-
-    let hay: Vec<char> = candidate.chars().flat_map(|c| c.to_lowercase()).collect();
-    let mut score = 0usize;
-    let mut needle_idx = 0usize;
-    let mut prev_match = 0usize;
-    let mut first = true;
-
-    for (i, ch) in hay.iter().enumerate() {
-        if *ch != needle[needle_idx] {
-            continue;
-        }
-        if first {
-            score += i;
-            first = false;
-        } else {
-            score += i.saturating_sub(prev_match).saturating_sub(1);
-        }
-        prev_match = i;
-        needle_idx += 1;
-        if needle_idx == needle.len() {
-            return Some(score);
-        }
-    }
-    None
-}
-
-fn line_col_to_char(text: &Rope, line: usize, col: usize) -> usize {
-    let line = line.min(text.len_lines().saturating_sub(1));
-    let line_start = text.line_to_char(line);
-    let line_end = text.line_to_char(line + 1);
-    (line_start + col).min(line_end)
-}
-
-fn normalize_path(path: &Path, root: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        root.join(path)
-    }
-}
-
-fn generate_hints(count: usize) -> Vec<String> {
-    let alphabet: Vec<char> = JUMP_ALPHABET.chars().collect();
-    if count == 0 || alphabet.is_empty() {
-        return Vec::new();
-    }
-
-    let base = alphabet.len();
-    let mut hints = Vec::with_capacity(count);
-    let mut n = 0usize;
-    while hints.len() < count {
-        let mut x = n;
-        let mut chars = vec![alphabet[x % base]];
-        x /= base;
-        while x > 0 {
-            chars.push(alphabet[x % base]);
-            x /= base;
-        }
-        chars.reverse();
-        hints.push(chars.into_iter().collect());
-        n += 1;
-    }
-    hints
-}
-
-fn is_word_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ch == '_'
-}
-
-fn language_id_for_path(path: &Path) -> &'static str {
-    match path.extension().and_then(|ext| ext.to_str()) {
-        Some("rs") => "rust",
-        Some("json") => "json",
-        Some("toml") => "toml",
-        Some("md") => "markdown",
-        Some("js") => "javascript",
-        Some("ts") => "typescript",
-        _ => "plaintext",
     }
 }
 
@@ -2147,6 +1531,10 @@ fn setup_terminal() -> Result<Terminal<CrosstermBackend<Stdout>>> {
     )?;
     let backend = CrosstermBackend::new(stdout);
     Ok(Terminal::new(backend)?)
+}
+
+fn is_in_git_dir(path: &Path) -> bool {
+    path.components().any(|component| component.as_os_str() == ".git")
 }
 
 fn restore_terminal(mut terminal: Terminal<CrosstermBackend<Stdout>>) -> Result<()> {

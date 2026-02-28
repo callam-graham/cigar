@@ -1,13 +1,13 @@
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph};
 
-use crate::app::{App, Focus};
+use crate::app::{App, Focus, MinibufferMode};
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
-    let (buffer_name, total_lines, cursor_line, cursor_col, source, extension) = {
+    let (buffer_name, total_lines, cursor_line, cursor_col, extension, secondary_cursors) = {
         let buffer = app.editor.current();
         let (line, col) = buffer.line_col();
         (
@@ -15,8 +15,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             buffer.line_count(),
             line,
             col,
-            buffer.text.to_string(),
             app.current_buffer_extension().map(ToString::to_string),
+            buffer.secondary_cursors().to_vec(),
         )
     };
 
@@ -56,7 +56,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         .constraints([Constraint::Length(gutter_width), Constraint::Min(1)])
         .split(editor_area);
 
-    let highlighted = app.syntax.highlight(&source, extension.as_deref());
+    let highlighted = {
+        let buffer = app.editor.current();
+        app.syntax.highlight_buffer(buffer, extension.as_deref())
+    };
     let mut gutter_lines = Vec::new();
     let mut text_lines = Vec::new();
 
@@ -72,9 +75,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             cursor_line.abs_diff(line_idx)
         };
         let gutter_style = if line_idx == cursor_line {
-            Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
+            Style::default()
+                .fg(app.theme.ui.gutter_current)
+                .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(Color::DarkGray)
+            Style::default().fg(app.theme.ui.gutter_other)
         };
         gutter_lines.push(Line::from(Span::styled(
             format!("{:>width$}", rel, width = (gutter_width as usize).saturating_sub(1)),
@@ -91,6 +96,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     frame.render_widget(Paragraph::new(Text::from(gutter_lines)), cols[0]);
     frame.render_widget(Paragraph::new(Text::from(text_lines)), cols[1]);
     draw_selection_overlay(frame, app, cols[1]);
+    draw_secondary_cursors(frame, app, cols[1], &secondary_cursors);
 
     if app.jump.is_some() {
         draw_jump_labels(frame, app, cols[1]);
@@ -121,44 +127,101 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             frame.render_widget(input, inner_mini[0]);
 
             let max_rows = inner_mini[1].height as usize;
-            let start = if app.minibuffer.selected >= max_rows {
-                app.minibuffer.selected + 1 - max_rows
-            } else {
-                0
+            let active_mode = match app.focus {
+                Focus::Minibuffer(mode) => Some(mode),
+                _ => None,
             };
-            let preview = app
-                .minibuffer
-                .candidates
-                .iter()
-                .skip(start)
-                .take(max_rows)
-                .enumerate()
-                .map(|(offset, candidate)| {
-                    let idx = start + offset;
-                    let selected = idx == app.minibuffer.selected;
-                    let style = if selected {
-                        Style::default()
-                            .fg(Color::Black)
-                            .bg(Color::White)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default()
-                    };
-                    let line = Line::from(vec![
-                        Span::styled(candidate.label.clone(), style),
-                        Span::raw("  "),
-                        Span::styled(
-                            candidate.annotation.clone(),
-                            if selected {
-                                style
-                            } else {
-                                Style::default().fg(Color::DarkGray)
-                            },
-                        ),
-                    ]);
-                    ListItem::new(line)
-                })
-                .collect::<Vec<_>>();
+            let preview = if matches!(active_mode, Some(MinibufferMode::FindFile)) {
+                let total = app.find_file_virtual_count();
+                let start = if app.minibuffer.selected >= max_rows {
+                    app.minibuffer.selected + 1 - max_rows
+                } else {
+                    0
+                };
+                let end = (start + max_rows).min(total);
+                (start..end)
+                    .map(|idx| {
+                        let selected = idx == app.minibuffer.selected;
+                        let style = if selected {
+                            Style::default()
+                                .fg(app.theme.ui.minibuffer_selected_fg)
+                                .bg(app.theme.ui.minibuffer_selected_bg)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default()
+                        };
+                        if idx == 0 {
+                            let line = Line::from(vec![
+                                Span::styled(app.minibuffer.input.clone(), style),
+                                Span::raw("  "),
+                                Span::styled(
+                                    "create file",
+                                    if selected {
+                                        style
+                                    } else {
+                                        Style::default().fg(app.theme.ui.minibuffer_annotation)
+                                    },
+                                ),
+                            ]);
+                            ListItem::new(line)
+                        } else if let Some(candidate) = app.minibuffer.candidates.get(idx - 1) {
+                            let line = Line::from(vec![
+                                Span::styled(candidate.label.clone(), style),
+                                Span::raw("  "),
+                                Span::styled(
+                                    candidate.annotation.clone(),
+                                    if selected {
+                                        style
+                                    } else {
+                                        Style::default().fg(app.theme.ui.minibuffer_annotation)
+                                    },
+                                ),
+                            ]);
+                            ListItem::new(line)
+                        } else {
+                            ListItem::new(Line::default())
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                let start = if app.minibuffer.selected >= max_rows {
+                    app.minibuffer.selected + 1 - max_rows
+                } else {
+                    0
+                };
+                app.minibuffer
+                    .candidates
+                    .iter()
+                    .skip(start)
+                    .take(max_rows)
+                    .enumerate()
+                    .map(|(offset, candidate)| {
+                        let idx = start + offset;
+                        let selected = idx == app.minibuffer.selected;
+                        let style = if selected {
+                            Style::default()
+                                .fg(app.theme.ui.minibuffer_selected_fg)
+                                .bg(app.theme.ui.minibuffer_selected_bg)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default()
+                        };
+                        let line = Line::from(vec![
+                            Span::styled(candidate.label.clone(), style),
+                            Span::raw("  "),
+                            Span::styled(
+                                candidate.annotation.clone(),
+                                if selected {
+                                    style
+                                } else {
+                                    Style::default().fg(app.theme.ui.minibuffer_annotation)
+                                },
+                            ),
+                        ]);
+                        ListItem::new(line)
+                    })
+                    .collect::<Vec<_>>()
+            };
             frame.render_widget(List::new(preview), inner_mini[1]);
         } else {
             mini_input_area = Some(mini_area);
@@ -177,8 +240,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     match app.focus {
         Focus::Editor => {
             let clamped_line = cursor_line.saturating_sub(app.viewport_top) as u16;
-            let x = cols[1].x + cursor_col as u16;
-            let y = cols[1].y + clamped_line;
+            let x = cols[1]
+                .x
+                .saturating_add((cursor_col as u16).min(cols[1].width.saturating_sub(1)));
+            let y = cols[1]
+                .y
+                .saturating_add(clamped_line.min(cols[1].height.saturating_sub(1)));
             frame.set_cursor_position((x, y));
         }
         Focus::Minibuffer(_) => {
@@ -190,53 +257,83 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
 }
 
-fn draw_selection_overlay(frame: &mut Frame, app: &App, text_area: Rect) {
-    let Some((start, end)) = app.selection_range() else {
+fn draw_secondary_cursors(frame: &mut Frame, app: &App, text_area: Rect, cursors: &[usize]) {
+    if cursors.is_empty() {
         return;
-    };
-    if start >= end || app.editor.current().len_chars() == 0 {
+    }
+
+    let buffer = app.editor.current();
+    let buf = frame.buffer_mut();
+    for &cursor in cursors {
+        let (line, col) = buffer.line_col_for_cursor(cursor);
+        if line < app.viewport_top {
+            continue;
+        }
+        let y_off = line - app.viewport_top;
+        if y_off as u16 >= text_area.height || col as u16 >= text_area.width {
+            continue;
+        }
+        let x = text_area.x + col as u16;
+        let y = text_area.y + y_off as u16;
+        if let Some(cell) = buf.cell_mut((x, y)) {
+            cell.set_bg(app.theme.ui.secondary_cursor_bg);
+            cell.set_fg(app.theme.ui.secondary_cursor_fg);
+        }
+    }
+}
+
+fn draw_selection_overlay(frame: &mut Frame, app: &App, text_area: Rect) {
+    let ranges = app.selection_ranges();
+    if ranges.is_empty() {
+        return;
+    }
+    if app.editor.current().len_chars() == 0 {
         return;
     }
 
     let buffer = app.editor.current();
     let last_char = buffer.len_chars().saturating_sub(1);
-    let start_line = buffer.text.char_to_line(start.min(last_char));
-    let end_line = buffer.text.char_to_line(end.saturating_sub(1).min(last_char));
-    let highlight = Color::Rgb(48, 78, 128);
+    let highlight = app.theme.ui.selection_bg;
     let buf = frame.buffer_mut();
 
-    for line_idx in start_line..=end_line {
-        if line_idx < app.viewport_top {
+    for (start, end) in ranges {
+        if start >= end {
             continue;
         }
-        let y_off = line_idx - app.viewport_top;
-        if y_off as u16 >= text_area.height {
-            continue;
-        }
-
-        let line_start = buffer.text.line_to_char(line_idx);
-        let line_end = buffer.text.line_to_char(line_idx + 1);
-        let sel_start = start.max(line_start);
-        let sel_end = end.min(line_end);
-        if sel_start >= sel_end {
-            continue;
-        }
-
-        let col_start = sel_start.saturating_sub(line_start);
-        let col_end = sel_end.saturating_sub(line_start);
-        for col in col_start..col_end {
-            if col as u16 >= text_area.width {
-                break;
+        let start_line = buffer.text.char_to_line(start.min(last_char));
+        let end_line = buffer.text.char_to_line(end.saturating_sub(1).min(last_char));
+        for line_idx in start_line..=end_line {
+            if line_idx < app.viewport_top {
+                continue;
             }
-            let x = text_area.x + col as u16;
-            let y = text_area.y + y_off as u16;
-            if let Some(cell) = buf.cell_mut((x, y)) {
-                cell.set_bg(highlight);
+            let y_off = line_idx - app.viewport_top;
+            if y_off as u16 >= text_area.height {
+                continue;
+            }
+
+            let line_start = buffer.text.line_to_char(line_idx);
+            let line_end = buffer.text.line_to_char(line_idx + 1);
+            let sel_start = start.max(line_start);
+            let sel_end = end.min(line_end);
+            if sel_start >= sel_end {
+                continue;
+            }
+
+            let col_start = sel_start.saturating_sub(line_start);
+            let col_end = sel_end.saturating_sub(line_start);
+            for col in col_start..col_end {
+                if col as u16 >= text_area.width {
+                    break;
+                }
+                let x = text_area.x + col as u16;
+                let y = text_area.y + y_off as u16;
+                if let Some(cell) = buf.cell_mut((x, y)) {
+                    cell.set_bg(highlight);
+                }
             }
         }
     }
 }
-
 fn draw_jump_labels(frame: &mut Frame, app: &App, text_area: Rect) {
     let filtered = app.filtered_jump_targets();
     let buf = frame.buffer_mut();
@@ -254,8 +351,8 @@ fn draw_jump_labels(frame: &mut Frame, app: &App, text_area: Rect) {
             continue;
         }
         let style = Style::default()
-            .fg(Color::Black)
-            .bg(Color::Yellow)
+            .fg(app.theme.ui.jump_hint_fg)
+            .bg(app.theme.ui.jump_hint_bg)
             .add_modifier(Modifier::BOLD);
         buf.set_stringn(x, y, target.hint, text_area.width as usize, style);
     }

@@ -1,6 +1,8 @@
 mod app;
+mod editor;
 mod lsp;
 mod syntax;
+mod theme;
 mod ui;
 
 use anyhow::Result;

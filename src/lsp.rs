@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use lsp_types::{ClientCapabilities, InitializeParams};
 use serde_json::{Value, json};
+use url::Url;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -15,7 +16,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct LspManager {
     session: Option<LspSession>,
     last_error: Option<String>,
-    backlog: VecDeque<Value>,
+    response_backlog: VecDeque<Value>,
+    notification_backlog: VecDeque<Value>,
     diagnostics: HashMap<String, Vec<DiagnosticItem>>,
 }
 
@@ -124,7 +126,13 @@ impl LspManager {
             "initialize",
             serde_json::to_value(init_params).unwrap_or_else(|_| json!({})),
         )?;
-        let _ = wait_for_response(&mut session, &mut self.backlog, id, REQUEST_TIMEOUT)?;
+        let _ = wait_for_response(
+            &mut session,
+            &mut self.response_backlog,
+            &mut self.notification_backlog,
+            id,
+            REQUEST_TIMEOUT,
+        )?;
         send_notification(&mut session.stdin, "initialized", json!({}))?;
 
         self.last_error = None;
@@ -161,6 +169,9 @@ impl LspManager {
     }
 
     pub fn poll(&mut self) {
+        while let Some(message) = self.notification_backlog.pop_front() {
+            self.process_incoming(message);
+        }
         let mut inbox = Vec::new();
         if let Some(session) = &mut self.session {
             while let Ok(message) = session.rx.try_recv() {
@@ -275,7 +286,13 @@ impl LspManager {
             }),
         )?;
 
-        let response = wait_for_response(session, &mut self.backlog, id, REQUEST_TIMEOUT)?;
+        let response = wait_for_response(
+            session,
+            &mut self.response_backlog,
+            &mut self.notification_backlog,
+            id,
+            REQUEST_TIMEOUT,
+        )?;
         let Some(result) = response.get("result") else {
             return Ok(None);
         };
@@ -302,7 +319,13 @@ impl LspManager {
                 "position": { "line": line, "character": col }
             }),
         )?;
-        let response = wait_for_response(session, &mut self.backlog, id, REQUEST_TIMEOUT)?;
+        let response = wait_for_response(
+            session,
+            &mut self.response_backlog,
+            &mut self.notification_backlog,
+            id,
+            REQUEST_TIMEOUT,
+        )?;
         let Some(result) = response.get("result") else {
             return Ok(None);
         };
@@ -334,7 +357,13 @@ impl LspManager {
                 "position": { "line": line, "character": col }
             }),
         )?;
-        let response = wait_for_response(session, &mut self.backlog, id, REQUEST_TIMEOUT)?;
+        let response = wait_for_response(
+            session,
+            &mut self.response_backlog,
+            &mut self.notification_backlog,
+            id,
+            REQUEST_TIMEOUT,
+        )?;
         let Some(result) = response.get("result") else {
             return Ok(Vec::new());
         };
@@ -367,7 +396,7 @@ impl LspManager {
         }
 
         if message.get("id").is_some() {
-            self.backlog.push_back(message);
+            self.response_backlog.push_back(message);
         }
     }
 
@@ -378,14 +407,16 @@ impl LspManager {
             let _ = send_request(&mut session.stdin, shutdown_id, "shutdown", json!(null));
             let _ = wait_for_response(
                 &mut session,
-                &mut self.backlog,
+                &mut self.response_backlog,
+                &mut self.notification_backlog,
                 shutdown_id,
                 Duration::from_secs(1),
             );
             let _ = send_notification(&mut session.stdin, "exit", json!(null));
             let _ = session.child.kill();
             let _ = session.child.wait();
-            self.backlog.clear();
+            self.response_backlog.clear();
+            self.notification_backlog.clear();
             self.diagnostics.clear();
             return true;
         }
@@ -452,14 +483,15 @@ fn send_message(stdin: &mut BufWriter<ChildStdin>, message: Value) -> Result<(),
 
 fn wait_for_response(
     session: &mut LspSession,
-    backlog: &mut VecDeque<Value>,
+    response_backlog: &mut VecDeque<Value>,
+    notification_backlog: &mut VecDeque<Value>,
     expected_id: i64,
     timeout: Duration,
 ) -> Result<Value, String> {
-    if let Some(idx) = backlog
+    if let Some(idx) = response_backlog
         .iter()
         .position(|msg| msg.get("id").and_then(Value::as_i64) == Some(expected_id))
-        && let Some(message) = backlog.remove(idx)
+        && let Some(message) = response_backlog.remove(idx)
     {
         if let Some(err) = message.get("error") {
             return Err(format!("LSP request failed: {err}"));
@@ -477,7 +509,7 @@ fn wait_for_response(
         match session.rx.recv_timeout(wait.min(Duration::from_millis(100))) {
             Ok(message) => {
                 if message.get("method").is_some() {
-                    backlog.push_back(message);
+                    notification_backlog.push_back(message);
                     continue;
                 }
                 let id = message.get("id").and_then(Value::as_i64);
@@ -487,7 +519,7 @@ fn wait_for_response(
                     }
                     return Ok(message);
                 }
-                backlog.push_back(message);
+                response_backlog.push_back(message);
             }
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => {
@@ -532,21 +564,14 @@ where
 
 fn path_to_uri(path: &Path) -> String {
     let absolute = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let raw = absolute.to_string_lossy().replace('\\', "/");
-    if raw.starts_with('/') {
-        format!("file://{raw}")
-    } else {
-        format!("file:///{raw}")
-    }
+    Url::from_file_path(&absolute)
+        .ok()
+        .map(|url| url.to_string())
+        .unwrap_or_else(|| format!("file://{}", absolute.to_string_lossy().replace('\\', "/")))
 }
 
 fn uri_to_path(uri: &str) -> Option<PathBuf> {
-    let without_scheme = uri.strip_prefix("file://")?;
-    if without_scheme.starts_with('/') {
-        Some(PathBuf::from(without_scheme))
-    } else {
-        Some(PathBuf::from(format!("/{without_scheme}")))
-    }
+    Url::parse(uri).ok()?.to_file_path().ok()
 }
 
 fn parse_goto_result(result: &Value) -> Option<GotoLocation> {
@@ -721,4 +746,18 @@ fn parse_diagnostic(value: &Value) -> Option<DiagnosticItem> {
         severity,
         message,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{path_to_uri, uri_to_path};
+    use std::path::PathBuf;
+
+    #[test]
+    fn file_uri_roundtrip_with_spaces() {
+        let path = PathBuf::from("/tmp/cigar test.rs");
+        let uri = path_to_uri(&path);
+        let back = uri_to_path(&uri).expect("uri should convert back to path");
+        assert_eq!(back, path);
+    }
 }
