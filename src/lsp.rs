@@ -1,24 +1,64 @@
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use lsp_types::{ClientCapabilities, InitializeParams};
 use serde_json::{Value, json};
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Default)]
 pub struct LspManager {
     session: Option<LspSession>,
     last_error: Option<String>,
+    backlog: VecDeque<Value>,
+    diagnostics: HashMap<String, Vec<DiagnosticItem>>,
 }
 
 #[derive(Debug)]
 struct LspSession {
     child: Child,
     stdin: BufWriter<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
+    rx: Receiver<Value>,
     next_id: i64,
     command: String,
     root: String,
+    open_docs: HashSet<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GotoLocation {
+    pub path: PathBuf,
+    pub line: usize,
+    pub col: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompletionEdit {
+    pub insert_text: String,
+    pub start_line: usize,
+    pub start_col: usize,
+    pub end_line: usize,
+    pub end_col: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompletionItemData {
+    pub label: String,
+    pub detail: String,
+    pub edit: CompletionEdit,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiagnosticItem {
+    pub line: usize,
+    pub col: usize,
+    pub severity: u8,
+    pub message: String,
 }
 
 impl LspManager {
@@ -49,13 +89,16 @@ impl LspManager {
             .take()
             .ok_or_else(|| "Could not open LSP stdout".to_string())?;
 
+        let rx = spawn_reader(stdout);
+
         let mut session = LspSession {
             child,
             stdin: BufWriter::new(stdin),
-            stdout: BufReader::new(stdout),
+            rx,
             next_id: 1,
             command: command.clone(),
             root: root.display().to_string(),
+            open_docs: HashSet::new(),
         };
 
         let id = session.next_id;
@@ -75,9 +118,14 @@ impl LspManager {
             work_done_progress_params: Default::default(),
         };
 
-        session.send_request(id, "initialize", serde_json::to_value(init_params).unwrap_or(json!({})))?;
-        session.wait_for_response(id)?;
-        session.send_notification("initialized", json!({}))?;
+        send_request(
+            &mut session.stdin,
+            id,
+            "initialize",
+            serde_json::to_value(init_params).unwrap_or_else(|_| json!({})),
+        )?;
+        let _ = wait_for_response(&mut session, &mut self.backlog, id, REQUEST_TIMEOUT)?;
+        send_notification(&mut session.stdin, "initialized", json!({}))?;
 
         self.last_error = None;
         self.session = Some(session);
@@ -112,90 +160,565 @@ impl LspManager {
         "LSP: stopped".to_string()
     }
 
+    pub fn poll(&mut self) {
+        let mut inbox = Vec::new();
+        if let Some(session) = &mut self.session {
+            while let Ok(message) = session.rx.try_recv() {
+                inbox.push(message);
+            }
+        }
+        for message in inbox {
+            self.process_incoming(message);
+        }
+    }
+
+    pub fn did_open(&mut self, path: &Path, language_id: &str, text: String) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let uri = path_to_uri(path);
+        if session.open_docs.contains(&uri) {
+            return;
+        }
+        let result = send_notification(
+            &mut session.stdin,
+            "textDocument/didOpen",
+            json!({
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": language_id,
+                    "version": 1,
+                    "text": text,
+                }
+            }),
+        );
+        if let Err(err) = result {
+            self.last_error = Some(err);
+            return;
+        }
+        session.open_docs.insert(uri);
+    }
+
+    pub fn did_change(&mut self, path: &Path, version: i32, text: String) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let uri = path_to_uri(path);
+        if !session.open_docs.contains(&uri) {
+            return;
+        }
+        if let Err(err) = send_notification(
+            &mut session.stdin,
+            "textDocument/didChange",
+            json!({
+                "textDocument": {
+                    "uri": uri,
+                    "version": version,
+                },
+                "contentChanges": [
+                    {
+                        "text": text,
+                    }
+                ]
+            }),
+        ) {
+            self.last_error = Some(err);
+        }
+    }
+
+    pub fn did_save(&mut self, path: &Path, text: Option<String>) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let uri = path_to_uri(path);
+        if !session.open_docs.contains(&uri) {
+            return;
+        }
+        if let Err(err) = send_notification(
+            &mut session.stdin,
+            "textDocument/didSave",
+            json!({
+                "textDocument": {
+                    "uri": uri,
+                },
+                "text": text,
+            }),
+        ) {
+            self.last_error = Some(err);
+        }
+    }
+
+    pub fn goto_definition(
+        &mut self,
+        path: &Path,
+        line: usize,
+        col: usize,
+    ) -> Result<Option<GotoLocation>, String> {
+        let Some(session) = self.session.as_mut() else {
+            return Err("LSP is not running".to_string());
+        };
+        let uri = path_to_uri(path);
+        if !session.open_docs.contains(&uri) {
+            return Err("Current file not opened with LSP".to_string());
+        }
+
+        let id = session.next_id;
+        session.next_id += 1;
+
+        send_request(
+            &mut session.stdin,
+            id,
+            "textDocument/definition",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line, "character": col }
+            }),
+        )?;
+
+        let response = wait_for_response(session, &mut self.backlog, id, REQUEST_TIMEOUT)?;
+        let Some(result) = response.get("result") else {
+            return Ok(None);
+        };
+        Ok(parse_goto_result(result))
+    }
+
+    pub fn hover(&mut self, path: &Path, line: usize, col: usize) -> Result<Option<String>, String> {
+        let Some(session) = self.session.as_mut() else {
+            return Err("LSP is not running".to_string());
+        };
+        let uri = path_to_uri(path);
+        if !session.open_docs.contains(&uri) {
+            return Err("Current file not opened with LSP".to_string());
+        }
+
+        let id = session.next_id;
+        session.next_id += 1;
+        send_request(
+            &mut session.stdin,
+            id,
+            "textDocument/hover",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line, "character": col }
+            }),
+        )?;
+        let response = wait_for_response(session, &mut self.backlog, id, REQUEST_TIMEOUT)?;
+        let Some(result) = response.get("result") else {
+            return Ok(None);
+        };
+        Ok(parse_hover_result(result))
+    }
+
+    pub fn completion(
+        &mut self,
+        path: &Path,
+        line: usize,
+        col: usize,
+    ) -> Result<Vec<CompletionItemData>, String> {
+        let Some(session) = self.session.as_mut() else {
+            return Err("LSP is not running".to_string());
+        };
+        let uri = path_to_uri(path);
+        if !session.open_docs.contains(&uri) {
+            return Err("Current file not opened with LSP".to_string());
+        }
+
+        let id = session.next_id;
+        session.next_id += 1;
+        send_request(
+            &mut session.stdin,
+            id,
+            "textDocument/completion",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line, "character": col }
+            }),
+        )?;
+        let response = wait_for_response(session, &mut self.backlog, id, REQUEST_TIMEOUT)?;
+        let Some(result) = response.get("result") else {
+            return Ok(Vec::new());
+        };
+        Ok(parse_completion_result(result, line, col))
+    }
+
+    pub fn diagnostics_for_path(&self, path: &Path) -> Vec<DiagnosticItem> {
+        let uri = path_to_uri(path);
+        self.diagnostics.get(&uri).cloned().unwrap_or_default()
+    }
+
+    fn process_incoming(&mut self, message: Value) {
+        if let Some(method) = message.get("method").and_then(Value::as_str) {
+            if method == "textDocument/publishDiagnostics"
+                && let Some(params) = message.get("params")
+            {
+                let uri = params
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let list = params
+                    .get("diagnostics")
+                    .and_then(Value::as_array)
+                    .map(|v| v.iter().filter_map(parse_diagnostic).collect::<Vec<_>>())
+                    .unwrap_or_default();
+                self.diagnostics.insert(uri, list);
+            }
+            return;
+        }
+
+        if message.get("id").is_some() {
+            self.backlog.push_back(message);
+        }
+    }
+
     fn stop_session(&mut self) -> bool {
         if let Some(mut session) = self.session.take() {
-            let _ = session.send_notification("exit", json!(null));
+            let shutdown_id = session.next_id;
+            session.next_id += 1;
+            let _ = send_request(&mut session.stdin, shutdown_id, "shutdown", json!(null));
+            let _ = wait_for_response(
+                &mut session,
+                &mut self.backlog,
+                shutdown_id,
+                Duration::from_secs(1),
+            );
+            let _ = send_notification(&mut session.stdin, "exit", json!(null));
             let _ = session.child.kill();
             let _ = session.child.wait();
+            self.backlog.clear();
+            self.diagnostics.clear();
             return true;
         }
         false
     }
 }
 
-impl LspSession {
-    fn send_request(&mut self, id: i64, method: &str, params: Value) -> Result<(), String> {
-        self.send_message(json!({
+fn spawn_reader(stdout: ChildStdout) -> Receiver<Value> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        while let Ok(value) = read_message(&mut reader) {
+            if tx.send(value).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+fn send_request(
+    stdin: &mut BufWriter<ChildStdin>,
+    id: i64,
+    method: &str,
+    params: Value,
+) -> Result<(), String> {
+    send_message(
+        stdin,
+        json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": method,
             "params": params,
-        }))
-    }
+        }),
+    )
+}
 
-    fn send_notification(&mut self, method: &str, params: Value) -> Result<(), String> {
-        self.send_message(json!({
+fn send_notification(
+    stdin: &mut BufWriter<ChildStdin>,
+    method: &str,
+    params: Value,
+) -> Result<(), String> {
+    send_message(
+        stdin,
+        json!({
             "jsonrpc": "2.0",
             "method": method,
             "params": params,
-        }))
+        }),
+    )
+}
+
+fn send_message(stdin: &mut BufWriter<ChildStdin>, message: Value) -> Result<(), String> {
+    let body = serde_json::to_vec(&message).map_err(|err| format!("LSP encode error: {err}"))?;
+    write!(stdin, "Content-Length: {}\r\n\r\n", body.len())
+        .map_err(|err| format!("LSP write header error: {err}"))?;
+    stdin
+        .write_all(&body)
+        .map_err(|err| format!("LSP write body error: {err}"))?;
+    stdin
+        .flush()
+        .map_err(|err| format!("LSP flush error: {err}"))
+}
+
+fn wait_for_response(
+    session: &mut LspSession,
+    backlog: &mut VecDeque<Value>,
+    expected_id: i64,
+    timeout: Duration,
+) -> Result<Value, String> {
+    if let Some(idx) = backlog
+        .iter()
+        .position(|msg| msg.get("id").and_then(Value::as_i64) == Some(expected_id))
+        && let Some(message) = backlog.remove(idx)
+    {
+        if let Some(err) = message.get("error") {
+            return Err(format!("LSP request failed: {err}"));
+        }
+        return Ok(message);
     }
 
-    fn send_message(&mut self, message: Value) -> Result<(), String> {
-        let body = serde_json::to_vec(&message).map_err(|err| format!("LSP encode error: {err}"))?;
-        write!(self.stdin, "Content-Length: {}\r\n\r\n", body.len())
-            .map_err(|err| format!("LSP write header error: {err}"))?;
-        self.stdin
-            .write_all(&body)
-            .map_err(|err| format!("LSP write body error: {err}"))?;
-        self.stdin
-            .flush()
-            .map_err(|err| format!("LSP flush error: {err}"))
-    }
-
-    fn wait_for_response(&mut self, expected_id: i64) -> Result<Value, String> {
-        loop {
-            let message = self.read_message()?;
-            let Some(id_value) = message.get("id") else {
-                continue;
-            };
-            if id_value.as_i64() == Some(expected_id) {
-                if let Some(err) = message.get("error") {
-                    return Err(format!("LSP initialize failed: {err}"));
+    let deadline = Instant::now() + timeout;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err("LSP request timed out".to_string());
+        }
+        let wait = deadline.saturating_duration_since(now);
+        match session.rx.recv_timeout(wait.min(Duration::from_millis(100))) {
+            Ok(message) => {
+                if message.get("method").is_some() {
+                    backlog.push_back(message);
+                    continue;
                 }
-                return Ok(message);
+                let id = message.get("id").and_then(Value::as_i64);
+                if id == Some(expected_id) {
+                    if let Some(err) = message.get("error") {
+                        return Err(format!("LSP request failed: {err}"));
+                    }
+                    return Ok(message);
+                }
+                backlog.push_back(message);
+            }
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err("LSP connection closed".to_string());
             }
         }
     }
+}
 
-    fn read_message(&mut self) -> Result<Value, String> {
-        let mut content_len = None;
-        loop {
-            let mut line = String::new();
-            let bytes = self
-                .stdout
-                .read_line(&mut line)
-                .map_err(|err| format!("LSP read header error: {err}"))?;
-            if bytes == 0 {
-                return Err("LSP server closed output".to_string());
-            }
-            if line == "\r\n" {
-                break;
-            }
-
-            if let Some((name, value)) = line.split_once(':')
-                && name.eq_ignore_ascii_case("Content-Length")
-            {
-                content_len = value.trim().parse::<usize>().ok();
-            }
+fn read_message<R>(reader: &mut BufReader<R>) -> Result<Value, String>
+where
+    R: Read,
+{
+    let mut content_len = None;
+    loop {
+        let mut line = String::new();
+        let bytes = reader
+            .read_line(&mut line)
+            .map_err(|err| format!("LSP read header error: {err}"))?;
+        if bytes == 0 {
+            return Err("LSP server closed output".to_string());
+        }
+        if line == "\r\n" {
+            break;
         }
 
-        let len = content_len.ok_or_else(|| "LSP missing Content-Length".to_string())?;
-        let mut body = vec![0u8; len];
-        self.stdout
-            .read_exact(&mut body)
-            .map_err(|err| format!("LSP read body error: {err}"))?;
-
-        serde_json::from_slice(&body).map_err(|err| format!("LSP JSON parse error: {err}"))
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("Content-Length")
+        {
+            content_len = value.trim().parse::<usize>().ok();
+        }
     }
+
+    let len = content_len.ok_or_else(|| "LSP missing Content-Length".to_string())?;
+    let mut body = vec![0u8; len];
+    reader
+        .read_exact(&mut body)
+        .map_err(|err| format!("LSP read body error: {err}"))?;
+
+    serde_json::from_slice(&body).map_err(|err| format!("LSP JSON parse error: {err}"))
+}
+
+fn path_to_uri(path: &Path) -> String {
+    let absolute = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let raw = absolute.to_string_lossy().replace('\\', "/");
+    if raw.starts_with('/') {
+        format!("file://{raw}")
+    } else {
+        format!("file:///{raw}")
+    }
+}
+
+fn uri_to_path(uri: &str) -> Option<PathBuf> {
+    let without_scheme = uri.strip_prefix("file://")?;
+    if without_scheme.starts_with('/') {
+        Some(PathBuf::from(without_scheme))
+    } else {
+        Some(PathBuf::from(format!("/{without_scheme}")))
+    }
+}
+
+fn parse_goto_result(result: &Value) -> Option<GotoLocation> {
+    if result.is_null() {
+        return None;
+    }
+
+    if let Some(arr) = result.as_array() {
+        for item in arr {
+            if let Some(location) = parse_single_location(item) {
+                return Some(location);
+            }
+        }
+        return None;
+    }
+
+    parse_single_location(result)
+}
+
+fn parse_single_location(value: &Value) -> Option<GotoLocation> {
+    if let (Some(uri), Some(range)) = (
+        value.get("uri").and_then(Value::as_str),
+        value.get("range"),
+    ) {
+        return build_location(uri, range);
+    }
+
+    if let (Some(uri), Some(range)) = (
+        value.get("targetUri").and_then(Value::as_str),
+        value.get("targetSelectionRange"),
+    ) {
+        return build_location(uri, range);
+    }
+
+    None
+}
+
+fn build_location(uri: &str, range: &Value) -> Option<GotoLocation> {
+    let path = uri_to_path(uri)?;
+    let start = range.get("start")?;
+    let line = start.get("line")?.as_u64()? as usize;
+    let col = start.get("character")?.as_u64()? as usize;
+    Some(GotoLocation { path, line, col })
+}
+
+fn parse_hover_result(result: &Value) -> Option<String> {
+    let contents = result.get("contents")?;
+    if let Some(text) = contents.as_str() {
+        return Some(text.to_string());
+    }
+    if let Some(marked) = contents.as_array() {
+        let merged = marked
+            .iter()
+            .filter_map(marked_string_to_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !merged.is_empty() {
+            return Some(merged);
+        }
+    }
+    marked_string_to_text(contents)
+}
+
+fn marked_string_to_text(value: &Value) -> Option<String> {
+    if let Some(text) = value.as_str() {
+        return Some(text.to_string());
+    }
+    if let Some(text) = value.get("value").and_then(Value::as_str) {
+        return Some(text.to_string());
+    }
+    None
+}
+
+fn parse_completion_result(result: &Value, line: usize, col: usize) -> Vec<CompletionItemData> {
+    let items = if let Some(arr) = result.as_array() {
+        arr
+    } else if let Some(arr) = result.get("items").and_then(Value::as_array) {
+        arr
+    } else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for item in items {
+        let Some(label) = item.get("label").and_then(Value::as_str) else {
+            continue;
+        };
+        let detail = item
+            .get("detail")
+            .and_then(Value::as_str)
+            .unwrap_or("lsp")
+            .to_string();
+
+        let default_insert = item
+            .get("insertText")
+            .and_then(Value::as_str)
+            .unwrap_or(label)
+            .to_string();
+
+        let (insert_text, start_line, start_col, end_line, end_col) =
+            if let Some(text_edit) = item.get("textEdit") {
+                parse_text_edit(text_edit, &default_insert, line, col)
+            } else {
+                (default_insert, line, col, line, col)
+            };
+
+        out.push(CompletionItemData {
+            label: label.to_string(),
+            detail,
+            edit: CompletionEdit {
+                insert_text,
+                start_line,
+                start_col,
+                end_line,
+                end_col,
+            },
+        });
+    }
+    out
+}
+
+fn parse_text_edit(
+    text_edit: &Value,
+    fallback: &str,
+    line: usize,
+    col: usize,
+) -> (String, usize, usize, usize, usize) {
+    let new_text = text_edit
+        .get("newText")
+        .and_then(Value::as_str)
+        .unwrap_or(fallback)
+        .to_string();
+
+    let range = text_edit.get("range").or_else(|| text_edit.get("insert"));
+    let Some(range) = range else {
+        return (new_text, line, col, line, col);
+    };
+
+    let start = range.get("start");
+    let end = range.get("end");
+    let (Some(start), Some(end)) = (start, end) else {
+        return (new_text, line, col, line, col);
+    };
+
+    let sl = start.get("line").and_then(Value::as_u64).unwrap_or(line as u64) as usize;
+    let sc = start
+        .get("character")
+        .and_then(Value::as_u64)
+        .unwrap_or(col as u64) as usize;
+    let el = end.get("line").and_then(Value::as_u64).unwrap_or(line as u64) as usize;
+    let ec = end
+        .get("character")
+        .and_then(Value::as_u64)
+        .unwrap_or(col as u64) as usize;
+    (new_text, sl, sc, el, ec)
+}
+
+fn parse_diagnostic(value: &Value) -> Option<DiagnosticItem> {
+    let range = value.get("range")?;
+    let start = range.get("start")?;
+    let line = start.get("line")?.as_u64()? as usize;
+    let col = start.get("character")?.as_u64()? as usize;
+    let severity = value.get("severity").and_then(Value::as_u64).unwrap_or(3) as u8;
+    let message = value
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("diagnostic")
+        .to_string();
+    Some(DiagnosticItem {
+        line,
+        col,
+        severity,
+        message,
+    })
 }

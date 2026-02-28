@@ -7,15 +7,11 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph};
 use crate::app::{App, Focus};
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
-    let (title, total_lines, cursor_line, cursor_col, source, extension) = {
+    let (buffer_name, total_lines, cursor_line, cursor_col, source, extension) = {
         let buffer = app.editor.current();
-        let title = match &buffer.path {
-            Some(path) => format!(" {}  [{}] {} ", buffer.display_name(), buffer.id, path.display()),
-            None => format!(" {}  [{}] ", buffer.display_name(), buffer.id),
-        };
         let (line, col) = buffer.line_col();
         (
-            title,
+            buffer.display_name(),
             buffer.line_count(),
             line,
             col,
@@ -24,30 +20,43 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         )
     };
 
-    let layout = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(1),
-            Constraint::Length(1),
-            Constraint::Length(6),
-        ])
-        .split(frame.area());
+    let show_minibuffer = matches!(app.focus, Focus::Minibuffer(_));
+    let minibuffer_has_completions = app.minibuffer_has_completions();
+    let layout = if show_minibuffer {
+        if minibuffer_has_completions {
+            let minibuffer_height = (frame.area().height / 4).max(6);
+            Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Min(1),
+                    Constraint::Length(minibuffer_height.max(4)),
+                    Constraint::Length(1),
+                ])
+                .split(frame.area())
+        } else {
+            Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(1), Constraint::Length(1), Constraint::Length(1)])
+                .split(frame.area())
+        }
+    } else {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(1), Constraint::Length(1)])
+            .split(frame.area())
+    };
 
-    let block = Block::default().borders(Borders::ALL).title(title);
-    let inner = block.inner(layout[0]);
-    frame.render_widget(block, layout[0]);
-
-    let rows = inner.height as usize;
+    let editor_area = layout[0];
+    let rows = editor_area.height as usize;
     app.update_viewport_rows(rows);
 
     let gutter_width = total_lines.to_string().len().max(2) as u16 + 1;
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Length(gutter_width), Constraint::Min(1)])
-        .split(inner);
+        .split(editor_area);
 
     let highlighted = app.syntax.highlight(&source, extension.as_deref());
-
     let mut gutter_lines = Vec::new();
     let mut text_lines = Vec::new();
 
@@ -81,57 +90,88 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     frame.render_widget(Paragraph::new(Text::from(gutter_lines)), cols[0]);
     frame.render_widget(Paragraph::new(Text::from(text_lines)), cols[1]);
+    draw_selection_overlay(frame, app, cols[1]);
 
-    let status = Paragraph::new(format!(
-        " {} | line {} col {} | Ctrl-S save | Ctrl-Q quit | Alt-x M-x | Alt-; jump | :",
-        app.status,
-        cursor_line + 1,
-        cursor_col + 1
-    ));
-    frame.render_widget(status, layout[1]);
+    if app.jump.is_some() {
+        draw_jump_labels(frame, app, cols[1]);
+    }
 
-    let mini_block = Block::default().borders(Borders::ALL).title("Minibuffer");
-    frame.render_widget(mini_block, layout[2]);
+    let status_text = match app.git_branch() {
+        Some(branch) => format!(" {} | {}", buffer_name, branch),
+        None => format!(" {}", buffer_name),
+    };
+    let status = Paragraph::new(status_text);
+    let status_area = if show_minibuffer { layout[2] } else { layout[1] };
+    frame.render_widget(status, status_area);
 
-    let inner_mini = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-        ])
-        .split(layout[2]);
+    let mut mini_input_area = None;
+    if show_minibuffer {
+        let mini_area = layout[1];
+        if minibuffer_has_completions {
+            let mini_block = Block::default().borders(Borders::ALL).title("Minibuffer");
+            frame.render_widget(mini_block, mini_area);
 
-    let input = Paragraph::new(format!("{}{}", app.minibuffer.prompt, app.minibuffer.input));
-    frame.render_widget(input, inner_mini[0]);
+            let inner_mini = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(1), Constraint::Min(1)])
+                .split(mini_area);
+            mini_input_area = Some(inner_mini[0]);
 
-    let preview = app
-        .minibuffer
-        .candidates
-        .iter()
-        .skip(app.minibuffer.selected)
-        .take(3)
-        .enumerate()
-        .map(|(offset, candidate)| {
-            let selected = offset == 0;
-            let style = if selected {
-                Style::default().add_modifier(Modifier::BOLD)
+            let input = Paragraph::new(format!("{}{}", app.minibuffer.prompt, app.minibuffer.input));
+            frame.render_widget(input, inner_mini[0]);
+
+            let max_rows = inner_mini[1].height as usize;
+            let start = if app.minibuffer.selected >= max_rows {
+                app.minibuffer.selected + 1 - max_rows
             } else {
-                Style::default()
+                0
             };
-            let line = Line::from(vec![
-                Span::styled(candidate.label.clone(), style),
-                Span::raw("  "),
-                Span::styled(candidate.annotation.clone(), Style::default().fg(Color::DarkGray)),
-            ]);
-            ListItem::new(line)
-        })
-        .collect::<Vec<_>>();
-    frame.render_widget(List::new(preview), inner_mini[1]);
+            let preview = app
+                .minibuffer
+                .candidates
+                .iter()
+                .skip(start)
+                .take(max_rows)
+                .enumerate()
+                .map(|(offset, candidate)| {
+                    let idx = start + offset;
+                    let selected = idx == app.minibuffer.selected;
+                    let style = if selected {
+                        Style::default()
+                            .fg(Color::Black)
+                            .bg(Color::White)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                    };
+                    let line = Line::from(vec![
+                        Span::styled(candidate.label.clone(), style),
+                        Span::raw("  "),
+                        Span::styled(
+                            candidate.annotation.clone(),
+                            if selected {
+                                style
+                            } else {
+                                Style::default().fg(Color::DarkGray)
+                            },
+                        ),
+                    ]);
+                    ListItem::new(line)
+                })
+                .collect::<Vec<_>>();
+            frame.render_widget(List::new(preview), inner_mini[1]);
+        } else {
+            mini_input_area = Some(mini_area);
+            let line = Paragraph::new(format!("{}{}", app.minibuffer.prompt, app.minibuffer.input));
+            frame.render_widget(line, mini_area);
+        }
+    }
 
-    if matches!(app.focus, Focus::Jump) {
-        draw_jump_overlay(frame, app);
+    if app.diagnostics_panel {
+        draw_diagnostics_panel(frame, app);
+    }
+    if let Some(lines) = &app.hover_overlay {
+        draw_hover_overlay(frame, lines);
     }
 
     match app.focus {
@@ -142,63 +182,138 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             frame.set_cursor_position((x, y));
         }
         Focus::Minibuffer(_) => {
-            let x = inner_mini[0].x + (app.minibuffer.prompt.len() + app.minibuffer.input.len()) as u16;
-            frame.set_cursor_position((x, inner_mini[0].y));
-        }
-        Focus::Jump => {
-            if let Some(jump) = &app.jump {
-                let area = centered_rect(frame.area(), 64, 10);
-                let x = area.x + 7 + jump.input.len() as u16;
-                frame.set_cursor_position((x, area.y + 1));
+            if let Some(area) = mini_input_area {
+                let x = area.x + (app.minibuffer.prompt.len() + app.minibuffer.input.len()) as u16;
+                frame.set_cursor_position((x, area.y));
             }
         }
     }
 }
 
-fn draw_jump_overlay(frame: &mut Frame, app: &App) {
-    let area = centered_rect(frame.area(), 64, 10);
-    frame.render_widget(Clear, area);
+fn draw_selection_overlay(frame: &mut Frame, app: &App, text_area: Rect) {
+    let Some((start, end)) = app.selection_range() else {
+        return;
+    };
+    if start >= end || app.editor.current().len_chars() == 0 {
+        return;
+    }
 
-    let block = Block::default().title("Jump").borders(Borders::ALL);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let buffer = app.editor.current();
+    let last_char = buffer.len_chars().saturating_sub(1);
+    let start_line = buffer.text.char_to_line(start.min(last_char));
+    let end_line = buffer.text.char_to_line(end.saturating_sub(1).min(last_char));
+    let highlight = Color::Rgb(48, 78, 128);
+    let buf = frame.buffer_mut();
 
-    let input = app
-        .jump
-        .as_ref()
-        .map(|j| format!("Hint: {}", j.input))
-        .unwrap_or_else(|| "Hint:".to_string());
-    frame.render_widget(Paragraph::new(input), Rect::new(inner.x, inner.y, inner.width, 1));
+    for line_idx in start_line..=end_line {
+        if line_idx < app.viewport_top {
+            continue;
+        }
+        let y_off = line_idx - app.viewport_top;
+        if y_off as u16 >= text_area.height {
+            continue;
+        }
 
-    let matches = app.filtered_jump_targets();
-    let items = matches
-        .into_iter()
-        .take(inner.height.saturating_sub(1) as usize)
-        .map(|target| {
-            let line = Line::from(vec![
-                Span::styled(target.hint, Style::default().fg(Color::Yellow)),
-                Span::raw("  "),
-                Span::styled(
-                    format!("{}:{}", target.line + 1, target.col + 1),
-                    Style::default().fg(Color::DarkGray),
-                ),
-                Span::raw("  "),
-                Span::raw(target.preview),
-            ]);
-            ListItem::new(line)
-        })
-        .collect::<Vec<_>>();
+        let line_start = buffer.text.line_to_char(line_idx);
+        let line_end = buffer.text.line_to_char(line_idx + 1);
+        let sel_start = start.max(line_start);
+        let sel_end = end.min(line_end);
+        if sel_start >= sel_end {
+            continue;
+        }
 
-    if inner.height > 1 {
-        frame.render_widget(
-            List::new(items),
-            Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1),
-        );
+        let col_start = sel_start.saturating_sub(line_start);
+        let col_end = sel_end.saturating_sub(line_start);
+        for col in col_start..col_end {
+            if col as u16 >= text_area.width {
+                break;
+            }
+            let x = text_area.x + col as u16;
+            let y = text_area.y + y_off as u16;
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.set_bg(highlight);
+            }
+        }
     }
 }
 
-fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
-    let w = width.min(area.width.saturating_sub(2)).max(10);
+fn draw_jump_labels(frame: &mut Frame, app: &App, text_area: Rect) {
+    let filtered = app.filtered_jump_targets();
+    let buf = frame.buffer_mut();
+    for target in filtered {
+        if target.line < app.viewport_top {
+            continue;
+        }
+        let y_off = target.line - app.viewport_top;
+        if y_off as u16 >= text_area.height {
+            continue;
+        }
+        let x = text_area.x + target.col as u16;
+        let y = text_area.y + y_off as u16;
+        if x >= text_area.x + text_area.width {
+            continue;
+        }
+        let style = Style::default()
+            .fg(Color::Black)
+            .bg(Color::Yellow)
+            .add_modifier(Modifier::BOLD);
+        buf.set_stringn(x, y, target.hint, text_area.width as usize, style);
+    }
+}
+
+fn draw_hover_overlay(frame: &mut Frame, lines: &[String]) {
+    let area = centered_rect(frame.area(), 90, 12);
+    frame.render_widget(Clear, area);
+    let block = Block::default().title("Hover").borders(Borders::ALL);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let items = lines
+        .iter()
+        .take(inner.height as usize)
+        .map(|line| ListItem::new(line.clone()))
+        .collect::<Vec<_>>();
+    frame.render_widget(List::new(items), inner);
+}
+
+fn draw_diagnostics_panel(frame: &mut Frame, app: &App) {
+    let area = Rect {
+        x: frame.area().x + frame.area().width.saturating_sub(50),
+        y: frame.area().y + 1,
+        width: 48.min(frame.area().width.saturating_sub(2)),
+        height: frame.area().height.saturating_sub(3),
+    };
+    frame.render_widget(Clear, area);
+    let block = Block::default().title("Diagnostics").borders(Borders::ALL);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let diagnostics = app.current_buffer_diagnostic_items();
+    let items = diagnostics
+        .into_iter()
+        .take(inner.height as usize)
+        .map(|diag| {
+            let sev = match diag.severity {
+                1 => "E",
+                2 => "W",
+                3 => "I",
+                _ => "H",
+            };
+            ListItem::new(format!(
+                "{} {}:{} {}",
+                sev,
+                diag.line + 1,
+                diag.col + 1,
+                diag.message
+            ))
+        })
+        .collect::<Vec<_>>();
+    frame.render_widget(List::new(items), inner);
+}
+
+fn centered_rect(area: Rect, width_pct: u16, height: u16) -> Rect {
+    let w = ((area.width as u32 * width_pct as u32) / 100) as u16;
+    let w = w.min(area.width.saturating_sub(2)).max(10);
     let h = height.min(area.height.saturating_sub(2)).max(3);
     Rect {
         x: area.x + (area.width.saturating_sub(w)) / 2,
