@@ -36,7 +36,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         } else {
             Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Min(1), Constraint::Length(1), Constraint::Length(1)])
+                .constraints([
+                    Constraint::Min(1),
+                    Constraint::Length(1),
+                    Constraint::Length(1),
+                ])
                 .split(frame.area())
         }
     } else {
@@ -82,7 +86,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             Style::default().fg(app.theme.ui.gutter_other)
         };
         gutter_lines.push(Line::from(Span::styled(
-            format!("{:>width$}", rel, width = (gutter_width as usize).saturating_sub(1)),
+            format!(
+                "{:>width$}",
+                rel,
+                width = (gutter_width as usize).saturating_sub(1)
+            ),
             gutter_style,
         )));
 
@@ -107,7 +115,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         None => format!(" {}", buffer_name),
     };
     let status = Paragraph::new(status_text);
-    let status_area = if show_minibuffer { layout[2] } else { layout[1] };
+    let status_area = if show_minibuffer {
+        layout[2]
+    } else {
+        layout[1]
+    };
     frame.render_widget(status, status_area);
 
     let mut mini_input_area = None;
@@ -123,7 +135,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 .split(mini_area);
             mini_input_area = Some(inner_mini[0]);
 
-            let input = Paragraph::new(format!("{}{}", app.minibuffer.prompt, app.minibuffer.input));
+            let input =
+                Paragraph::new(format!("{}{}", app.minibuffer.prompt, app.minibuffer.input));
             frame.render_widget(input, inner_mini[0]);
 
             let max_rows = inner_mini[1].height as usize;
@@ -301,7 +314,9 @@ fn draw_selection_overlay(frame: &mut Frame, app: &App, text_area: Rect) {
             continue;
         }
         let start_line = buffer.text.char_to_line(start.min(last_char));
-        let end_line = buffer.text.char_to_line(end.saturating_sub(1).min(last_char));
+        let end_line = buffer
+            .text
+            .char_to_line(end.saturating_sub(1).min(last_char));
         for line_idx in start_line..=end_line {
             if line_idx < app.viewport_top {
                 continue;

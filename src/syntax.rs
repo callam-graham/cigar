@@ -145,7 +145,9 @@ fn language_key(extension: Option<&str>) -> Option<&'static str> {
     {
         return Some("html");
     }
-    if ext.eq_ignore_ascii_case("xml") || ext.eq_ignore_ascii_case("xsd") || ext.eq_ignore_ascii_case("svg")
+    if ext.eq_ignore_ascii_case("xml")
+        || ext.eq_ignore_ascii_case("xsd")
+        || ext.eq_ignore_ascii_case("svg")
     {
         return Some("xml");
     }
@@ -191,14 +193,9 @@ fn setup_markdown_config() -> Option<HighlightConfiguration> {
 
 fn setup_python_config() -> Option<HighlightConfiguration> {
     let lang = tree_sitter_python::LANGUAGE.into();
-    let mut config = HighlightConfiguration::new(
-        lang,
-        "python",
-        tree_sitter_python::HIGHLIGHTS_QUERY,
-        "",
-        "",
-    )
-    .ok()?;
+    let mut config =
+        HighlightConfiguration::new(lang, "python", tree_sitter_python::HIGHLIGHTS_QUERY, "", "")
+            .ok()?;
     config.configure(HIGHLIGHT_NAMES);
     Some(config)
 }
@@ -233,42 +230,27 @@ fn setup_html_config() -> Option<HighlightConfiguration> {
 
 fn setup_xml_config() -> Option<HighlightConfiguration> {
     let lang = tree_sitter_xml::LANGUAGE_XML.into();
-    let mut config = HighlightConfiguration::new(
-        lang,
-        "xml",
-        tree_sitter_xml::XML_HIGHLIGHT_QUERY,
-        "",
-        "",
-    )
-    .ok()?;
+    let mut config =
+        HighlightConfiguration::new(lang, "xml", tree_sitter_xml::XML_HIGHLIGHT_QUERY, "", "")
+            .ok()?;
     config.configure(HIGHLIGHT_NAMES);
     Some(config)
 }
 
 fn setup_toml_config() -> Option<HighlightConfiguration> {
     let lang = tree_sitter_toml_ng::LANGUAGE.into();
-    let mut config = HighlightConfiguration::new(
-        lang,
-        "toml",
-        tree_sitter_toml_ng::HIGHLIGHTS_QUERY,
-        "",
-        "",
-    )
-    .ok()?;
+    let mut config =
+        HighlightConfiguration::new(lang, "toml", tree_sitter_toml_ng::HIGHLIGHTS_QUERY, "", "")
+            .ok()?;
     config.configure(HIGHLIGHT_NAMES);
     Some(config)
 }
 
 fn setup_yaml_config() -> Option<HighlightConfiguration> {
     let lang = tree_sitter_yaml::LANGUAGE.into();
-    let mut config = HighlightConfiguration::new(
-        lang,
-        "yaml",
-        tree_sitter_yaml::HIGHLIGHTS_QUERY,
-        "",
-        "",
-    )
-    .ok()?;
+    let mut config =
+        HighlightConfiguration::new(lang, "yaml", tree_sitter_yaml::HIGHLIGHTS_QUERY, "", "")
+            .ok()?;
     config.configure(HIGHLIGHT_NAMES);
     Some(config)
 }

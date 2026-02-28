@@ -22,7 +22,7 @@ use ropey::Rope;
 use crate::editor::{Buffer, EditorState};
 use crate::lsp::{CompletionItemData, DiagnosticItem, LspManager};
 use crate::syntax::SyntaxEngine;
-use crate::theme::{Theme, THEMES, default_theme, find_theme};
+use crate::theme::{THEMES, Theme, default_theme, find_theme};
 
 mod editor_input;
 mod helpers;
@@ -81,6 +81,7 @@ pub enum CommandId {
     LspDiagnostics,
     LspDiagnosticNext,
     LspDiagnosticPrev,
+    ExpandRegion,
     Quit,
 }
 
@@ -193,6 +194,11 @@ const COMMANDS: &[CommandSpec] = &[
         annotation: "Jump to previous diagnostic",
     },
     CommandSpec {
+        id: CommandId::ExpandRegion,
+        name: "expand-region",
+        annotation: "Expand selection semantically",
+    },
+    CommandSpec {
         id: CommandId::Quit,
         name: "quit",
         annotation: "Exit editor",
@@ -206,7 +212,11 @@ pub enum CandidateAction {
     Mark(usize),
     GotoLine(usize),
     File(PathBuf),
-    Ripgrep { path: PathBuf, line: usize, col: usize },
+    Ripgrep {
+        path: PathBuf,
+        line: usize,
+        col: usize,
+    },
     Theme(String),
     Completion(CompletionItemData),
 }
@@ -535,13 +545,15 @@ impl App {
                 }
             }
             MinibufferMode::FindFile => {
-                let path = self.find_file_selected_candidate_action().and_then(|action| {
-                    if let CandidateAction::File(path) = action {
-                        Some(path)
-                    } else {
-                        None
-                    }
-                });
+                let path = self
+                    .find_file_selected_candidate_action()
+                    .and_then(|action| {
+                        if let CandidateAction::File(path) = action {
+                            Some(path)
+                        } else {
+                            None
+                        }
+                    });
                 if let Some(path) = path {
                     let _ = self.preview_find_path(path);
                     self.center_cursor_in_view();
@@ -824,6 +836,9 @@ impl App {
             }
             CommandId::LspDiagnosticPrev => {
                 self.lsp_diag_jump(false);
+            }
+            CommandId::ExpandRegion => {
+                self.expand_region();
             }
             CommandId::Quit => {
                 self.status = "Bye".to_string();
@@ -1190,8 +1205,7 @@ impl App {
             return;
         };
         let text = self.editor.current().text.to_string();
-        self.lsp
-            .did_open(&path, language_id_for_path(&path), text);
+        self.lsp.did_open(&path, language_id_for_path(&path), text);
     }
 
     fn sync_all_lsp_documents(&mut self) {
@@ -1199,11 +1213,8 @@ impl App {
             let Some(path) = &buffer.path else {
                 continue;
             };
-            self.lsp.did_open(
-                path,
-                language_id_for_path(path),
-                buffer.text.to_string(),
-            );
+            self.lsp
+                .did_open(path, language_id_for_path(path), buffer.text.to_string());
         }
     }
 
@@ -1334,7 +1345,9 @@ impl App {
         }
 
         if let Some(diag) = target {
-            self.editor.current_mut().set_cursor_line_col(diag.line, diag.col);
+            self.editor
+                .current_mut()
+                .set_cursor_line_col(diag.line, diag.col);
             self.clear_selection();
             self.ensure_cursor_visible();
             self.status = format!(
@@ -1386,6 +1399,27 @@ impl App {
 
     fn clear_selection(&mut self) {
         self.editor.current_mut().clear_selection();
+    }
+
+    fn insert_newline(&mut self) {
+        self.delete_selection_if_any();
+        let use_smart_indent =
+            current_path_uses_smart_indent(self.editor.current().path.as_deref());
+        self.editor
+            .current_mut()
+            .insert_newline_with_smart_indent(use_smart_indent);
+        self.on_current_buffer_changed();
+        self.ensure_cursor_visible();
+    }
+
+    fn expand_region(&mut self) {
+        let Some((start, end)) = self.editor.current().expand_region_next() else {
+            self.status = "No larger region".to_string();
+            return;
+        };
+        self.editor.current_mut().set_primary_selection(start, end);
+        self.ensure_cursor_visible();
+        self.status = format!("Expanded region to {} chars", end.saturating_sub(start));
     }
 
     pub fn selection_ranges(&self) -> Vec<(usize, usize)> {
@@ -1534,7 +1568,56 @@ fn setup_terminal() -> Result<Terminal<CrosstermBackend<Stdout>>> {
 }
 
 fn is_in_git_dir(path: &Path) -> bool {
-    path.components().any(|component| component.as_os_str() == ".git")
+    path.components()
+        .any(|component| component.as_os_str() == ".git")
+}
+
+fn current_path_uses_smart_indent(path: Option<&Path>) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
+    let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "rs" | "py"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "jsx"
+            | "ts"
+            | "tsx"
+            | "java"
+            | "c"
+            | "h"
+            | "cc"
+            | "cpp"
+            | "cxx"
+            | "hpp"
+            | "go"
+            | "rb"
+            | "php"
+            | "swift"
+            | "kt"
+            | "kts"
+            | "scala"
+            | "cs"
+            | "lua"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "css"
+            | "scss"
+            | "sass"
+            | "html"
+            | "xml"
+            | "json"
+            | "jsonc"
+            | "yaml"
+            | "yml"
+            | "toml"
+    )
 }
 
 fn restore_terminal(mut terminal: Terminal<CrosstermBackend<Stdout>>) -> Result<()> {

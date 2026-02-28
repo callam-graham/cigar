@@ -21,7 +21,9 @@ impl App {
             && key.modifiers.contains(KeyModifiers::ALT)
         {
             self.leader_pending = true;
-            self.status = "Leader active: Ctrl+Alt+C buffer, f find, r ripgrep".to_string();
+            self.status =
+                "Leader active: Ctrl+Alt+C buffer, c find, r ripgrep, Ctrl+Z definition"
+                    .to_string();
             return;
         }
 
@@ -87,6 +89,11 @@ impl App {
             (KeyCode::Char('k'), m) if m.contains(KeyModifiers::ALT) => {
                 self.clear_selection();
                 self.lsp_hover();
+            }
+            (KeyCode::Char('n'), m)
+                if m.contains(KeyModifiers::CONTROL) && m.contains(KeyModifiers::ALT) =>
+            {
+                self.expand_region();
             }
             (KeyCode::Char('n'), m) if m.contains(KeyModifiers::ALT) => {
                 self.clear_selection();
@@ -174,10 +181,7 @@ impl App {
                 self.ensure_cursor_visible();
             }
             (KeyCode::Enter, _) => {
-                self.delete_selection_if_any();
-                self.editor.current_mut().insert_char('\n');
-                self.on_current_buffer_changed();
-                self.ensure_cursor_visible();
+                self.insert_newline();
             }
             (KeyCode::Char(ch), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
                 self.delete_selection_if_any();
@@ -197,13 +201,17 @@ impl App {
                 self.clear_selection();
                 self.open_buffer_picker();
             }
-            (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'f') => {
+            (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'c') => {
                 self.clear_selection();
                 self.open_find_file_picker();
             }
             (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'r') => {
                 self.clear_selection();
                 self.open_ripgrep_picker();
+            }
+            (KeyCode::Char('z'), m) if m.contains(KeyModifiers::CONTROL) => {
+                self.clear_selection();
+                self.lsp_goto_definition();
             }
             (KeyCode::PageUp, _) => {
                 self.clear_selection();
@@ -214,7 +222,9 @@ impl App {
             (KeyCode::PageDown, _) => {
                 self.clear_selection();
                 let last = self.editor.current().line_count().saturating_sub(1);
-                self.editor.current_mut().set_cursor_line_col(last, usize::MAX);
+                self.editor
+                    .current_mut()
+                    .set_cursor_line_col(last, usize::MAX);
                 self.center_cursor_in_view();
                 self.status = "Moved to end of file".to_string();
             }
@@ -322,7 +332,9 @@ impl App {
     }
 
     fn move_vertical(&mut self, direction: isize, selecting: bool) {
-        self.editor.current_mut().move_vertical(direction, selecting);
+        self.editor
+            .current_mut()
+            .move_vertical(direction, selecting);
         self.ensure_cursor_visible();
     }
 }

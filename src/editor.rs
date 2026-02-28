@@ -37,7 +37,9 @@ impl Buffer {
             id,
             name: "*scratch*".to_string(),
             path: None,
-            text: Rope::from_str("Welcome to Cigar.\n\nAlt+X or F4 opens the command minibuffer.\n"),
+            text: Rope::from_str(
+                "Welcome to Cigar.\n\nAlt+X or F4 opens the command minibuffer.\n",
+            ),
             cursor: 0,
             secondary_cursors: Vec::new(),
             selection_anchor: None,
@@ -128,6 +130,30 @@ impl Buffer {
     pub fn clear_selection(&mut self) {
         self.selection_anchor = None;
         self.secondary_selection_anchors.fill(None);
+    }
+
+    pub fn primary_selection_range(&self) -> Option<(usize, usize)> {
+        let anchor = self.selection_anchor?;
+        if anchor == self.cursor {
+            None
+        } else {
+            Some((anchor.min(self.cursor), anchor.max(self.cursor)))
+        }
+    }
+
+    pub fn set_primary_selection(&mut self, start: usize, end: usize) {
+        let len = self.len_chars();
+        let start = start.min(len);
+        let end = end.min(len);
+        self.secondary_cursors.clear();
+        self.secondary_selection_anchors.clear();
+        if start >= end {
+            self.selection_anchor = None;
+            self.cursor = start;
+            return;
+        }
+        self.selection_anchor = Some(start);
+        self.cursor = end;
     }
 
     pub fn selection_ranges(&self) -> Vec<(usize, usize)> {
@@ -300,6 +326,37 @@ impl Buffer {
                 new_secondary.push(new_pos);
             }
             delta += 1;
+        }
+
+        self.cursor = new_primary;
+        self.secondary_cursors = new_secondary;
+        self.selection_anchor = None;
+        self.secondary_selection_anchors = vec![None; self.secondary_cursors.len()];
+        self.normalize_secondary_pairs();
+        self.dirty = true;
+        self.text_revision = self.text_revision.saturating_add(1);
+    }
+
+    pub fn insert_newline_with_smart_indent(&mut self, smart_indent: bool) {
+        self.record_undo_snapshot();
+        let source = self.text.clone();
+        let positions = self.sorted_unique_cursors();
+        let old_primary = self.cursor;
+        let mut delta = 0usize;
+        let mut new_primary = old_primary;
+        let mut new_secondary = Vec::new();
+
+        for pos in positions {
+            let insert = smart_indent_insert(&source, pos, smart_indent);
+            let idx = pos + delta;
+            self.text.insert(idx, &insert);
+            let new_pos = idx + insert.chars().count();
+            if pos == old_primary {
+                new_primary = new_pos;
+            } else {
+                new_secondary.push(new_pos);
+            }
+            delta += insert.chars().count();
         }
 
         self.cursor = new_primary;
@@ -501,6 +558,77 @@ impl Buffer {
     pub fn set_cursor_line_col(&mut self, line: usize, col: usize) {
         self.cursor = self.char_index_for_line_col(line, col);
         self.clear_selection();
+    }
+
+    pub fn expand_region_next(&self) -> Option<(usize, usize)> {
+        let len = self.len_chars();
+        if len == 0 {
+            return None;
+        }
+        let current = self
+            .primary_selection_range()
+            .unwrap_or((self.cursor.min(len), self.cursor.min(len)));
+        let text = self.text.to_string();
+        let chars: Vec<char> = text.chars().collect();
+        let mut candidates = Vec::new();
+
+        let pivot = if current.0 < current.1 {
+            current.0
+        } else {
+            self.cursor.min(len.saturating_sub(1))
+        };
+
+        let mut has_word_candidate = false;
+        if let Some(word) = word_range_at(&chars, pivot)
+            && range_contains(word, current)
+        {
+            has_word_candidate = true;
+            candidates.push(word);
+        }
+        if current.0 == current.1
+            && !has_word_candidate
+            && let Some(ch) = char_range_at(self.cursor.min(len), len)
+        {
+            candidates.push(ch);
+        }
+
+        for quote in ['"', '\'', '`'] {
+            if let Some((left, right)) = enclosing_quote_range(&chars, current.0, current.1, quote)
+            {
+                if left + 1 <= right {
+                    candidates.push((left + 1, right));
+                }
+                candidates.push((left, right + 1));
+            }
+        }
+
+        for (open, close) in [('(', ')'), ('[', ']'), ('{', '}')] {
+            if let Some((left, right)) =
+                enclosing_pair_range(&chars, current.0, current.1, open, close)
+            {
+                if left + 1 <= right {
+                    candidates.push((left + 1, right));
+                }
+                candidates.push((left, right + 1));
+            }
+        }
+
+        if let Some(line_range) = line_range_for_selection(self, current.0, current.1) {
+            candidates.push(line_range);
+            if let Some(paragraph_range) =
+                paragraph_range_for_selection(self, line_range.0, line_range.1)
+            {
+                candidates.push(paragraph_range);
+            }
+        }
+        candidates.push((0, len));
+
+        candidates.retain(|(start, end)| start < end && *start <= current.0 && *end >= current.1);
+        candidates.sort_by_key(|(start, end)| (end - start, *start, *end));
+        candidates.dedup();
+        candidates
+            .into_iter()
+            .find(|candidate| is_strict_superset(*candidate, current))
     }
 
     fn move_word_left_single(&self, cursor: usize) -> usize {
@@ -738,6 +866,294 @@ fn is_word_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_'
 }
 
+fn char_range_at(cursor: usize, len: usize) -> Option<(usize, usize)> {
+    if len == 0 {
+        return None;
+    }
+    if cursor < len {
+        Some((cursor, cursor + 1))
+    } else {
+        Some((len.saturating_sub(1), len))
+    }
+}
+
+fn word_range_at(chars: &[char], index: usize) -> Option<(usize, usize)> {
+    if chars.is_empty() {
+        return None;
+    }
+    let mut idx = index.min(chars.len().saturating_sub(1));
+    if !is_word_char(chars[idx]) {
+        if idx > 0 && is_word_char(chars[idx - 1]) {
+            idx -= 1;
+        } else {
+            return None;
+        }
+    }
+    let mut start = idx;
+    while start > 0 && is_word_char(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = idx + 1;
+    while end < chars.len() && is_word_char(chars[end]) {
+        end += 1;
+    }
+    Some((start, end))
+}
+
+fn range_contains(container: (usize, usize), inner: (usize, usize)) -> bool {
+    container.0 <= inner.0 && container.1 >= inner.1
+}
+
+fn is_strict_superset(container: (usize, usize), inner: (usize, usize)) -> bool {
+    range_contains(container, inner) && (container.0 < inner.0 || container.1 > inner.1)
+}
+
+fn enclosing_quote_range(
+    chars: &[char],
+    start: usize,
+    end: usize,
+    quote: char,
+) -> Option<(usize, usize)> {
+    if chars.is_empty() {
+        return None;
+    }
+    let bounded_start = start.min(chars.len().saturating_sub(1));
+    let bounded_end = end.min(chars.len());
+    let mut best: Option<(usize, usize)> = None;
+
+    for left in (0..=bounded_start).rev() {
+        if chars[left] != quote || is_escaped(chars, left) {
+            continue;
+        }
+        let mut right = left + 1;
+        while right < chars.len() {
+            if chars[right] == quote && !is_escaped(chars, right) {
+                if left <= start && right + 1 >= bounded_end {
+                    let candidate = (left, right);
+                    if best
+                        .map(|old| (old.1 - old.0) > (candidate.1 - candidate.0))
+                        .unwrap_or(true)
+                    {
+                        best = Some(candidate);
+                    }
+                }
+                break;
+            }
+            right += 1;
+        }
+    }
+    best
+}
+
+fn is_escaped(chars: &[char], idx: usize) -> bool {
+    if idx == 0 {
+        return false;
+    }
+    let mut backslashes = 0usize;
+    let mut cur = idx;
+    while cur > 0 {
+        let prev = cur - 1;
+        if chars[prev] == '\\' {
+            backslashes += 1;
+            cur -= 1;
+        } else {
+            break;
+        }
+    }
+    backslashes % 2 == 1
+}
+
+fn enclosing_pair_range(
+    chars: &[char],
+    start: usize,
+    end: usize,
+    open: char,
+    close: char,
+) -> Option<(usize, usize)> {
+    if chars.is_empty() {
+        return None;
+    }
+    let bounded_start = start.min(chars.len().saturating_sub(1));
+    let bounded_end = end.min(chars.len());
+    let mut best: Option<(usize, usize)> = None;
+
+    for left in (0..=bounded_start).rev() {
+        if chars[left] != open {
+            continue;
+        }
+        let mut depth = 0usize;
+        for (right, ch) in chars.iter().enumerate().skip(left) {
+            if *ch == open {
+                depth += 1;
+            } else if *ch == close {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    if left <= start && right + 1 >= bounded_end {
+                        let candidate = (left, right);
+                        if best
+                            .map(|old| (old.1 - old.0) > (candidate.1 - candidate.0))
+                            .unwrap_or(true)
+                        {
+                            best = Some(candidate);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    best
+}
+
+fn line_range_for_selection(buffer: &Buffer, start: usize, end: usize) -> Option<(usize, usize)> {
+    let len = buffer.len_chars();
+    if len == 0 {
+        return None;
+    }
+    let start_ref = start.min(len.saturating_sub(1));
+    let end_ref = if end > start {
+        end.saturating_sub(1).min(len.saturating_sub(1))
+    } else {
+        start_ref
+    };
+    let start_line = buffer.text.char_to_line(start_ref);
+    let end_line = buffer.text.char_to_line(end_ref);
+    let line_start = buffer.text.line_to_char(start_line);
+    let line_end = buffer.text.line_to_char(end_line + 1);
+    Some((line_start, line_end))
+}
+
+fn paragraph_range_for_selection(
+    buffer: &Buffer,
+    line_start_char: usize,
+    line_end_char: usize,
+) -> Option<(usize, usize)> {
+    let total_lines = buffer.line_count();
+    if total_lines == 0 {
+        return None;
+    }
+    let start_line = buffer
+        .text
+        .char_to_line(line_start_char.min(buffer.len_chars()));
+    let end_ref = line_end_char.saturating_sub(1).min(buffer.len_chars());
+    let end_line = if buffer.len_chars() == 0 {
+        0
+    } else {
+        buffer
+            .text
+            .char_to_line(end_ref.min(buffer.len_chars().saturating_sub(1)))
+    };
+    let mut top = start_line;
+    while top > 0 && !line_is_blank(&buffer.text, top - 1) {
+        top -= 1;
+    }
+    let mut bottom = end_line;
+    while bottom + 1 < total_lines && !line_is_blank(&buffer.text, bottom + 1) {
+        bottom += 1;
+    }
+    let para_start = buffer.text.line_to_char(top);
+    let para_end = buffer.text.line_to_char(bottom + 1);
+    Some((para_start, para_end))
+}
+
+fn line_is_blank(text: &Rope, line: usize) -> bool {
+    text.line(line).to_string().trim().is_empty()
+}
+
+fn smart_indent_insert(text: &Rope, pos: usize, smart_indent: bool) -> String {
+    if !smart_indent {
+        return "\n".to_string();
+    }
+    let len = text.len_chars();
+    let pos = pos.min(len);
+    let line = if len == 0 {
+        0
+    } else {
+        text.char_to_line(pos.min(len.saturating_sub(1)))
+    };
+    let line_start = text.line_to_char(line);
+    let line_end = text.line_to_char(line + 1);
+    let before = text.slice(line_start..pos).to_string();
+    let after = text.slice(pos..line_end).to_string();
+    let mut indent = leading_whitespace(&before);
+
+    if before.trim().is_empty()
+        && let Some(prev_indent) = nearest_nonblank_indent(text, line)
+    {
+        indent = prev_indent;
+    }
+
+    let indent_unit = infer_indent_unit(text, line);
+    let trimmed_before = before.trim_end();
+    let next_non_ws = after.chars().find(|ch| !ch.is_whitespace());
+    let opens_block = trimmed_before.ends_with('{')
+        || trimmed_before.ends_with('(')
+        || trimmed_before.ends_with('[')
+        || trimmed_before.ends_with(':');
+    let closes_block = matches!(next_non_ws, Some('}') | Some(')') | Some(']'));
+
+    if opens_block {
+        indent.push_str(&indent_unit);
+    } else if closes_block {
+        indent = dedent_once(&indent, &indent_unit);
+    }
+    format!("\n{indent}")
+}
+
+fn leading_whitespace(input: &str) -> String {
+    input.chars().take_while(|ch| ch.is_whitespace()).collect()
+}
+
+fn nearest_nonblank_indent(text: &Rope, from_line: usize) -> Option<String> {
+    if from_line == 0 {
+        return None;
+    }
+    for line in (0..from_line).rev() {
+        let content = text.line(line).to_string();
+        if content.trim().is_empty() {
+            continue;
+        }
+        return Some(leading_whitespace(&content));
+    }
+    None
+}
+
+fn infer_indent_unit(text: &Rope, from_line: usize) -> String {
+    let mut smallest_spaces: Option<usize> = None;
+    for line in (0..=from_line).rev() {
+        let content = text.line(line).to_string();
+        if content.trim().is_empty() {
+            continue;
+        }
+        let indent = leading_whitespace(&content);
+        if indent.contains('\t') {
+            return "\t".to_string();
+        }
+        let spaces = indent.chars().take_while(|ch| *ch == ' ').count();
+        if spaces > 0 {
+            smallest_spaces = Some(match smallest_spaces {
+                Some(current) => current.min(spaces),
+                None => spaces,
+            });
+        }
+    }
+    match smallest_spaces {
+        Some(spaces) if spaces <= 2 => " ".repeat(spaces),
+        Some(_) => "    ".to_string(),
+        None => "    ".to_string(),
+    }
+}
+
+fn dedent_once(indent: &str, unit: &str) -> String {
+    if let Some(dedented) = indent.strip_suffix(unit) {
+        return dedented.to_string();
+    }
+    indent
+        .chars()
+        .take(indent.chars().count().saturating_sub(1))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::Buffer;
@@ -784,5 +1200,32 @@ mod tests {
         assert_eq!(b.selection_ranges(), vec![(0, 2), (4, 6)]);
         assert!(b.delete_selections());
         assert_eq!(b.text.to_string(), "c\nf");
+    }
+
+    #[test]
+    fn smart_newline_indents_after_brace() {
+        let mut b = Buffer::scratch(0);
+        b.text = ropey::Rope::from_str("fn main() {\n}");
+        b.set_cursor_line_col(0, usize::MAX);
+        b.insert_newline_with_smart_indent(true);
+        assert_eq!(b.text.to_string(), "fn main() {\n    \n}");
+    }
+
+    #[test]
+    fn expand_region_progresses_word_line_buffer() {
+        let mut b = Buffer::scratch(0);
+        b.text = ropey::Rope::from_str("let answer = value;\nlet other = 1;\n");
+        b.set_cursor_line_col(0, 13);
+
+        let word = b.expand_region_next().expect("word");
+        b.set_primary_selection(word.0, word.1);
+        assert_eq!(b.text_range(word.0, word.1), "value");
+
+        let line = b.expand_region_next().expect("line");
+        b.set_primary_selection(line.0, line.1);
+        assert_eq!(b.text_range(line.0, line.1), "let answer = value;\n");
+
+        let whole = b.expand_region_next().expect("whole");
+        assert_eq!(whole, (0, b.len_chars()));
     }
 }

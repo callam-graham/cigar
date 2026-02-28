@@ -299,7 +299,12 @@ impl LspManager {
         Ok(parse_goto_result(result))
     }
 
-    pub fn hover(&mut self, path: &Path, line: usize, col: usize) -> Result<Option<String>, String> {
+    pub fn hover(
+        &mut self,
+        path: &Path,
+        line: usize,
+        col: usize,
+    ) -> Result<Option<String>, String> {
         let Some(session) = self.session.as_mut() else {
             return Err("LSP is not running".to_string());
         };
@@ -506,7 +511,10 @@ fn wait_for_response(
             return Err("LSP request timed out".to_string());
         }
         let wait = deadline.saturating_duration_since(now);
-        match session.rx.recv_timeout(wait.min(Duration::from_millis(100))) {
+        match session
+            .rx
+            .recv_timeout(wait.min(Duration::from_millis(100)))
+        {
             Ok(message) => {
                 if message.get("method").is_some() {
                     notification_backlog.push_back(message);
@@ -592,10 +600,8 @@ fn parse_goto_result(result: &Value) -> Option<GotoLocation> {
 }
 
 fn parse_single_location(value: &Value) -> Option<GotoLocation> {
-    if let (Some(uri), Some(range)) = (
-        value.get("uri").and_then(Value::as_str),
-        value.get("range"),
-    ) {
+    if let (Some(uri), Some(range)) = (value.get("uri").and_then(Value::as_str), value.get("range"))
+    {
         return build_location(uri, range);
     }
 
@@ -716,12 +722,18 @@ fn parse_text_edit(
         return (new_text, line, col, line, col);
     };
 
-    let sl = start.get("line").and_then(Value::as_u64).unwrap_or(line as u64) as usize;
+    let sl = start
+        .get("line")
+        .and_then(Value::as_u64)
+        .unwrap_or(line as u64) as usize;
     let sc = start
         .get("character")
         .and_then(Value::as_u64)
         .unwrap_or(col as u64) as usize;
-    let el = end.get("line").and_then(Value::as_u64).unwrap_or(line as u64) as usize;
+    let el = end
+        .get("line")
+        .and_then(Value::as_u64)
+        .unwrap_or(line as u64) as usize;
     let ec = end
         .get("character")
         .and_then(Value::as_u64)
