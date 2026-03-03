@@ -337,6 +337,78 @@ impl Buffer {
         self.text_revision = self.text_revision.saturating_add(1);
     }
 
+    pub fn insert_paired_delimiter(&mut self, opening: char, closing: char) {
+        if self.wrap_selections_with_delimiters(opening, closing) {
+            return;
+        }
+        self.record_undo_snapshot();
+        let positions = self.sorted_unique_cursors();
+        let old_primary = self.cursor;
+        let mut delta = 0usize;
+        let mut new_primary = old_primary;
+        let mut new_secondary = Vec::new();
+
+        for pos in positions {
+            let idx = pos + delta;
+            self.text.insert_char(idx, opening);
+            self.text.insert_char(idx + 1, closing);
+            let new_pos = idx + 1;
+            if pos == old_primary {
+                new_primary = new_pos;
+            } else {
+                new_secondary.push(new_pos);
+            }
+            delta += 2;
+        }
+
+        self.cursor = new_primary;
+        self.secondary_cursors = new_secondary;
+        self.selection_anchor = None;
+        self.secondary_selection_anchors = vec![None; self.secondary_cursors.len()];
+        self.normalize_secondary_pairs();
+        self.dirty = true;
+        self.text_revision = self.text_revision.saturating_add(1);
+    }
+
+    fn wrap_selections_with_delimiters(&mut self, opening: char, closing: char) -> bool {
+        let ranges = self.selection_ranges();
+        if ranges.is_empty() {
+            return false;
+        }
+
+        self.record_undo_snapshot();
+        let merged = merge_ranges(ranges);
+        let old_primary = self.cursor;
+        let old_secondary = self.secondary_cursors.clone();
+        let mut insertion_points = Vec::with_capacity(merged.len() * 2);
+        let mut delta = 0usize;
+
+        for (start, end) in merged {
+            let adj_start = start + delta;
+            self.text.insert_char(adj_start, opening);
+            delta += 1;
+
+            let adj_end = end + delta;
+            self.text.insert_char(adj_end, closing);
+            delta += 1;
+
+            insertion_points.push(start);
+            insertion_points.push(end);
+        }
+
+        self.cursor = map_cursor_after_insertions(old_primary, &insertion_points);
+        self.secondary_cursors = old_secondary
+            .into_iter()
+            .map(|pos| map_cursor_after_insertions(pos, &insertion_points))
+            .collect();
+        self.selection_anchor = None;
+        self.secondary_selection_anchors = vec![None; self.secondary_cursors.len()];
+        self.normalize_secondary_pairs();
+        self.dirty = true;
+        self.text_revision = self.text_revision.saturating_add(1);
+        true
+    }
+
     pub fn insert_newline_with_smart_indent(&mut self, smart_indent: bool) {
         self.record_undo_snapshot();
         let source = self.text.clone();
@@ -403,40 +475,81 @@ impl Buffer {
 
     pub fn backspace(&mut self) {
         let positions = self.sorted_unique_cursors();
-        if positions.iter().all(|pos| *pos == 0) {
-            return;
-        }
+        let len = self.len_chars();
+        let mut ranges = Vec::new();
 
-        self.record_undo_snapshot();
-        let old_primary = self.cursor;
-        let mut deleted = 0usize;
-        let mut new_primary = old_primary;
-        let mut new_secondary = Vec::new();
-
-        for pos in positions {
+        for pos in positions.iter().copied() {
             if pos == 0 {
-                if pos == old_primary {
-                    new_primary = 0;
-                } else {
-                    new_secondary.push(0);
-                }
                 continue;
             }
 
             let start = pos - 1;
-            let adj = start.saturating_sub(deleted);
-            self.text.remove(adj..adj + 1);
-            let new_pos = pos.saturating_sub(1).saturating_sub(deleted);
-            if pos == old_primary {
-                new_primary = new_pos;
-            } else {
-                new_secondary.push(new_pos);
+            let mut end = pos;
+            if pos < len && is_matching_pair(self.text.char(start), self.text.char(pos)) {
+                end = pos + 1;
             }
-            deleted += 1;
+            ranges.push((start, end));
         }
 
-        self.cursor = new_primary;
-        self.secondary_cursors = new_secondary;
+        if ranges.is_empty() {
+            return;
+        }
+
+        self.record_undo_snapshot();
+        let merged = merge_ranges(ranges);
+        let old_primary = self.cursor;
+        let old_secondary = self.secondary_cursors.clone();
+
+        for &(start, end) in merged.iter().rev() {
+            self.text.remove(start..end);
+        }
+
+        self.cursor = map_cursor_after_deletions(old_primary, &merged);
+        self.secondary_cursors = old_secondary
+            .into_iter()
+            .map(|pos| map_cursor_after_deletions(pos, &merged))
+            .collect();
+        self.selection_anchor = None;
+        self.secondary_selection_anchors = vec![None; self.secondary_cursors.len()];
+        self.normalize_secondary_pairs();
+        self.dirty = true;
+        self.text_revision = self.text_revision.saturating_add(1);
+    }
+
+    pub fn delete_forward(&mut self) {
+        let len = self.len_chars();
+        let positions = self.sorted_unique_cursors();
+        let mut ranges = Vec::new();
+
+        for pos in positions.iter().copied() {
+            if pos >= len {
+                continue;
+            }
+            let mut end = pos + 1;
+            if end < len && is_matching_pair(self.text.char(pos), self.text.char(end)) {
+                end += 1;
+            }
+            ranges.push((pos, end));
+        }
+
+        if ranges.is_empty() {
+            return;
+        }
+
+        self.record_undo_snapshot();
+        let merged = merge_ranges(ranges);
+        let old_primary = self.cursor;
+        let old_secondary = self.secondary_cursors.clone();
+
+        for &(start, end) in merged.iter().rev() {
+            self.text.remove(start..end);
+        }
+
+        self.cursor = map_cursor_after_deletions(old_primary, &merged);
+        self.secondary_cursors = old_secondary
+            .into_iter()
+            .map(|pos| map_cursor_after_deletions(pos, &merged))
+            .collect();
         self.selection_anchor = None;
         self.secondary_selection_anchors = vec![None; self.secondary_cursors.len()];
         self.normalize_secondary_pairs();
@@ -560,6 +673,59 @@ impl Buffer {
         self.clear_selection();
     }
 
+    pub fn set_cursors(&mut self, primary: usize, secondary: Vec<usize>) {
+        let len = self.len_chars();
+        self.cursor = primary.min(len);
+        self.secondary_cursors = secondary.into_iter().map(|pos| pos.min(len)).collect();
+        self.selection_anchor = None;
+        self.secondary_selection_anchors = vec![None; self.secondary_cursors.len()];
+        self.normalize_secondary_pairs();
+    }
+
+    pub fn move_to_char_forward(&mut self, target: char) -> bool {
+        let mut moved = false;
+        if let Some(next) = self.move_to_char_forward_single(self.cursor, target) {
+            self.cursor = next;
+            moved = true;
+        }
+        let old = self.secondary_cursors.clone();
+        self.secondary_cursors = old
+            .into_iter()
+            .map(|cursor| {
+                if let Some(next) = self.move_to_char_forward_single(cursor, target) {
+                    moved = true;
+                    next
+                } else {
+                    cursor
+                }
+            })
+            .collect();
+        self.clear_selection();
+        moved
+    }
+
+    pub fn move_to_char_backward(&mut self, target: char) -> bool {
+        let mut moved = false;
+        if let Some(next) = self.move_to_char_backward_single(self.cursor, target) {
+            self.cursor = next;
+            moved = true;
+        }
+        let old = self.secondary_cursors.clone();
+        self.secondary_cursors = old
+            .into_iter()
+            .map(|cursor| {
+                if let Some(next) = self.move_to_char_backward_single(cursor, target) {
+                    moved = true;
+                    next
+                } else {
+                    cursor
+                }
+            })
+            .collect();
+        self.clear_selection();
+        moved
+    }
+
     pub fn expand_region_next(&self) -> Option<(usize, usize)> {
         let len = self.len_chars();
         if len == 0 {
@@ -662,6 +828,46 @@ impl Buffer {
             idx += 1;
         }
         idx.min(len)
+    }
+
+    fn move_to_char_forward_single(&self, cursor: usize, target: char) -> Option<usize> {
+        let len = self.len_chars();
+        if len == 0 || cursor >= len {
+            return None;
+        }
+        let line = self.text.char_to_line(cursor);
+        let line_end = self.text.line_to_char(line + 1);
+        let search_start = (cursor + 1).min(line_end);
+        for idx in search_start..line_end {
+            let ch = self.text.char(idx);
+            if ch == '\n' {
+                break;
+            }
+            if ch == target {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    fn move_to_char_backward_single(&self, cursor: usize, target: char) -> Option<usize> {
+        let len = self.len_chars();
+        if len == 0 || cursor == 0 {
+            return None;
+        }
+        let clamped = cursor.min(len);
+        let line = self.text.char_to_line(clamped.saturating_sub(1));
+        let line_start = self.text.line_to_char(line);
+        let search_end = clamped.saturating_sub(1);
+        for idx in (line_start..=search_end).rev() {
+            if self.text.char(idx) == target {
+                return Some(idx);
+            }
+            if idx == 0 {
+                break;
+            }
+        }
+        None
     }
 
     fn sorted_unique_cursors(&self) -> Vec<usize> {
@@ -774,6 +980,18 @@ fn map_cursor_after_deletions(pos: usize, ranges: &[(usize, usize)]) -> usize {
     pos.saturating_sub(deleted_before)
 }
 
+fn map_cursor_after_insertions(pos: usize, insertion_points: &[usize]) -> usize {
+    let mut inserted_before_or_at = 0usize;
+    for &point in insertion_points {
+        if point <= pos {
+            inserted_before_or_at += 1;
+        } else {
+            break;
+        }
+    }
+    pos + inserted_before_or_at
+}
+
 fn merge_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     if ranges.is_empty() {
         return ranges;
@@ -790,6 +1008,13 @@ fn merge_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
         }
     }
     merged
+}
+
+fn is_matching_pair(opening: char, closing: char) -> bool {
+    matches!(
+        (opening, closing),
+        ('(', ')') | ('[', ']') | ('<', '>') | ('"', '"') | ('\'', '\'')
+    )
 }
 
 #[derive(Debug)]
@@ -1187,6 +1412,47 @@ mod tests {
         assert_eq!(b.text.to_string(), "aXb\ncXd");
         b.backspace();
         assert_eq!(b.text.to_string(), "ab\ncd");
+    }
+
+    #[test]
+    fn insert_paired_delimiter_places_cursor_between() {
+        let mut b = Buffer::scratch(0);
+        b.text = ropey::Rope::from_str("abc");
+        b.set_cursor_line_col(0, 1);
+        b.insert_paired_delimiter('(', ')');
+        assert_eq!(b.text.to_string(), "a()bc");
+        assert_eq!(b.cursor, 2);
+    }
+
+    #[test]
+    fn insert_paired_delimiter_wraps_selection() {
+        let mut b = Buffer::scratch(0);
+        b.text = ropey::Rope::from_str("word");
+        b.set_primary_selection(0, 4);
+        b.insert_paired_delimiter('(', ')');
+        assert_eq!(b.text.to_string(), "(word)");
+        assert_eq!(b.cursor, 6);
+        assert!(b.selection_ranges().is_empty());
+    }
+
+    #[test]
+    fn backspace_deletes_empty_delimiter_pair() {
+        let mut b = Buffer::scratch(0);
+        b.text = ropey::Rope::from_str("()");
+        b.set_cursor_line_col(0, 1);
+        b.backspace();
+        assert_eq!(b.text.to_string(), "");
+        assert_eq!(b.cursor, 0);
+    }
+
+    #[test]
+    fn delete_forward_deletes_empty_delimiter_pair() {
+        let mut b = Buffer::scratch(0);
+        b.text = ropey::Rope::from_str("()");
+        b.set_cursor_line_col(0, 0);
+        b.delete_forward();
+        assert_eq!(b.text.to_string(), "");
+        assert_eq!(b.cursor, 0);
     }
 
     #[test]

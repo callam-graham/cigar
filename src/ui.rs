@@ -1,4 +1,5 @@
 use ratatui::Frame;
+use ratatui::layout::Alignment;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
@@ -107,20 +108,31 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_secondary_cursors(frame, app, cols[1], &secondary_cursors);
 
     if app.jump.is_some() {
-        draw_jump_labels(frame, app, cols[1]);
+        draw_jump_labels(frame, app, cols[0], cols[1]);
     }
 
-    let status_text = match app.git_branch() {
-        Some(branch) => format!(" {} | {}", buffer_name, branch),
-        None => format!(" {}", buffer_name),
-    };
-    let status = Paragraph::new(status_text);
     let status_area = if show_minibuffer {
         layout[2]
     } else {
         layout[1]
     };
-    frame.render_widget(status, status_area);
+    let status_right = format!("Ln {} Col {}", cursor_line + 1, cursor_col + 1);
+    let status_left = match app.git_branch() {
+        Some(branch) => format!(" {} | {} | {}", buffer_name, branch, app.lsp.status_brief()),
+        None => format!(" {} | {}", buffer_name, app.lsp.status_brief()),
+    };
+    let status_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Min(1),
+            Constraint::Length((status_right.chars().count() as u16).saturating_add(1)),
+        ])
+        .split(status_area);
+    frame.render_widget(Paragraph::new(status_left), status_cols[0]);
+    frame.render_widget(
+        Paragraph::new(status_right).alignment(Alignment::Right),
+        status_cols[1],
+    );
 
     let mut mini_input_area = None;
     if show_minibuffer {
@@ -349,9 +361,28 @@ fn draw_selection_overlay(frame: &mut Frame, app: &App, text_area: Rect) {
         }
     }
 }
-fn draw_jump_labels(frame: &mut Frame, app: &App, text_area: Rect) {
+fn draw_jump_labels(frame: &mut Frame, app: &App, gutter_area: Rect, text_area: Rect) {
     let filtered = app.filtered_jump_targets();
     let buf = frame.buffer_mut();
+    if app.jump_is_line_mode() {
+        for target in filtered {
+            if target.line < app.viewport_top {
+                continue;
+            }
+            let y_off = target.line - app.viewport_top;
+            if y_off as u16 >= gutter_area.height {
+                continue;
+            }
+            let x = gutter_area.x;
+            let y = gutter_area.y + y_off as u16;
+            let style = Style::default()
+                .fg(app.theme.ui.jump_hint_fg)
+                .bg(app.theme.ui.jump_hint_bg)
+                .add_modifier(Modifier::BOLD);
+            buf.set_stringn(x, y, target.hint, gutter_area.width as usize, style);
+        }
+        return;
+    }
     for target in filtered {
         if target.line < app.viewport_top {
             continue;

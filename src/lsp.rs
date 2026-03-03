@@ -64,6 +64,31 @@ pub struct DiagnosticItem {
 }
 
 impl LspManager {
+    pub fn current_command(&self) -> Option<&str> {
+        self.session
+            .as_ref()
+            .map(|session| session.command.as_str())
+    }
+
+    pub fn health_check(&self) -> String {
+        let checks = [("Rust", "rust-analyzer"), ("Python", "pylsp")];
+        let mut lines = Vec::new();
+        for (lang, cmd) in checks {
+            lines.push(command_health_line(lang, cmd));
+        }
+        lines.join(" | ")
+    }
+
+    pub fn status_brief(&self) -> String {
+        if let Some(session) = &self.session {
+            return format!("LSP: {}", session.command);
+        }
+        if let Some(err) = &self.last_error {
+            return format!("LSP: stopped ({err})");
+        }
+        "LSP: stopped".to_string()
+    }
+
     pub fn start(&mut self, command: String, root: &Path) -> Result<String, String> {
         self.stop_session();
 
@@ -426,6 +451,36 @@ impl LspManager {
             return true;
         }
         false
+    }
+}
+
+pub fn health_report() -> String {
+    let manager = LspManager::default();
+    manager.health_check()
+}
+
+fn command_health_line(language: &str, command: &str) -> String {
+    match Command::new(command).arg("--version").output() {
+        Ok(output) if output.status.success() => {
+            let mut version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if version.is_empty() {
+                version = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            }
+            if version.is_empty() {
+                format!("{language}: {command} OK")
+            } else {
+                format!("{language}: {command} OK ({version})")
+            }
+        }
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if stderr.is_empty() {
+                format!("{language}: {command} unavailable")
+            } else {
+                format!("{language}: {command} unavailable ({stderr})")
+            }
+        }
+        Err(_) => format!("{language}: {command} not found"),
     }
 }
 

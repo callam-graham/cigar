@@ -55,6 +55,10 @@ pub enum MinibufferMode {
     LspCompletion,
     JumpCharTarget,
     JumpCharHint,
+    RegexMultiCursor,
+    MoveToCharForward,
+    MoveToCharBackward,
+    GotoLineDirect,
     OpenFile,
     LspStart,
 }
@@ -69,9 +73,15 @@ pub enum CommandId {
     ConsultRipgrep,
     SetTheme,
     JumpWord,
+    JumpLine,
+    MultiCursorRegex,
+    MoveToCharForward,
+    MoveToCharBackward,
+    GotoLine,
     FindFile,
     OpenFile,
     SaveBuffer,
+    LspHealth,
     LspStart,
     LspStop,
     LspStatus,
@@ -134,6 +144,31 @@ const COMMANDS: &[CommandSpec] = &[
         annotation: "Avy-style visible word jump",
     },
     CommandSpec {
+        id: CommandId::JumpLine,
+        name: "jump-line",
+        annotation: "Avy-style visible line jump",
+    },
+    CommandSpec {
+        id: CommandId::MultiCursorRegex,
+        name: "multi-cursor-regex",
+        annotation: "Add cursors on regex matches in selection",
+    },
+    CommandSpec {
+        id: CommandId::MoveToCharForward,
+        name: "move-to-char-forward",
+        annotation: "Prompt for character and jump forward",
+    },
+    CommandSpec {
+        id: CommandId::MoveToCharBackward,
+        name: "move-to-char-backward",
+        annotation: "Prompt for character and jump backward",
+    },
+    CommandSpec {
+        id: CommandId::GotoLine,
+        name: "goto-line",
+        annotation: "Prompt for line number and jump",
+    },
+    CommandSpec {
         id: CommandId::FindFile,
         name: "find-file",
         annotation: "Open file path",
@@ -147,6 +182,11 @@ const COMMANDS: &[CommandSpec] = &[
         id: CommandId::SaveBuffer,
         name: "save-buffer",
         annotation: "Write current buffer",
+    },
+    CommandSpec {
+        id: CommandId::LspHealth,
+        name: "lsp-health",
+        annotation: "Check Rust/Python LSP server availability",
     },
     CommandSpec {
         id: CommandId::LspStart,
@@ -259,6 +299,7 @@ pub struct JumpTarget {
 pub struct JumpState {
     pub input: String,
     pub targets: Vec<JumpTarget>,
+    pub line_mode: bool,
 }
 
 pub struct App {
@@ -284,6 +325,7 @@ pub struct App {
     theme_preview_origin: Option<&'static str>,
     find_preview_buffer_id: Option<usize>,
     pending_create_path: Option<PathBuf>,
+    previous_buffer_id: Option<usize>,
 }
 
 impl App {
@@ -314,6 +356,7 @@ impl App {
             theme_preview_origin: None,
             find_preview_buffer_id: None,
             pending_create_path: None,
+            previous_buffer_id: None,
         })
     }
 
@@ -368,12 +411,32 @@ impl App {
         self.jump = Some(JumpState {
             input: String::new(),
             targets,
+            line_mode: false,
         });
         self.focus = Focus::Minibuffer(MinibufferMode::JumpCharHint);
         self.minibuffer.prompt = format!("avy [{ch}] ");
         self.minibuffer.input.clear();
         self.minibuffer.candidates.clear();
         self.status = "Type jump hint".to_string();
+    }
+
+    fn open_jump_line_prompt(&mut self) {
+        let targets = self.collect_jump_line_targets();
+        if targets.is_empty() {
+            self.status = "No visible lines to jump to".to_string();
+            self.focus = Focus::Editor;
+            return;
+        }
+        self.jump = Some(JumpState {
+            input: String::new(),
+            targets,
+            line_mode: true,
+        });
+        self.focus = Focus::Minibuffer(MinibufferMode::JumpCharHint);
+        self.minibuffer.prompt = "avy-line ".to_string();
+        self.minibuffer.input.clear();
+        self.minibuffer.candidates.clear();
+        self.status = "Type line jump hint".to_string();
     }
 
     fn collect_jump_targets(&self, target: char) -> Vec<JumpTarget> {
@@ -403,6 +466,26 @@ impl App {
                 char_idx,
             })
             .collect()
+    }
+
+    fn collect_jump_line_targets(&self) -> Vec<JumpTarget> {
+        let buffer = self.editor.current();
+        let start_line = self.viewport_top;
+        let end_line = (self.viewport_top + self.viewport_rows).min(buffer.line_count());
+        let hints = generate_hints(end_line.saturating_sub(start_line));
+        (start_line..end_line)
+            .zip(hints)
+            .map(|(line, hint)| JumpTarget {
+                hint,
+                line,
+                col: 0,
+                char_idx: buffer.text.line_to_char(line),
+            })
+            .collect()
+    }
+
+    pub fn jump_is_line_mode(&self) -> bool {
+        self.jump.as_ref().map(|j| j.line_mode).unwrap_or(false)
     }
 
     pub fn filtered_jump_targets(&self) -> Vec<JumpTarget> {
@@ -578,6 +661,15 @@ impl App {
         self.minibuffer.prompt = "consult-buffer ".to_string();
         self.minibuffer.input.clear();
         self.refresh_candidates(MinibufferMode::BufferPicker);
+        if let Some(prev_id) = self.previous_buffer_id
+            && let Some(prev_idx) = self.editor.find_buffer_index_by_id(prev_id)
+            && let Some(selected) =
+                self.minibuffer.candidates.iter().position(
+                    |candidate| matches!(candidate.action, CandidateAction::Buffer(idx) if idx == prev_idx),
+                )
+        {
+            self.minibuffer.selected = selected;
+        }
         self.apply_minibuffer_preview(MinibufferMode::BufferPicker);
     }
 
@@ -648,6 +740,42 @@ impl App {
         self.minibuffer.selected = 0;
     }
 
+    fn open_regex_multi_cursor_prompt(&mut self) {
+        self.focus = Focus::Minibuffer(MinibufferMode::RegexMultiCursor);
+        self.minibuffer.prompt = "multi-cursor-regex ".to_string();
+        self.minibuffer.input.clear();
+        self.minibuffer.candidates.clear();
+        self.minibuffer.selected = 0;
+        self.status = "Type regex and press Enter".to_string();
+    }
+
+    fn open_move_to_char_forward_prompt(&mut self) {
+        self.focus = Focus::Minibuffer(MinibufferMode::MoveToCharForward);
+        self.minibuffer.prompt = "move-to-char-forward ".to_string();
+        self.minibuffer.input.clear();
+        self.minibuffer.candidates.clear();
+        self.minibuffer.selected = 0;
+        self.status = "Type target character".to_string();
+    }
+
+    fn open_move_to_char_backward_prompt(&mut self) {
+        self.focus = Focus::Minibuffer(MinibufferMode::MoveToCharBackward);
+        self.minibuffer.prompt = "move-to-char-backward ".to_string();
+        self.minibuffer.input.clear();
+        self.minibuffer.candidates.clear();
+        self.minibuffer.selected = 0;
+        self.status = "Type target character".to_string();
+    }
+
+    fn open_goto_line_number_prompt(&mut self) {
+        self.focus = Focus::Minibuffer(MinibufferMode::GotoLineDirect);
+        self.minibuffer.prompt = "goto-line ".to_string();
+        self.minibuffer.input.clear();
+        self.minibuffer.candidates.clear();
+        self.minibuffer.selected = 0;
+        self.status = "Type line number".to_string();
+    }
+
     fn cancel_minibuffer(&mut self, msg: &str) {
         self.finish_minibuffer_preview(false);
         self.status = msg.to_string();
@@ -713,6 +841,48 @@ impl App {
                 }
                 self.focus = Focus::Editor;
             }
+            MinibufferMode::RegexMultiCursor => {
+                let pattern = self.minibuffer.input.trim().to_string();
+                if pattern.is_empty() {
+                    self.status = "Expected regex pattern".to_string();
+                } else {
+                    self.apply_regex_multi_cursor(&pattern);
+                }
+                self.focus = Focus::Editor;
+            }
+            MinibufferMode::MoveToCharForward => {
+                if let Some(ch) = self.minibuffer.input.chars().next() {
+                    self.move_to_char_forward(ch);
+                } else {
+                    self.status = "Type a target character".to_string();
+                }
+                self.focus = Focus::Editor;
+            }
+            MinibufferMode::MoveToCharBackward => {
+                if let Some(ch) = self.minibuffer.input.chars().next() {
+                    self.move_to_char_backward(ch);
+                } else {
+                    self.status = "Type a target character".to_string();
+                }
+                self.focus = Focus::Editor;
+            }
+            MinibufferMode::GotoLineDirect => {
+                let input = self.minibuffer.input.trim();
+                match input.parse::<usize>() {
+                    Ok(line) if line > 0 => {
+                        let target = line.saturating_sub(1);
+                        self.push_mark_current();
+                        self.editor.current_mut().set_cursor_line_col(target, 0);
+                        self.clear_selection();
+                        self.center_cursor_in_view();
+                        self.status = format!("Moved to line {}", line);
+                    }
+                    _ => {
+                        self.status = "Expected positive line number".to_string();
+                    }
+                }
+                self.focus = Focus::Editor;
+            }
             MinibufferMode::JumpCharTarget => {
                 if let Some(ch) = self.minibuffer.input.chars().next() {
                     self.open_jump_hint_prompt(ch);
@@ -738,8 +908,16 @@ impl App {
             CandidateAction::Command(id) => self.run_command(id),
             CandidateAction::Buffer(idx) => {
                 self.push_mark_from_preview_origin();
-                self.editor.current_buffer = idx;
+                if let Some((origin_idx, _)) = self.preview_origin {
+                    if origin_idx < self.editor.buffers.len() && origin_idx != idx {
+                        self.previous_buffer_id = Some(self.editor.buffers[origin_idx].id);
+                    }
+                    self.switch_current_buffer(idx, false);
+                } else {
+                    self.switch_current_buffer(idx, true);
+                }
                 self.clear_selection();
+                self.sync_current_lsp_open();
                 self.center_cursor_in_view();
                 self.status = format!("Switched to {}", self.editor.current().name);
                 self.focus = Focus::Editor;
@@ -799,9 +977,18 @@ impl App {
             CommandId::ConsultRipgrep => self.open_ripgrep_picker(),
             CommandId::SetTheme => self.open_theme_picker(),
             CommandId::JumpWord => self.open_jump_char_prompt(),
+            CommandId::JumpLine => self.open_jump_line_prompt(),
+            CommandId::MultiCursorRegex => self.open_regex_multi_cursor_prompt(),
+            CommandId::MoveToCharForward => self.open_move_to_char_forward_prompt(),
+            CommandId::MoveToCharBackward => self.open_move_to_char_backward_prompt(),
+            CommandId::GotoLine => self.open_goto_line_number_prompt(),
             CommandId::FindFile | CommandId::OpenFile => self.open_open_file_prompt(),
             CommandId::SaveBuffer => {
                 let _ = self.save_current_buffer();
+                self.focus = Focus::Editor;
+            }
+            CommandId::LspHealth => {
+                self.status = self.lsp.health_check();
                 self.focus = Focus::Editor;
             }
             CommandId::LspStart => self.open_lsp_start_prompt(),
@@ -899,6 +1086,10 @@ impl App {
             MinibufferMode::OpenFile
             | MinibufferMode::ConfirmCreateFile
             | MinibufferMode::LspStart
+            | MinibufferMode::RegexMultiCursor
+            | MinibufferMode::MoveToCharForward
+            | MinibufferMode::MoveToCharBackward
+            | MinibufferMode::GotoLineDirect
             | MinibufferMode::JumpCharTarget
             | MinibufferMode::JumpCharHint => Vec::new(),
         };
@@ -983,8 +1174,9 @@ impl App {
     fn open_path_internal(&mut self, path: impl AsRef<Path>, focus_editor: bool) -> Result<()> {
         let path = normalize_path(path.as_ref(), &self.root_dir);
         if let Some(existing) = self.editor.find_buffer_by_path(&path) {
-            self.editor.current_buffer = existing;
+            self.switch_current_buffer(existing, true);
             self.clear_selection();
+            self.sync_current_lsp_open();
             self.ensure_cursor_visible();
             self.status = format!("Switched to {}", path.display());
             if focus_editor {
@@ -1001,8 +1193,9 @@ impl App {
         };
 
         let idx = self.editor.add_buffer(buffer);
-        self.editor.current_buffer = idx;
+        self.switch_current_buffer(idx, true);
         self.clear_selection();
+        self.ensure_lsp_for_current_path();
         self.sync_current_lsp_open();
         self.viewport_top = 0;
         self.status = format!("Opened {}", path.display());
@@ -1020,7 +1213,7 @@ impl App {
         }
         self.drop_find_preview_buffer();
         if let Some(existing) = self.editor.find_buffer_by_path(&path) {
-            self.editor.current_buffer = existing;
+            self.switch_current_buffer(existing, false);
             self.clear_selection();
             self.ensure_cursor_visible();
             self.status = format!("Previewing {}", path.display());
@@ -1035,7 +1228,7 @@ impl App {
         };
 
         let idx = self.editor.add_buffer(buffer);
-        self.editor.current_buffer = idx;
+        self.switch_current_buffer(idx, false);
         self.find_preview_buffer_id = Some(id);
         self.clear_selection();
         self.viewport_top = 0;
@@ -1204,6 +1397,7 @@ impl App {
         let Some(path) = self.editor.current().path.clone() else {
             return;
         };
+        self.ensure_lsp_for_current_path();
         let text = self.editor.current().text.to_string();
         self.lsp.did_open(&path, language_id_for_path(&path), text);
     }
@@ -1549,6 +1743,93 @@ impl App {
         } else {
             self.status = "Nothing to redo".to_string();
         }
+    }
+
+    fn switch_current_buffer(&mut self, idx: usize, remember_previous: bool) {
+        if idx >= self.editor.buffers.len() {
+            return;
+        }
+        if remember_previous && self.editor.current_buffer != idx {
+            let current_id = self.editor.buffers[self.editor.current_buffer].id;
+            self.previous_buffer_id = Some(current_id);
+        }
+        self.editor.current_buffer = idx;
+    }
+
+    fn preferred_lsp_command_for_path(path: &Path) -> Option<&'static str> {
+        match path.extension().and_then(|ext| ext.to_str()) {
+            Some("rs") => Some("rust-analyzer"),
+            Some("py") => Some("pylsp"),
+            _ => None,
+        }
+    }
+
+    fn ensure_lsp_for_current_path(&mut self) {
+        let Some(path) = self.editor.current().path.as_deref() else {
+            return;
+        };
+        let Some(cmd) = Self::preferred_lsp_command_for_path(path) else {
+            return;
+        };
+        if self.lsp.current_command() != Some(cmd) {
+            match self.lsp.start(cmd.to_string(), &self.root_dir) {
+                Ok(msg) => {
+                    self.status = msg;
+                }
+                Err(err) => {
+                    self.status = err;
+                }
+            }
+        }
+    }
+
+    fn apply_regex_multi_cursor(&mut self, pattern: &str) {
+        let Some((start, end)) = self.editor.current().primary_selection_range() else {
+            self.status = "Select a region first".to_string();
+            return;
+        };
+        let Ok(regex) = RegexBuilder::new(pattern).build() else {
+            self.status = "Invalid regex".to_string();
+            return;
+        };
+        let segment = self.editor.current().text_range(start, end);
+        let mut positions = Vec::new();
+        for mat in regex.find_iter(&segment) {
+            let rel = segment[..mat.start()].chars().count();
+            positions.push(start + rel);
+        }
+        if positions.is_empty() {
+            self.status = "No regex matches in selection".to_string();
+            return;
+        }
+        let primary = positions[0];
+        let secondary = positions.into_iter().skip(1).collect();
+        self.editor.current_mut().set_cursors(primary, secondary);
+        self.ensure_cursor_visible();
+        self.status = format!(
+            "Added {} cursors from regex",
+            1 + self.editor.current().secondary_cursors().len()
+        );
+    }
+
+    fn move_to_char_forward(&mut self, ch: char) {
+        let moved = self.editor.current_mut().move_to_char_forward(ch);
+        self.ensure_cursor_visible();
+        self.status = if moved {
+            format!("Moved forward to '{ch}'")
+        } else {
+            format!("No forward '{ch}' match")
+        };
+    }
+
+    fn move_to_char_backward(&mut self, ch: char) {
+        let moved = self.editor.current_mut().move_to_char_backward(ch);
+        self.ensure_cursor_visible();
+        self.status = if moved {
+            format!("Moved backward to '{ch}'")
+        } else {
+            format!("No backward '{ch}' match")
+        };
     }
 }
 

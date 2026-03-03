@@ -107,6 +107,7 @@ pub(super) fn language_id_for_path(path: &Path) -> &'static str {
         Some("json") => "json",
         Some("toml") => "toml",
         Some("md") => "markdown",
+        Some("py") => "python",
         Some("js") => "javascript",
         Some("ts") => "typescript",
         _ => "plaintext",

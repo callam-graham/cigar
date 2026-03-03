@@ -22,7 +22,7 @@ impl App {
         {
             self.leader_pending = true;
             self.status =
-                "Leader active: Ctrl+Alt+C buffer, c find, r ripgrep, Ctrl+Z definition"
+                "Leader active: Ctrl+Alt+C buffer, c find, r ripgrep, s multi-cursor-regex, l goto-line, Ctrl+Z definition"
                     .to_string();
             return;
         }
@@ -107,9 +107,27 @@ impl App {
                 self.clear_selection();
                 self.open_jump_char_prompt();
             }
+            (KeyCode::Char('\\'), m)
+                if m.contains(KeyModifiers::ALT) && !m.contains(KeyModifiers::CONTROL) =>
+            {
+                self.clear_selection();
+                self.open_jump_line_prompt();
+            }
             (KeyCode::Char('f'), KeyModifiers::CONTROL) => {
                 self.clear_selection();
                 self.open_goto_line_prompt();
+            }
+            (KeyCode::Left, m)
+                if m.contains(KeyModifiers::ALT) && !m.contains(KeyModifiers::CONTROL) =>
+            {
+                self.clear_selection();
+                self.open_move_to_char_backward_prompt();
+            }
+            (KeyCode::Right, m)
+                if m.contains(KeyModifiers::ALT) && !m.contains(KeyModifiers::CONTROL) =>
+            {
+                self.clear_selection();
+                self.open_move_to_char_forward_prompt();
             }
             (KeyCode::Char('d'), m)
                 if m.contains(KeyModifiers::CONTROL) && m.contains(KeyModifiers::ALT) =>
@@ -163,8 +181,14 @@ impl App {
             }
             (KeyCode::Up, _) => self.move_vertical(-1, selecting),
             (KeyCode::Down, _) => self.move_vertical(1, selecting),
-            (KeyCode::PageUp, _) => self.move_vertical(-(self.viewport_rows as isize), selecting),
-            (KeyCode::PageDown, _) => self.move_vertical(self.viewport_rows as isize, selecting),
+            (KeyCode::PageUp, _) => {
+                let half_page = (self.viewport_rows / 2).max(1) as isize;
+                self.move_vertical(-half_page, selecting);
+            }
+            (KeyCode::PageDown, _) => {
+                let half_page = (self.viewport_rows / 2).max(1) as isize;
+                self.move_vertical(half_page, selecting);
+            }
             (KeyCode::Home, _) => {
                 self.editor.current_mut().move_line_start(selecting);
                 self.ensure_cursor_visible();
@@ -180,12 +204,25 @@ impl App {
                 self.on_current_buffer_changed();
                 self.ensure_cursor_visible();
             }
+            (KeyCode::Delete, _) => {
+                if !self.delete_selection_if_any() {
+                    self.editor.current_mut().delete_forward();
+                }
+                self.on_current_buffer_changed();
+                self.ensure_cursor_visible();
+            }
             (KeyCode::Enter, _) => {
                 self.insert_newline();
             }
             (KeyCode::Char(ch), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
-                self.delete_selection_if_any();
-                self.editor.current_mut().insert_char(ch);
+                if let Some(closing) = paired_closing_delimiter(ch) {
+                    self.editor
+                        .current_mut()
+                        .insert_paired_delimiter(ch, closing);
+                } else {
+                    self.delete_selection_if_any();
+                    self.editor.current_mut().insert_char(ch);
+                }
                 self.on_current_buffer_changed();
                 self.ensure_cursor_visible();
             }
@@ -208,6 +245,14 @@ impl App {
             (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'r') => {
                 self.clear_selection();
                 self.open_ripgrep_picker();
+            }
+            (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'s') => {
+                self.clear_selection();
+                self.open_regex_multi_cursor_prompt();
+            }
+            (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'l') => {
+                self.clear_selection();
+                self.open_goto_line_number_prompt();
             }
             (KeyCode::Char('z'), m) if m.contains(KeyModifiers::CONTROL) => {
                 self.clear_selection();
@@ -306,6 +351,16 @@ impl App {
                     }
                     return;
                 }
+                if matches!(mode, MinibufferMode::MoveToCharForward) {
+                    self.move_to_char_forward(ch);
+                    self.focus = Focus::Editor;
+                    return;
+                }
+                if matches!(mode, MinibufferMode::MoveToCharBackward) {
+                    self.move_to_char_backward(ch);
+                    self.focus = Focus::Editor;
+                    return;
+                }
                 if matches!(mode, MinibufferMode::JumpCharTarget) {
                     self.open_jump_hint_prompt(ch);
                     return;
@@ -336,5 +391,16 @@ impl App {
             .current_mut()
             .move_vertical(direction, selecting);
         self.ensure_cursor_visible();
+    }
+}
+
+fn paired_closing_delimiter(ch: char) -> Option<char> {
+    match ch {
+        '(' => Some(')'),
+        '[' => Some(']'),
+        '<' => Some('>'),
+        '"' => Some('"'),
+        '\'' => Some('\''),
+        _ => None,
     }
 }
