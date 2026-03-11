@@ -6,7 +6,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, Focus, MinibufferMode};
+use crate::app::{App, Focus, MinibufferMode, SplitOrientation};
 use crate::editor::Buffer;
 
 const TAB_WIDTH: usize = 4;
@@ -16,19 +16,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Block::default().style(Style::default().bg(app.theme.ui.editor_bg)),
         frame.area(),
     );
-
-    let (buffer_name, total_lines, cursor_line, cursor_col, extension, secondary_cursors) = {
-        let buffer = app.editor.current();
-        let (line, col) = buffer.line_col();
-        (
-            buffer.display_name(),
-            buffer.line_count(),
-            line,
-            col,
-            app.current_buffer_extension().map(ToString::to_string),
-            buffer.secondary_cursors().to_vec(),
-        )
-    };
 
     let show_minibuffer = matches!(app.focus, Focus::Minibuffer(_));
     let minibuffer_has_completions = app.minibuffer_has_completions();
@@ -62,63 +49,147 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     };
 
     let editor_area = layout[0];
-    let rows = editor_area.height as usize;
-    app.update_viewport_rows(rows);
-
-    let gutter_width = total_lines.to_string().len().max(2) as u16 + 1;
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(gutter_width), Constraint::Min(1)])
-        .split(editor_area);
-
-    let highlighted = {
-        let buffer = app.editor.current();
-        app.syntax.highlight_buffer(buffer, extension.as_deref())
+    let pane_count = app.pane_count();
+    let pane_areas = match (pane_count, app.split_orientation()) {
+        (2, Some(SplitOrientation::Vertical)) => Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(editor_area)
+            .to_vec(),
+        (2, Some(SplitOrientation::Horizontal)) => Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(editor_area)
+            .to_vec(),
+        _ => vec![editor_area],
     };
-    let mut gutter_lines = Vec::new();
-    let mut text_lines = Vec::new();
+    let active_pane = app.active_pane().min(pane_areas.len().saturating_sub(1));
 
-    for visual_row in 0..rows {
-        let line_idx = app.viewport_top + visual_row;
-        if line_idx >= total_lines {
-            break;
+    let mut active_cursor_line = 0usize;
+    let mut active_cursor_col = 0usize;
+    let mut active_buffer_name = String::new();
+    let mut active_text_area = pane_areas[active_pane];
+    let mut active_viewport_top = 0usize;
+    let mut active_buffer_index = None;
+
+    for (pane_idx, pane_area) in pane_areas.iter().copied().enumerate() {
+        let content_area = if pane_count > 1 {
+            let border_style = if pane_idx == active_pane {
+                Style::default().fg(app.theme.ui.gutter_current)
+            } else {
+                Style::default().fg(app.theme.ui.gutter_other)
+            };
+            let pane_block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(border_style);
+            let inner = pane_block.inner(pane_area);
+            frame.render_widget(pane_block, pane_area);
+            inner
+        } else {
+            pane_area
+        };
+        if content_area.width == 0 || content_area.height == 0 {
+            continue;
+        }
+        let Some(buffer_idx) = app.pane_buffer_index(pane_idx) else {
+            continue;
+        };
+        let (total_lines, cursor_line, cursor_col, extension) = {
+            let buffer = &app.editor.buffers[buffer_idx];
+            let (line, col) = buffer.line_col();
+            (
+                buffer.line_count(),
+                line,
+                col,
+                buffer
+                    .path
+                    .as_ref()
+                    .and_then(|path| path.extension())
+                    .and_then(|ext| ext.to_str())
+                    .map(ToString::to_string),
+            )
+        };
+        let viewport_top = app.pane_viewport_top(pane_idx);
+        if pane_idx == active_pane {
+            app.update_viewport_rows(content_area.height as usize);
+        }
+        let gutter_width = total_lines.to_string().len().max(2) as u16 + 1;
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(gutter_width), Constraint::Min(1)])
+            .split(content_area);
+        let highlighted = {
+            let buffer = &app.editor.buffers[buffer_idx];
+            app.syntax.highlight_buffer(buffer, extension.as_deref())
+        };
+
+        let mut gutter_lines = Vec::new();
+        let mut text_lines = Vec::new();
+        for visual_row in 0..(content_area.height as usize) {
+            let line_idx = viewport_top + visual_row;
+            if line_idx >= total_lines {
+                break;
+            }
+            let rel = if line_idx == cursor_line {
+                0
+            } else {
+                cursor_line.abs_diff(line_idx)
+            };
+            let gutter_style = if line_idx == cursor_line {
+                Style::default()
+                    .fg(app.theme.ui.gutter_current)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(app.theme.ui.gutter_other)
+            };
+            gutter_lines.push(Line::from(Span::styled(
+                format!(
+                    "{:>width$}",
+                    rel,
+                    width = (gutter_width as usize).saturating_sub(1)
+                ),
+                gutter_style,
+            )));
+            if let Some(line) = highlighted.lines.get(line_idx) {
+                text_lines.push(line.clone());
+            } else {
+                text_lines.push(Line::default());
+            }
         }
 
-        let rel = if line_idx == cursor_line {
-            0
-        } else {
-            cursor_line.abs_diff(line_idx)
-        };
-        let gutter_style = if line_idx == cursor_line {
-            Style::default()
-                .fg(app.theme.ui.gutter_current)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(app.theme.ui.gutter_other)
-        };
-        gutter_lines.push(Line::from(Span::styled(
-            format!(
-                "{:>width$}",
-                rel,
-                width = (gutter_width as usize).saturating_sub(1)
-            ),
-            gutter_style,
-        )));
-
-        if let Some(line) = highlighted.lines.get(line_idx) {
-            text_lines.push(line.clone());
-        } else {
-            text_lines.push(Line::default());
+        frame.render_widget(Paragraph::new(Text::from(gutter_lines)), cols[0]);
+        frame.render_widget(Paragraph::new(Text::from(text_lines)), cols[1]);
+        {
+            let buffer = &app.editor.buffers[buffer_idx];
+            draw_selection_overlay(
+                frame,
+                buffer,
+                viewport_top,
+                cols[1],
+                app.theme.ui.selection_bg,
+            );
+            draw_secondary_cursors(
+                frame,
+                buffer,
+                viewport_top,
+                cols[1],
+                buffer.secondary_cursors(),
+                app.theme.ui.secondary_cursor_bg,
+                app.theme.ui.secondary_cursor_fg,
+            );
+            if app.jump.is_some() && pane_idx == active_pane {
+                draw_jump_labels(frame, app, buffer, viewport_top, cols[0], cols[1]);
+            }
         }
-    }
 
-    frame.render_widget(Paragraph::new(Text::from(gutter_lines)), cols[0]);
-    frame.render_widget(Paragraph::new(Text::from(text_lines)), cols[1]);
-    draw_selection_overlay(frame, app, cols[1]);
-    draw_secondary_cursors(frame, app, cols[1], &secondary_cursors);
-
-    if app.jump.is_some() {
-        draw_jump_labels(frame, app, cols[0], cols[1]);
+        if pane_idx == active_pane {
+            active_cursor_line = cursor_line;
+            active_cursor_col = cursor_col;
+            active_buffer_name = app.editor.buffers[buffer_idx].display_name();
+            active_text_area = cols[1];
+            active_viewport_top = viewport_top;
+            active_buffer_index = Some(buffer_idx);
+        }
     }
 
     let status_area = if show_minibuffer {
@@ -126,11 +197,17 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     } else {
         layout[1]
     };
-    let status_right = format!("Ln {} Col {}", cursor_line + 1, cursor_col + 1);
-    let status_left = match app.git_branch() {
-        Some(branch) => format!(" {} | {} | {}", buffer_name, branch, app.lsp.status_brief()),
-        None => format!(" {} | {}", buffer_name, app.lsp.status_brief()),
-    };
+    let status_right = format!(
+        "Ln {} Col {}",
+        active_cursor_line + 1,
+        active_cursor_col + 1
+    );
+    let status_left = status_left_text(
+        &active_buffer_name,
+        app.git_branch(),
+        &app.lsp.status_brief(),
+        app.is_macro_recording(),
+    );
     let status_style = Style::default().fg(app.theme.ui.gutter_current);
     let status_block = Block::default()
         .borders(Borders::ALL)
@@ -146,7 +223,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             Constraint::Length((status_right.chars().count() as u16).saturating_add(1)),
         ])
         .split(status_inner);
-    frame.render_widget(Paragraph::new(status_left).style(status_style), status_cols[0]);
+    frame.render_widget(
+        Paragraph::new(status_left).style(status_style),
+        status_cols[0],
+    );
     frame.render_widget(
         Paragraph::new(status_right)
             .alignment(Alignment::Right)
@@ -287,26 +367,27 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     match app.focus {
         Focus::Editor => {
-            let clamped_line = cursor_line.saturating_sub(app.viewport_top) as u16;
-            let col = {
-                let buffer = app.editor.current();
-                char_col_to_screen_col(buffer, cursor_line, cursor_col)
-            } as u16;
-            let x = cols[1]
+            let clamped_line = active_cursor_line.saturating_sub(active_viewport_top) as u16;
+            let col = active_buffer_index
+                .and_then(|idx| app.editor.buffers.get(idx))
+                .map(|buffer| char_col_to_screen_col(buffer, active_cursor_line, active_cursor_col))
+                .unwrap_or(0) as u16;
+            let x = active_text_area
                 .x
-                .saturating_add(col.min(cols[1].width.saturating_sub(1)));
-            let y = cols[1]
+                .saturating_add(col.min(active_text_area.width.saturating_sub(1)));
+            let y = active_text_area
                 .y
-                .saturating_add(clamped_line.min(cols[1].height.saturating_sub(1)));
+                .saturating_add(clamped_line.min(active_text_area.height.saturating_sub(1)));
             frame.set_cursor_position((x, y));
         }
         Focus::Minibuffer(_) => {
             if let Some(area) = mini_input_area {
-                let x_off =
-                    UnicodeWidthStr::width(app.minibuffer.prompt.as_str())
-                        .saturating_add(UnicodeWidthStr::width(app.minibuffer.input.as_str()))
-                        as u16;
-                let x = area.x.saturating_add(x_off.min(area.width.saturating_sub(1)));
+                let x_off = UnicodeWidthStr::width(app.minibuffer.prompt.as_str())
+                    .saturating_add(UnicodeWidthStr::width(app.minibuffer.input.as_str()))
+                    as u16;
+                let x = area
+                    .x
+                    .saturating_add(x_off.min(area.width.saturating_sub(1)));
                 frame.set_cursor_position((x, area.y));
             }
         }
@@ -315,7 +396,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
 fn draw_leader_popup(frame: &mut Frame, app: &App) {
     let width = 38u16.min(frame.area().width.saturating_sub(2));
-    let height = 8u16.min(frame.area().height.saturating_sub(2));
+    let height = 10u16.min(frame.area().height.saturating_sub(2));
     let area = Rect {
         x: frame
             .area()
@@ -341,6 +422,8 @@ fn draw_leader_popup(frame: &mut Frame, app: &App) {
         "r            ripgrep",
         "s            regex-cursor",
         "l            goto-line",
+        "h / v        split h / v",
+        "Arrows       move split focus",
         "C-z          definition",
         "PgUp / PgDn  top / end",
         "Esc          cancel",
@@ -348,24 +431,36 @@ fn draw_leader_popup(frame: &mut Frame, app: &App) {
     let items = entries
         .iter()
         .take(inner.height as usize)
-        .map(|line| ListItem::new(Span::styled(*line, Style::default().fg(app.theme.ui.gutter_current))))
+        .map(|line| {
+            ListItem::new(Span::styled(
+                *line,
+                Style::default().fg(app.theme.ui.gutter_current),
+            ))
+        })
         .collect::<Vec<_>>();
     frame.render_widget(List::new(items), inner);
 }
 
-fn draw_secondary_cursors(frame: &mut Frame, app: &App, text_area: Rect, cursors: &[usize]) {
+fn draw_secondary_cursors(
+    frame: &mut Frame,
+    buffer: &Buffer,
+    viewport_top: usize,
+    text_area: Rect,
+    cursors: &[usize],
+    cursor_bg: ratatui::style::Color,
+    cursor_fg: ratatui::style::Color,
+) {
     if cursors.is_empty() {
         return;
     }
 
-    let buffer = app.editor.current();
     let buf = frame.buffer_mut();
     for &cursor in cursors {
         let (line, col) = buffer.line_col_for_cursor(cursor);
-        if line < app.viewport_top {
+        if line < viewport_top {
             continue;
         }
-        let y_off = line - app.viewport_top;
+        let y_off = line - viewport_top;
         let col = char_col_to_screen_col(buffer, line, col);
         if y_off as u16 >= text_area.height || col as u16 >= text_area.width {
             continue;
@@ -373,24 +468,28 @@ fn draw_secondary_cursors(frame: &mut Frame, app: &App, text_area: Rect, cursors
         let x = text_area.x + col as u16;
         let y = text_area.y + y_off as u16;
         if let Some(cell) = buf.cell_mut((x, y)) {
-            cell.set_bg(app.theme.ui.secondary_cursor_bg);
-            cell.set_fg(app.theme.ui.secondary_cursor_fg);
+            cell.set_bg(cursor_bg);
+            cell.set_fg(cursor_fg);
         }
     }
 }
 
-fn draw_selection_overlay(frame: &mut Frame, app: &App, text_area: Rect) {
-    let ranges = app.selection_ranges();
+fn draw_selection_overlay(
+    frame: &mut Frame,
+    buffer: &Buffer,
+    viewport_top: usize,
+    text_area: Rect,
+    highlight: ratatui::style::Color,
+) {
+    let ranges = buffer.selection_ranges();
     if ranges.is_empty() {
         return;
     }
-    if app.editor.current().len_chars() == 0 {
+    if buffer.len_chars() == 0 {
         return;
     }
 
-    let buffer = app.editor.current();
     let last_char = buffer.len_chars().saturating_sub(1);
-    let highlight = app.theme.ui.selection_bg;
     let buf = frame.buffer_mut();
 
     for (start, end) in ranges {
@@ -402,10 +501,10 @@ fn draw_selection_overlay(frame: &mut Frame, app: &App, text_area: Rect) {
             .text
             .char_to_line(end.saturating_sub(1).min(last_char));
         for line_idx in start_line..=end_line {
-            if line_idx < app.viewport_top {
+            if line_idx < viewport_top {
                 continue;
             }
-            let y_off = line_idx - app.viewport_top;
+            let y_off = line_idx - viewport_top;
             if y_off as u16 >= text_area.height {
                 continue;
             }
@@ -435,15 +534,22 @@ fn draw_selection_overlay(frame: &mut Frame, app: &App, text_area: Rect) {
         }
     }
 }
-fn draw_jump_labels(frame: &mut Frame, app: &App, gutter_area: Rect, text_area: Rect) {
+fn draw_jump_labels(
+    frame: &mut Frame,
+    app: &App,
+    buffer: &Buffer,
+    viewport_top: usize,
+    gutter_area: Rect,
+    text_area: Rect,
+) {
     let filtered = app.filtered_jump_targets();
     let buf = frame.buffer_mut();
     if app.jump_is_line_mode() {
         for target in filtered {
-            if target.line < app.viewport_top {
+            if target.line < viewport_top {
                 continue;
             }
-            let y_off = target.line - app.viewport_top;
+            let y_off = target.line - viewport_top;
             if y_off as u16 >= gutter_area.height {
                 continue;
             }
@@ -458,17 +564,14 @@ fn draw_jump_labels(frame: &mut Frame, app: &App, gutter_area: Rect, text_area: 
         return;
     }
     for target in filtered {
-        if target.line < app.viewport_top {
+        if target.line < viewport_top {
             continue;
         }
-        let y_off = target.line - app.viewport_top;
+        let y_off = target.line - viewport_top;
         if y_off as u16 >= text_area.height {
             continue;
         }
-        let screen_col = {
-            let buffer = app.editor.current();
-            char_col_to_screen_col(buffer, target.line, target.col)
-        };
+        let screen_col = char_col_to_screen_col(buffer, target.line, target.col);
         let x = text_area.x + screen_col as u16;
         let y = text_area.y + y_off as u16;
         if x >= text_area.x + text_area.width {
@@ -544,6 +647,22 @@ fn centered_rect(area: Rect, width_pct: u16, height: u16) -> Rect {
     }
 }
 
+fn status_left_text(
+    buffer_name: &str,
+    git_branch: Option<&str>,
+    lsp_brief: &str,
+    macro_recording: bool,
+) -> String {
+    let mut status = match git_branch {
+        Some(branch) => format!(" {} | {} | {}", buffer_name, branch, lsp_brief),
+        None => format!(" {} | {}", buffer_name, lsp_brief),
+    };
+    if macro_recording {
+        status.push_str(" | REC");
+    }
+    status
+}
+
 fn char_col_to_screen_col(buffer: &Buffer, line: usize, char_col: usize) -> usize {
     let line = line.min(buffer.line_count().saturating_sub(1));
     let start = buffer.text.line_to_char(line);
@@ -570,7 +689,7 @@ fn display_width(ch: char, current_col: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::char_col_to_screen_col;
+    use super::{char_col_to_screen_col, status_left_text};
     use crate::editor::Buffer;
     use ropey::Rope;
     use std::path::PathBuf;
@@ -588,5 +707,11 @@ mod tests {
         buffer.text = Rope::from_str("\tX\n");
         assert_eq!(char_col_to_screen_col(&buffer, 0, 1), 4);
         assert_eq!(char_col_to_screen_col(&buffer, 0, 2), 5);
+    }
+
+    #[test]
+    fn status_text_includes_macro_recording_indicator() {
+        let status = status_left_text("file.rs", Some("main"), "lsp:ready", true);
+        assert!(status.contains("| REC"));
     }
 }
