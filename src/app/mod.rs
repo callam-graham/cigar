@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use crossterm::event::{
-    self, Event, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    self, Event, KeyEvent, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
     PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
@@ -27,11 +27,15 @@ use crate::theme::{THEMES, Theme, default_theme, find_theme};
 
 mod editor_input;
 mod helpers;
+mod panes;
 
 use self::helpers::{
-    char_col_to_utf16_col, command_candidates, detect_git_branch, fuzzy_match_score, generate_hints,
-    language_id_for_path, line_utf16_col_to_char, normalize_path, utf16_col_to_char_col,
+    char_col_to_utf16_col, command_candidates, detect_git_branch, fuzzy_match_score,
+    generate_hints, language_id_for_path, line_utf16_col_to_char, normalize_path,
+    utf16_col_to_char_col,
 };
+use self::panes::PaneState;
+pub use self::panes::SplitOrientation;
 
 const POLL_MS: u64 = 100;
 const MAX_CANDIDATES: usize = 200;
@@ -54,6 +58,7 @@ pub enum MinibufferMode {
     FindFile,
     ConfirmCreateFile,
     ConfirmQuitSave,
+    ConfirmKillBufferSave,
     ConfirmForceCloseBuffers,
     Ripgrep,
     LspCompletion,
@@ -329,9 +334,15 @@ pub struct App {
     git_branch: Option<String>,
     pub lsp: LspManager,
     lsp_completion_cache: Vec<Candidate>,
-    pub viewport_top: usize,
-    pub viewport_rows: usize,
+    viewport_rows: usize,
     leader_pending: bool,
+    split_orientation: Option<SplitOrientation>,
+    primary_pane: PaneState,
+    secondary_pane: Option<PaneState>,
+    active_pane: usize,
+    macro_recording: bool,
+    macro_replaying: bool,
+    recorded_macro: Vec<KeyEvent>,
     preview_origin: Option<(usize, usize)>,
     theme_preview_origin: Option<&'static str>,
     find_preview_buffer_id: Option<usize>,
@@ -339,6 +350,9 @@ pub struct App {
     previous_buffer_id: Option<usize>,
     pending_quit_save_buffer_id: Option<usize>,
     quit_unsaved_queue: VecDeque<usize>,
+    pending_kill_save_buffer_id: Option<usize>,
+    kill_buffer_queue: VecDeque<usize>,
+    kill_closed_count: usize,
     pending_force_close_ids: Vec<usize>,
     buffer_close_tagged: HashSet<usize>,
     project_files_cache: Option<Vec<PathBuf>>,
@@ -352,8 +366,10 @@ impl App {
         let root_dir = std::env::current_dir()?;
         let git_branch = detect_git_branch(&root_dir);
         let theme = default_theme();
+        let editor = EditorState::new();
+        let initial_buffer_id = editor.current().id;
         Ok(Self {
-            editor: EditorState::new(),
+            editor,
             focus: Focus::Editor,
             minibuffer: MinibufferState::new(),
             jump: None,
@@ -368,9 +384,18 @@ impl App {
             git_branch,
             lsp: LspManager::default(),
             lsp_completion_cache: Vec::new(),
-            viewport_top: 0,
             viewport_rows: 1,
             leader_pending: false,
+            split_orientation: None,
+            primary_pane: PaneState {
+                buffer_id: initial_buffer_id,
+                viewport_top: 0,
+            },
+            secondary_pane: None,
+            active_pane: 0,
+            macro_recording: false,
+            macro_replaying: false,
+            recorded_macro: Vec::new(),
             preview_origin: None,
             theme_preview_origin: None,
             find_preview_buffer_id: None,
@@ -378,6 +403,9 @@ impl App {
             previous_buffer_id: None,
             pending_quit_save_buffer_id: None,
             quit_unsaved_queue: VecDeque::new(),
+            pending_kill_save_buffer_id: None,
+            kill_buffer_queue: VecDeque::new(),
+            kill_closed_count: 0,
             pending_force_close_ids: Vec::new(),
             buffer_close_tagged: HashSet::new(),
             project_files_cache: None,
@@ -469,8 +497,8 @@ impl App {
 
     fn collect_jump_targets(&self, target: char) -> Vec<JumpTarget> {
         let buffer = self.editor.current();
-        let start_line = self.viewport_top;
-        let end_line = (self.viewport_top + self.viewport_rows).min(buffer.line_count());
+        let start_line = self.active_viewport_top();
+        let end_line = (start_line + self.viewport_rows).min(buffer.line_count());
 
         let mut raw_targets = Vec::new();
         for line_idx in start_line..end_line {
@@ -498,8 +526,8 @@ impl App {
 
     fn collect_jump_line_targets(&self) -> Vec<JumpTarget> {
         let buffer = self.editor.current();
-        let start_line = self.viewport_top;
-        let end_line = (self.viewport_top + self.viewport_rows).min(buffer.line_count());
+        let start_line = self.active_viewport_top();
+        let end_line = (start_line + self.viewport_rows).min(buffer.line_count());
         let pad = JUMP_ALPHABET.chars().next().unwrap_or('1');
         let hints = generate_hints(end_line.saturating_sub(start_line));
         (start_line..end_line)
@@ -543,11 +571,11 @@ impl App {
     pub fn minibuffer_has_completions(&self) -> bool {
         matches!(
             self.focus,
-                Focus::Minibuffer(
-                    MinibufferMode::Command
-                        | MinibufferMode::BufferPicker
-                        | MinibufferMode::BufferClosePicker
-                        | MinibufferMode::GotoLine
+            Focus::Minibuffer(
+                MinibufferMode::Command
+                    | MinibufferMode::BufferPicker
+                    | MinibufferMode::BufferClosePicker
+                    | MinibufferMode::GotoLine
                     | MinibufferMode::MarkPicker
                     | MinibufferMode::ThemePicker
                     | MinibufferMode::FindFile
@@ -557,6 +585,10 @@ impl App {
         )
     }
 
+    pub fn is_macro_recording(&self) -> bool {
+        self.macro_recording
+    }
+
     pub fn update_viewport_rows(&mut self, rows: usize) {
         self.viewport_rows = rows.max(1);
         self.ensure_cursor_visible();
@@ -564,13 +596,14 @@ impl App {
 
     fn ensure_cursor_visible(&mut self) {
         let cursor_line = self.editor.current().line_col().0;
-        if cursor_line < self.viewport_top {
-            self.viewport_top = cursor_line;
+        let top = self.active_viewport_top();
+        if cursor_line < top {
+            self.set_active_viewport_top(cursor_line);
             return;
         }
-        let end = self.viewport_top + self.viewport_rows;
+        let end = top + self.viewport_rows;
         if cursor_line >= end {
-            self.viewport_top = cursor_line + 1 - self.viewport_rows;
+            self.set_active_viewport_top(cursor_line + 1 - self.viewport_rows);
         }
     }
 
@@ -586,7 +619,7 @@ impl App {
         if top > max_top {
             top = max_top;
         }
-        self.viewport_top = top;
+        self.set_active_viewport_top(top);
     }
 
     fn start_minibuffer_preview(&mut self) {
@@ -613,7 +646,7 @@ impl App {
             return;
         }
         if buffer_idx < self.editor.buffers.len() {
-            self.editor.current_buffer = buffer_idx;
+            self.switch_current_buffer(buffer_idx, false);
             self.editor.current_mut().cursor = cursor;
             self.center_cursor_in_view();
         }
@@ -628,7 +661,7 @@ impl App {
                 }) = self.minibuffer.candidates.get(self.minibuffer.selected)
                     && *idx < self.editor.buffers.len()
                 {
-                    self.editor.current_buffer = *idx;
+                    self.switch_current_buffer(*idx, false);
                     self.center_cursor_in_view();
                 }
             }
@@ -639,7 +672,7 @@ impl App {
                 }) = self.minibuffer.candidates.get(self.minibuffer.selected)
                     && *idx < self.editor.buffers.len()
                 {
-                    self.editor.current_buffer = *idx;
+                    self.switch_current_buffer(*idx, false);
                     self.center_cursor_in_view();
                 }
             }
@@ -843,6 +876,9 @@ impl App {
         self.pending_create_path = None;
         self.pending_quit_save_buffer_id = None;
         self.quit_unsaved_queue.clear();
+        self.pending_kill_save_buffer_id = None;
+        self.kill_buffer_queue.clear();
+        self.kill_closed_count = 0;
         self.pending_force_close_ids.clear();
         self.buffer_close_tagged.clear();
         self.minibuffer.input.clear();
@@ -866,7 +902,6 @@ impl App {
             }
             MinibufferMode::Command
             | MinibufferMode::BufferPicker
-            | MinibufferMode::BufferClosePicker
             | MinibufferMode::GotoLine
             | MinibufferMode::MarkPicker
             | MinibufferMode::ThemePicker
@@ -878,14 +913,24 @@ impl App {
                     .get(self.minibuffer.selected)
                     .map(|c| c.action.clone());
                 if let Some(action) = action {
-                    if matches!(mode, MinibufferMode::BufferClosePicker) {
-                        self.close_tagged_or_selected_buffers();
-                        self.finish_minibuffer_preview(true);
-                        self.focus = Focus::Editor;
-                    } else {
-                        self.execute_candidate(action);
-                        self.finish_minibuffer_preview(true);
-                    }
+                    self.execute_candidate(action);
+                    self.finish_minibuffer_preview(true);
+                } else {
+                    self.finish_minibuffer_preview(false);
+                    self.status = "No candidate selected".to_string();
+                    self.focus = Focus::Editor;
+                }
+            }
+            MinibufferMode::BufferClosePicker => {
+                let has_selection = self
+                    .minibuffer
+                    .candidates
+                    .get(self.minibuffer.selected)
+                    .is_some()
+                    || !self.buffer_close_tagged.is_empty();
+                if has_selection {
+                    self.close_tagged_or_selected_buffers();
+                    self.finish_minibuffer_preview(true);
                 } else {
                     self.finish_minibuffer_preview(false);
                     self.status = "No candidate selected".to_string();
@@ -972,6 +1017,9 @@ impl App {
             }
             MinibufferMode::ConfirmQuitSave => {
                 self.status = "Type y, n, a, or c".to_string();
+            }
+            MinibufferMode::ConfirmKillBufferSave => {
+                self.status = "Type y, n, or c".to_string();
             }
             MinibufferMode::ConfirmForceCloseBuffers => {
                 self.status = "Type y or n".to_string();
@@ -1184,6 +1232,7 @@ impl App {
             MinibufferMode::OpenFile
             | MinibufferMode::ConfirmCreateFile
             | MinibufferMode::ConfirmQuitSave
+            | MinibufferMode::ConfirmKillBufferSave
             | MinibufferMode::ConfirmForceCloseBuffers
             | MinibufferMode::LspStart
             | MinibufferMode::RegexMultiCursor
@@ -1297,7 +1346,7 @@ impl App {
         self.clear_selection();
         self.ensure_lsp_for_current_path();
         self.sync_current_lsp_open();
-        self.viewport_top = 0;
+        self.set_active_viewport_top(0);
         self.status = format!("Opened {}", path.display());
         if focus_editor {
             self.focus = Focus::Editor;
@@ -1331,7 +1380,7 @@ impl App {
         self.switch_current_buffer(idx, false);
         self.find_preview_buffer_id = Some(id);
         self.clear_selection();
-        self.viewport_top = 0;
+        self.set_active_viewport_top(0);
         self.status = format!("Previewing {}", path.display());
         Ok(())
     }
@@ -1341,6 +1390,7 @@ impl App {
             return;
         };
         if self.editor.remove_buffer_by_id(id).is_some() {
+            self.normalize_panes_after_buffer_change();
             self.ensure_cursor_visible();
         }
     }
@@ -1480,15 +1530,6 @@ impl App {
         }
         self.project_files_cache = Some(out.clone());
         out
-    }
-
-    pub fn current_buffer_extension(&self) -> Option<&str> {
-        self.editor
-            .current()
-            .path
-            .as_ref()
-            .and_then(|path| path.extension())
-            .and_then(|ext| ext.to_str())
     }
 
     pub fn git_branch(&self) -> Option<&str> {
@@ -1756,7 +1797,8 @@ impl App {
             self.minibuffer.input.clear();
             self.minibuffer.candidates.clear();
             self.minibuffer.selected = 0;
-            self.status = "Type y to save, n to discard, a to save all, c to cancel quit".to_string();
+            self.status =
+                "Type y to save, n to discard, a to save all, c to cancel quit".to_string();
             return;
         }
         self.pending_quit_save_buffer_id = None;
@@ -1851,43 +1893,20 @@ impl App {
     }
 
     fn close_tagged_or_selected_buffers(&mut self) {
-        let mut to_close = if self.buffer_close_tagged.is_empty() {
-            self.minibuffer
-                .candidates
-                .get(self.minibuffer.selected)
-                .and_then(|candidate| match candidate.action {
-                    CandidateAction::Buffer(idx) => self.editor.buffers.get(idx).map(|b| vec![b.id]),
-                    _ => None,
-                })
-                .unwrap_or_default()
-        } else {
-            self.buffer_close_tagged.iter().copied().collect::<Vec<_>>()
-        };
+        let mut to_close = self.tagged_or_selected_buffer_ids();
         to_close.sort_unstable();
         to_close.dedup();
-        let (closed, skipped_dirty) = self.close_buffers_by_ids(&to_close, false);
         self.buffer_close_tagged.clear();
-        if skipped_dirty > 0 {
-            self.status = format!("Closed {closed} buffers, skipped {skipped_dirty} unsaved buffers");
-        } else {
-            self.status = format!("Closed {closed} buffers");
+        if to_close.is_empty() {
+            self.focus = Focus::Editor;
+            self.status = "No buffers selected for close".to_string();
+            return;
         }
-        self.center_cursor_in_view();
+        self.begin_kill_buffer_flow(to_close);
     }
 
     fn request_force_close_tagged_buffers(&mut self) {
-        let mut to_close = if self.buffer_close_tagged.is_empty() {
-            self.minibuffer
-                .candidates
-                .get(self.minibuffer.selected)
-                .and_then(|candidate| match candidate.action {
-                    CandidateAction::Buffer(idx) => self.editor.buffers.get(idx).map(|b| vec![b.id]),
-                    _ => None,
-                })
-                .unwrap_or_default()
-        } else {
-            self.buffer_close_tagged.iter().copied().collect::<Vec<_>>()
-        };
+        let mut to_close = self.tagged_or_selected_buffer_ids();
         to_close.sort_unstable();
         to_close.dedup();
         if to_close.is_empty() {
@@ -1943,6 +1962,109 @@ impl App {
         self.center_cursor_in_view();
     }
 
+    fn tagged_or_selected_buffer_ids(&self) -> Vec<usize> {
+        if self.buffer_close_tagged.is_empty() {
+            self.minibuffer
+                .candidates
+                .get(self.minibuffer.selected)
+                .and_then(|candidate| match candidate.action {
+                    CandidateAction::Buffer(idx) => {
+                        self.editor.buffers.get(idx).map(|b| vec![b.id])
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default()
+        } else {
+            self.buffer_close_tagged.iter().copied().collect::<Vec<_>>()
+        }
+    }
+
+    fn begin_kill_buffer_flow(&mut self, ids: Vec<usize>) {
+        self.kill_buffer_queue.clear();
+        self.kill_closed_count = 0;
+        self.pending_kill_save_buffer_id = None;
+        self.kill_buffer_queue.extend(ids);
+        self.advance_kill_buffer_flow();
+    }
+
+    fn advance_kill_buffer_flow(&mut self) {
+        while let Some(buffer_id) = self.kill_buffer_queue.pop_front() {
+            let Some(idx) = self.editor.find_buffer_index_by_id(buffer_id) else {
+                continue;
+            };
+            if self.editor.buffers[idx].dirty {
+                self.switch_current_buffer(idx, false);
+                self.center_cursor_in_view();
+                self.pending_kill_save_buffer_id = Some(buffer_id);
+                self.focus = Focus::Minibuffer(MinibufferMode::ConfirmKillBufferSave);
+                self.minibuffer.prompt = format!(
+                    "Save changes to {} before killing? (y/n/c) ",
+                    self.editor.buffers[idx].display_name()
+                );
+                self.minibuffer.input.clear();
+                self.minibuffer.candidates.clear();
+                self.minibuffer.selected = 0;
+                self.status =
+                    "Type y to save+kill, n to kill without saving, c to cancel".to_string();
+                return;
+            }
+            if self.editor.remove_buffer_by_id(buffer_id).is_some() {
+                self.kill_closed_count += 1;
+                self.normalize_panes_after_buffer_change();
+            }
+        }
+        self.pending_kill_save_buffer_id = None;
+        self.focus = Focus::Editor;
+        self.status = format!("Killed {} buffers", self.kill_closed_count);
+        self.kill_closed_count = 0;
+    }
+
+    fn resolve_kill_buffer_confirmation(&mut self, action: char) {
+        let Some(buffer_id) = self.pending_kill_save_buffer_id.take() else {
+            self.status = "No pending kill confirmation".to_string();
+            self.focus = Focus::Editor;
+            return;
+        };
+        let Some(idx) = self.editor.find_buffer_index_by_id(buffer_id) else {
+            self.advance_kill_buffer_flow();
+            return;
+        };
+        self.switch_current_buffer(idx, false);
+        match action {
+            'y' => {
+                let _ = self.save_current_buffer();
+                if self.editor.current().dirty {
+                    self.kill_buffer_queue.clear();
+                    self.focus = Focus::Editor;
+                    self.status = "Kill cancelled: could not save current buffer".to_string();
+                    self.kill_closed_count = 0;
+                    return;
+                }
+                if self.editor.remove_buffer_by_id(buffer_id).is_some() {
+                    self.kill_closed_count += 1;
+                    self.normalize_panes_after_buffer_change();
+                }
+                self.advance_kill_buffer_flow();
+            }
+            'n' => {
+                if self.editor.remove_buffer_by_id(buffer_id).is_some() {
+                    self.kill_closed_count += 1;
+                    self.normalize_panes_after_buffer_change();
+                }
+                self.advance_kill_buffer_flow();
+            }
+            _ => {
+                self.kill_buffer_queue.clear();
+                self.focus = Focus::Editor;
+                self.status = format!(
+                    "Kill cancelled after closing {} buffers",
+                    self.kill_closed_count
+                );
+                self.kill_closed_count = 0;
+            }
+        }
+    }
+
     fn close_buffers_by_ids(&mut self, ids: &[usize], allow_dirty: bool) -> (usize, usize) {
         let mut closed = 0usize;
         let mut skipped_dirty = 0usize;
@@ -1956,6 +2078,7 @@ impl App {
             }
             if self.editor.remove_buffer_by_id(*id).is_some() {
                 closed += 1;
+                self.normalize_panes_after_buffer_change();
             }
         }
         (closed, skipped_dirty)
@@ -2111,17 +2234,6 @@ impl App {
         } else {
             self.status = "Nothing to redo".to_string();
         }
-    }
-
-    fn switch_current_buffer(&mut self, idx: usize, remember_previous: bool) {
-        if idx >= self.editor.buffers.len() {
-            return;
-        }
-        if remember_previous && self.editor.current_buffer != idx {
-            let current_id = self.editor.buffers[self.editor.current_buffer].id;
-            self.previous_buffer_id = Some(current_id);
-        }
-        self.editor.current_buffer = idx;
     }
 
     fn preferred_lsp_command_for_path(path: &Path) -> Option<&'static str> {
@@ -2295,6 +2407,7 @@ fn restore_terminal(mut terminal: Terminal<CrosstermBackend<Stdout>>) -> Result<
 mod tests {
     use super::*;
     use crate::lsp::{CompletionEdit, CompletionItemData};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn unique_tmp_dir() -> PathBuf {
@@ -2306,6 +2419,10 @@ mod tests {
         dir.push(format!("cigar-test-{nanos}"));
         fs::create_dir_all(&dir).expect("failed to create temp dir");
         dir
+    }
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
     }
 
     #[test]
@@ -2367,11 +2484,17 @@ mod tests {
 
         app.request_quit();
         assert!(app.running);
-        assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::ConfirmQuitSave));
+        assert_eq!(
+            app.focus,
+            Focus::Minibuffer(MinibufferMode::ConfirmQuitSave)
+        );
 
         app.resolve_quit_save_confirmation('n');
         assert!(app.running);
-        assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::ConfirmQuitSave));
+        assert_eq!(
+            app.focus,
+            Focus::Minibuffer(MinibufferMode::ConfirmQuitSave)
+        );
 
         app.resolve_quit_save_confirmation('n');
         assert!(!app.running);
@@ -2451,5 +2574,231 @@ mod tests {
 
         assert!(app.editor.find_buffer_index_by_id(id).is_none());
         assert_eq!(app.focus, Focus::Editor);
+    }
+
+    #[test]
+    fn split_focus_switches_current_buffer() {
+        let mut app = App::new().expect("app");
+        let id = app.editor.alloc_id();
+        let b = Buffer::empty_for_path(id, PathBuf::from("second.rs"));
+        let idx = app.editor.add_buffer(b);
+        let second_id = app.editor.buffers[idx].id;
+        app.previous_buffer_id = Some(second_id);
+
+        app.open_split(SplitOrientation::Vertical);
+        assert_eq!(app.pane_count(), 2);
+        let original_id = app.editor.current().id;
+
+        app.move_focus_between_vertical_split();
+        assert_eq!(app.editor.current().id, second_id);
+        assert_ne!(app.editor.current().id, original_id);
+    }
+
+    #[test]
+    fn split_lifecycle_keeps_focused_buffer_on_close() {
+        let mut app = App::new().expect("app");
+        let id = app.editor.alloc_id();
+        let b = Buffer::empty_for_path(id, PathBuf::from("second.rs"));
+        let idx = app.editor.add_buffer(b);
+        let second_id = app.editor.buffers[idx].id;
+        app.previous_buffer_id = Some(second_id);
+
+        app.open_split(SplitOrientation::Vertical);
+        app.move_focus_between_vertical_split();
+        let focused_id = app.editor.current().id;
+        app.handle_key(key(KeyCode::F(5), KeyModifiers::NONE));
+
+        assert_eq!(app.pane_count(), 1);
+        assert_eq!(app.active_pane(), 0);
+        assert_eq!(app.editor.current().id, focused_id);
+        assert_eq!(app.editor.current().id, second_id);
+        assert_eq!(app.split_orientation(), None);
+    }
+
+    #[test]
+    fn split_kill_buffer_remaps_panes_to_valid_buffers() {
+        let mut app = App::new().expect("app");
+        let id2 = app.editor.alloc_id();
+        let idx2 = app
+            .editor
+            .add_buffer(Buffer::empty_for_path(id2, PathBuf::from("two.rs")));
+        let two_id = app.editor.buffers[idx2].id;
+        let id3 = app.editor.alloc_id();
+        app.editor
+            .add_buffer(Buffer::empty_for_path(id3, PathBuf::from("three.rs")));
+        app.previous_buffer_id = Some(two_id);
+        app.open_split(SplitOrientation::Vertical);
+
+        app.move_focus_between_vertical_split();
+        let killed_id = app.editor.current().id;
+        app.close_buffers_by_ids(&[killed_id], true);
+
+        assert_eq!(app.pane_count(), 2);
+        let p0_idx = app.pane_buffer_index(0).expect("pane 0");
+        let p1_idx = app.pane_buffer_index(1).expect("pane 1");
+        assert_ne!(app.editor.buffers[p0_idx].id, killed_id);
+        assert_ne!(app.editor.buffers[p1_idx].id, killed_id);
+    }
+
+    #[test]
+    fn kill_buffer_picker_prompts_to_save_dirty_buffers() {
+        let mut app = App::new().expect("app");
+        let id = app.editor.alloc_id();
+        let mut b = Buffer::empty_for_path(id, PathBuf::from("dirty.rs"));
+        b.dirty = true;
+        app.editor.add_buffer(b);
+        app.open_buffer_close_picker();
+        app.buffer_close_tagged.insert(id);
+
+        app.close_tagged_or_selected_buffers();
+        assert_eq!(
+            app.focus,
+            Focus::Minibuffer(MinibufferMode::ConfirmKillBufferSave)
+        );
+    }
+
+    #[test]
+    fn kill_buffer_flow_can_cancel_after_clean_then_dirty() {
+        let mut app = App::new().expect("app");
+        let clean_id = app.editor.alloc_id();
+        let clean = Buffer::empty_for_path(clean_id, PathBuf::from("clean.rs"));
+        app.editor.add_buffer(clean);
+        let dirty_id = app.editor.alloc_id();
+        let mut dirty = Buffer::empty_for_path(dirty_id, PathBuf::from("dirty.rs"));
+        dirty.dirty = true;
+        app.editor.add_buffer(dirty);
+
+        app.open_buffer_close_picker();
+        app.buffer_close_tagged.insert(clean_id);
+        app.buffer_close_tagged.insert(dirty_id);
+        app.close_tagged_or_selected_buffers();
+
+        assert_eq!(
+            app.focus,
+            Focus::Minibuffer(MinibufferMode::ConfirmKillBufferSave)
+        );
+        app.resolve_kill_buffer_confirmation('c');
+
+        assert!(app.editor.find_buffer_index_by_id(clean_id).is_none());
+        assert!(app.editor.find_buffer_index_by_id(dirty_id).is_some());
+        assert_eq!(app.focus, Focus::Editor);
+        assert!(app.status.contains("after closing 1"));
+    }
+
+    #[test]
+    fn macro_record_and_playback_replays_edits() {
+        let mut app = App::new().expect("app");
+        app.editor.current_mut().text = Rope::from_str("");
+        app.editor.current_mut().cursor = 0;
+
+        app.handle_key(key(
+            KeyCode::Char('v'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        app.handle_key(key(KeyCode::Char('a'), KeyModifiers::NONE));
+        app.handle_key(key(
+            KeyCode::Char('v'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        app.handle_key(key(
+            KeyCode::Char('g'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+
+        assert_eq!(app.editor.current().text.to_string(), "aa");
+    }
+
+    #[test]
+    fn macro_replay_applies_with_secondary_cursors() {
+        let mut app = App::new().expect("app");
+        app.editor.current_mut().text = Rope::from_str("xy\nxy\n");
+        app.editor.current_mut().set_cursors(0, vec![3]);
+
+        app.handle_key(key(
+            KeyCode::Char('v'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        app.handle_key(key(KeyCode::Char('A'), KeyModifiers::SHIFT));
+        app.handle_key(key(
+            KeyCode::Char('v'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        app.handle_key(key(
+            KeyCode::Char('g'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+
+        assert_eq!(app.editor.current().text.to_string(), "AAxy\nAAxy\n");
+    }
+
+    #[test]
+    fn macro_replay_with_minibuffer_events_is_safe() {
+        let mut app = App::new().expect("app");
+        let before = app.editor.current().text.to_string();
+
+        app.handle_key(key(
+            KeyCode::Char('v'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        app.handle_key(key(KeyCode::F(4), KeyModifiers::NONE));
+        app.handle_key(key(KeyCode::Char('q'), KeyModifiers::NONE));
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        app.handle_key(key(
+            KeyCode::Char('v'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        app.handle_key(key(
+            KeyCode::Char('g'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+
+        assert_eq!(app.focus, Focus::Editor);
+        assert_eq!(app.editor.current().text.to_string(), before);
+    }
+
+    #[test]
+    fn leader_split_bindings_dispatch_correctly() {
+        let mut app = App::new().expect("app");
+        let id = app.editor.alloc_id();
+        let b = Buffer::empty_for_path(id, PathBuf::from("second.rs"));
+        let idx = app.editor.add_buffer(b);
+        let second_id = app.editor.buffers[idx].id;
+        app.previous_buffer_id = Some(second_id);
+
+        app.handle_key(key(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        app.handle_key(key(KeyCode::Char('h'), KeyModifiers::NONE));
+        assert_eq!(app.split_orientation(), Some(SplitOrientation::Horizontal));
+
+        app.handle_key(key(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        app.handle_key(key(KeyCode::Char('v'), KeyModifiers::NONE));
+        assert_eq!(app.split_orientation(), Some(SplitOrientation::Vertical));
+
+        let pane_before = app.active_pane();
+        app.handle_key(key(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        app.handle_key(key(KeyCode::Left, KeyModifiers::NONE));
+        assert_ne!(app.active_pane(), pane_before);
+    }
+
+    #[test]
+    fn ctrl_alt_n_triggers_expand_region() {
+        let mut app = App::new().expect("app");
+        app.editor.current_mut().text = Rope::from_str("hello world");
+        app.editor.current_mut().cursor = 1;
+
+        app.handle_key(key(
+            KeyCode::Char('n'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+
+        assert!(app.editor.current().primary_selection_range().is_some());
     }
 }

@@ -7,6 +7,8 @@
 - `Ctrl+Z`: Undo
 - `Ctrl+Shift+Z`: Redo
 - `Alt+X` or `F4`: Open command minibuffer
+- `F5`: Close split and keep the focused pane
+- `F8`: Kill-buffer picker (tag buffers, then close with save prompts for unsaved)
 
 ## Navigation and Selection
 - `Left` / `Right` / `Up` / `Down`: Move cursor
@@ -34,6 +36,10 @@
 - `Ctrl+Alt+L`: Clear secondary cursors
 - `Ctrl+Alt+N`: Expand region
 
+## Macros
+- `Ctrl+Alt+V`: Toggle macro recording (start/stop)
+- `Ctrl+Alt+G`: Run recorded macro
+
 ## Leader Chord
 Press `Ctrl+Alt+C`, then one of:
 - `Ctrl+Alt+C`: Buffer picker (`consult-buffer`)
@@ -41,6 +47,10 @@ Press `Ctrl+Alt+C`, then one of:
 - `r`: Ripgrep picker (`consult-ripgrep`)
 - `s`: Regex multi-cursor prompt
 - `l`: Goto-line number prompt
+- `h`: Horizontal split
+- `v`: Vertical split
+- `Left` / `Right`: Move focus between vertical split panes
+- `Up` / `Down`: Move focus between horizontal split panes
 - `Ctrl+Z`: LSP go-to-definition
 - `PageUp`: Jump to top of file
 - `PageDown`: Jump to end of file
@@ -52,5 +62,6 @@ Press `Ctrl+Alt+C`, then one of:
 - `Backspace`: Delete one input character
 - `Up` / `Down`: Navigate candidates
 - `Tab`: Complete with selected candidate
-- Buffer-close picker: `Space` toggles close-tag, `!` starts force-close flow
-- Confirm prompts use typed answers: `y/n` or `y/n/a/c` depending on prompt
+- Buffer-close picker: `Space` toggles close-tag, `Enter` closes tagged buffers, `!` starts force-close flow
+- Buffer-close save prompt: `y` save+close, `n` close without saving, `c` cancel remaining closes
+- Confirm prompts use typed answers: `y/n`, `y/n/c`, or `y/n/a/c` depending on prompt

@@ -1,8 +1,74 @@
 use super::*;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+#[derive(Clone, Copy, Debug)]
+enum EditorAction {
+    RequestQuit,
+    OpenJumpLinePrompt,
+    OpenJumpCharPrompt,
+    CenterCursor,
+    OpenCommandPromptAltX,
+    SaveBuffer,
+    Cut,
+    Copy,
+    Paste,
+    Redo,
+    Undo,
+    OpenCommandPromptF4,
+    CloseSplit,
+    OpenBufferClosePicker,
+    LspGotoDefinition,
+    LspComplete,
+    LspHover,
+    ExpandRegion,
+    LspDiagNext,
+    LspDiagPrev,
+    OpenGotoLinePrompt,
+    OpenMoveToCharBackwardPrompt,
+    OpenMoveToCharForwardPrompt,
+    OpenMarkPicker,
+    PushMark,
+    ClearSecondaryCursors,
+    AddCursorAbove,
+    AddCursorBelow,
+    MoveWordLeft { selecting: bool },
+    MoveWordRight { selecting: bool },
+    MoveLeft { selecting: bool },
+    MoveRight { selecting: bool },
+    MoveVertical { direction: isize, selecting: bool },
+    MoveLineStart { selecting: bool },
+    MoveLineEnd { selecting: bool },
+    Backspace,
+    DeleteForward,
+    InsertNewline,
+    InsertChar(char),
+    InsertPairedDelimiter { opening: char, closing: char },
+}
+
+#[derive(Clone, Copy, Debug)]
+enum MinibufferAction {
+    EscQuitCancel,
+    EscKillCancel,
+    EscForceCloseCancel,
+    Cancel,
+    Accept,
+    Backspace,
+    MoveUp,
+    MoveDown,
+    TabComplete,
+    ToggleBufferCloseTag,
+    RequestForceClose,
+    Char(char),
+}
+
 impl App {
     pub(super) fn handle_key(&mut self, key: KeyEvent) {
+        if self.handle_macro_control_key(key) {
+            return;
+        }
+        if self.macro_recording && !self.macro_replaying {
+            self.recorded_macro.push(key);
+        }
         match self.focus {
             Focus::Editor => self.handle_editor_key(key),
             Focus::Minibuffer(mode) => self.handle_minibuffer_key(key, mode),
@@ -22,7 +88,7 @@ impl App {
         {
             self.leader_pending = true;
             self.status =
-                "Leader active: Ctrl+Alt+C buffer, c find, r ripgrep, s multi-cursor-regex, l goto-line, Ctrl+Z definition"
+                "Leader active: Ctrl+Alt+C buffer, c find, r ripgrep, s multi-cursor-regex, l goto-line, h split-h, v split-v"
                     .to_string();
             return;
         }
@@ -44,201 +110,284 @@ impl App {
             }
         }
         let selecting = key.modifiers.contains(KeyModifiers::SHIFT);
-        match (key.code, key.modifiers) {
-            (KeyCode::Char('q'), KeyModifiers::CONTROL) => self.request_quit(),
-            (KeyCode::F(1), _) => {
-                self.clear_selection();
-                self.open_jump_line_prompt();
-            }
-            (KeyCode::F(2), _) => {
-                self.clear_selection();
-                self.open_jump_char_prompt();
-            }
-            (KeyCode::F(3), _) => {
-                self.center_cursor_in_view();
-                self.status = "Centered screen on cursor".to_string();
-            }
+        if let Some(action) = self.classify_editor_action(key, selecting) {
+            self.execute_editor_action(action);
+        }
+    }
+
+    fn classify_editor_action(&self, key: KeyEvent, selecting: bool) -> Option<EditorAction> {
+        let action = match (key.code, key.modifiers) {
+            (KeyCode::Char('q'), KeyModifiers::CONTROL) => EditorAction::RequestQuit,
+            (KeyCode::F(1), _) => EditorAction::OpenJumpLinePrompt,
+            (KeyCode::F(2), _) => EditorAction::OpenJumpCharPrompt,
+            (KeyCode::F(3), _) => EditorAction::CenterCursor,
             (KeyCode::Char('x'), m)
                 if m.contains(KeyModifiers::ALT) && !m.contains(KeyModifiers::CONTROL) =>
             {
-                self.clear_selection();
-                self.open_command_prompt("M-x ".to_string())
+                EditorAction::OpenCommandPromptAltX
             }
-            (KeyCode::Char('s'), KeyModifiers::CONTROL) => {
-                let _ = self.save_current_buffer();
-            }
-            (KeyCode::Char('x'), KeyModifiers::CONTROL) => {
-                self.cut_selection();
-            }
-            (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
-                self.copy_selection();
-            }
-            (KeyCode::Char('v'), KeyModifiers::CONTROL) => {
-                self.paste_clipboard();
-            }
+            (KeyCode::Char('s'), KeyModifiers::CONTROL) => EditorAction::SaveBuffer,
+            (KeyCode::Char('x'), KeyModifiers::CONTROL) => EditorAction::Cut,
+            (KeyCode::Char('c'), KeyModifiers::CONTROL) => EditorAction::Copy,
+            (KeyCode::Char('v'), KeyModifiers::CONTROL) => EditorAction::Paste,
             (KeyCode::Char(ch), m)
                 if m.contains(KeyModifiers::CONTROL)
                     && m.contains(KeyModifiers::SHIFT)
                     && ch.eq_ignore_ascii_case(&'z') =>
             {
-                self.redo_edit();
+                EditorAction::Redo
             }
-            (KeyCode::Char('z'), KeyModifiers::CONTROL) => {
-                self.undo_edit();
-            }
-            (KeyCode::F(4), _) => {
-                self.clear_selection();
-                self.open_command_prompt("F4 ".to_string())
-            }
+            (KeyCode::Char('z'), KeyModifiers::CONTROL) => EditorAction::Undo,
+            (KeyCode::F(4), _) => EditorAction::OpenCommandPromptF4,
+            (KeyCode::F(5), _) => EditorAction::CloseSplit,
+            (KeyCode::F(8), _) => EditorAction::OpenBufferClosePicker,
             (KeyCode::Char('.'), m) if m.contains(KeyModifiers::ALT) => {
-                self.clear_selection();
-                self.lsp_goto_definition();
+                EditorAction::LspGotoDefinition
             }
-            (KeyCode::Char('/'), m) if m.contains(KeyModifiers::ALT) => {
-                self.clear_selection();
-                self.lsp_complete();
-            }
-            (KeyCode::Char('k'), m) if m.contains(KeyModifiers::ALT) => {
-                self.clear_selection();
-                self.lsp_hover();
-            }
+            (KeyCode::Char('/'), m) if m.contains(KeyModifiers::ALT) => EditorAction::LspComplete,
+            (KeyCode::Char('k'), m) if m.contains(KeyModifiers::ALT) => EditorAction::LspHover,
             (KeyCode::Char('n'), m)
                 if m.contains(KeyModifiers::CONTROL) && m.contains(KeyModifiers::ALT) =>
             {
-                self.expand_region();
+                EditorAction::ExpandRegion
             }
-            (KeyCode::Char('n'), m) if m.contains(KeyModifiers::ALT) => {
-                self.clear_selection();
-                self.lsp_diag_jump(true);
-            }
-            (KeyCode::Char('p'), m) if m.contains(KeyModifiers::ALT) => {
-                self.clear_selection();
-                self.lsp_diag_jump(false);
-            }
+            (KeyCode::Char('n'), m) if m.contains(KeyModifiers::ALT) => EditorAction::LspDiagNext,
+            (KeyCode::Char('p'), m) if m.contains(KeyModifiers::ALT) => EditorAction::LspDiagPrev,
             (KeyCode::Char(';'), m) if m.contains(KeyModifiers::ALT) => {
-                self.clear_selection();
-                self.open_jump_char_prompt();
+                EditorAction::OpenJumpCharPrompt
             }
             (KeyCode::Char('\\'), m)
                 if m.contains(KeyModifiers::ALT) && !m.contains(KeyModifiers::CONTROL) =>
             {
-                self.clear_selection();
-                self.open_jump_line_prompt();
+                EditorAction::OpenJumpLinePrompt
             }
-            (KeyCode::Char('f'), KeyModifiers::CONTROL) => {
-                self.clear_selection();
-                self.open_goto_line_prompt();
-            }
+            (KeyCode::Char('f'), KeyModifiers::CONTROL) => EditorAction::OpenGotoLinePrompt,
             (KeyCode::Left, m)
                 if m.contains(KeyModifiers::ALT) && !m.contains(KeyModifiers::CONTROL) =>
             {
-                self.clear_selection();
-                self.open_move_to_char_backward_prompt();
+                EditorAction::OpenMoveToCharBackwardPrompt
             }
             (KeyCode::Right, m)
                 if m.contains(KeyModifiers::ALT) && !m.contains(KeyModifiers::CONTROL) =>
             {
-                self.clear_selection();
-                self.open_move_to_char_forward_prompt();
+                EditorAction::OpenMoveToCharForwardPrompt
             }
             (KeyCode::Char('d'), m)
                 if m.contains(KeyModifiers::CONTROL) && m.contains(KeyModifiers::ALT) =>
             {
-                self.clear_selection();
-                self.open_mark_picker();
+                EditorAction::OpenMarkPicker
             }
-            (KeyCode::Char(' '), KeyModifiers::CONTROL) => {
-                self.push_mark_current();
-                self.status = "Mark pushed".to_string();
-            }
+            (KeyCode::Char(' '), KeyModifiers::CONTROL) => EditorAction::PushMark,
             (KeyCode::Char('l'), m)
                 if m.contains(KeyModifiers::CONTROL) && m.contains(KeyModifiers::ALT) =>
             {
-                self.editor.current_mut().clear_secondary_cursors();
-                self.status = "Cleared secondary cursors".to_string();
+                EditorAction::ClearSecondaryCursors
             }
             (KeyCode::Up, m)
                 if m.contains(KeyModifiers::ALT) && !m.contains(KeyModifiers::CONTROL) =>
             {
+                EditorAction::AddCursorAbove
+            }
+            (KeyCode::Down, m)
+                if m.contains(KeyModifiers::ALT) && !m.contains(KeyModifiers::CONTROL) =>
+            {
+                EditorAction::AddCursorBelow
+            }
+            (KeyCode::Left, m) if m.contains(KeyModifiers::CONTROL) => {
+                EditorAction::MoveWordLeft { selecting }
+            }
+            (KeyCode::Right, m) if m.contains(KeyModifiers::CONTROL) => {
+                EditorAction::MoveWordRight { selecting }
+            }
+            (KeyCode::Left, _) => EditorAction::MoveLeft { selecting },
+            (KeyCode::Right, _) => EditorAction::MoveRight { selecting },
+            (KeyCode::Up, _) => EditorAction::MoveVertical {
+                direction: -1,
+                selecting,
+            },
+            (KeyCode::Down, _) => EditorAction::MoveVertical {
+                direction: 1,
+                selecting,
+            },
+            (KeyCode::PageUp, _) => EditorAction::MoveVertical {
+                direction: -((self.viewport_rows / 2).max(1) as isize),
+                selecting,
+            },
+            (KeyCode::PageDown, _) => EditorAction::MoveVertical {
+                direction: (self.viewport_rows / 2).max(1) as isize,
+                selecting,
+            },
+            (KeyCode::Home, _) => EditorAction::MoveLineStart { selecting },
+            (KeyCode::End, _) => EditorAction::MoveLineEnd { selecting },
+            (KeyCode::Backspace, _) => EditorAction::Backspace,
+            (KeyCode::Delete, _) => EditorAction::DeleteForward,
+            (KeyCode::Enter, _) => EditorAction::InsertNewline,
+            (KeyCode::Char(ch), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                if let Some(closing) = paired_closing_delimiter(ch) {
+                    EditorAction::InsertPairedDelimiter {
+                        opening: ch,
+                        closing,
+                    }
+                } else {
+                    EditorAction::InsertChar(ch)
+                }
+            }
+            _ => return None,
+        };
+        Some(action)
+    }
+
+    fn execute_editor_action(&mut self, action: EditorAction) {
+        match action {
+            EditorAction::RequestQuit => self.request_quit(),
+            EditorAction::OpenJumpLinePrompt => {
+                self.clear_selection();
+                self.open_jump_line_prompt();
+            }
+            EditorAction::OpenJumpCharPrompt => {
+                self.clear_selection();
+                self.open_jump_char_prompt();
+            }
+            EditorAction::CenterCursor => {
+                self.center_cursor_in_view();
+                self.status = "Centered screen on cursor".to_string();
+            }
+            EditorAction::OpenCommandPromptAltX => {
+                self.clear_selection();
+                self.open_command_prompt("M-x ".to_string());
+            }
+            EditorAction::SaveBuffer => {
+                let _ = self.save_current_buffer();
+            }
+            EditorAction::Cut => self.cut_selection(),
+            EditorAction::Copy => self.copy_selection(),
+            EditorAction::Paste => self.paste_clipboard(),
+            EditorAction::Redo => self.redo_edit(),
+            EditorAction::Undo => self.undo_edit(),
+            EditorAction::OpenCommandPromptF4 => {
+                self.clear_selection();
+                self.open_command_prompt("F4 ".to_string());
+            }
+            EditorAction::CloseSplit => self.close_split_keep_focused_buffer(),
+            EditorAction::OpenBufferClosePicker => {
+                self.clear_selection();
+                self.open_buffer_close_picker();
+            }
+            EditorAction::LspGotoDefinition => {
+                self.clear_selection();
+                self.lsp_goto_definition();
+            }
+            EditorAction::LspComplete => {
+                self.clear_selection();
+                self.lsp_complete();
+            }
+            EditorAction::LspHover => {
+                self.clear_selection();
+                self.lsp_hover();
+            }
+            EditorAction::ExpandRegion => self.expand_region(),
+            EditorAction::LspDiagNext => {
+                self.clear_selection();
+                self.lsp_diag_jump(true);
+            }
+            EditorAction::LspDiagPrev => {
+                self.clear_selection();
+                self.lsp_diag_jump(false);
+            }
+            EditorAction::OpenGotoLinePrompt => {
+                self.clear_selection();
+                self.open_goto_line_prompt();
+            }
+            EditorAction::OpenMoveToCharBackwardPrompt => {
+                self.clear_selection();
+                self.open_move_to_char_backward_prompt();
+            }
+            EditorAction::OpenMoveToCharForwardPrompt => {
+                self.clear_selection();
+                self.open_move_to_char_forward_prompt();
+            }
+            EditorAction::OpenMarkPicker => {
+                self.clear_selection();
+                self.open_mark_picker();
+            }
+            EditorAction::PushMark => {
+                self.push_mark_current();
+                self.status = "Mark pushed".to_string();
+            }
+            EditorAction::ClearSecondaryCursors => {
+                self.editor.current_mut().clear_secondary_cursors();
+                self.status = "Cleared secondary cursors".to_string();
+            }
+            EditorAction::AddCursorAbove => {
                 if self.editor.current_mut().add_cursor_above() {
                     self.status = "Added cursor above".to_string();
                 } else {
                     self.status = "No line above for extra cursor".to_string();
                 }
             }
-            (KeyCode::Down, m)
-                if m.contains(KeyModifiers::ALT) && !m.contains(KeyModifiers::CONTROL) =>
-            {
+            EditorAction::AddCursorBelow => {
                 if self.editor.current_mut().add_cursor_below() {
                     self.status = "Added cursor below".to_string();
                 } else {
                     self.status = "No line below for extra cursor".to_string();
                 }
             }
-            (KeyCode::Left, m) if m.contains(KeyModifiers::CONTROL) => {
+            EditorAction::MoveWordLeft { selecting } => {
                 self.editor.current_mut().move_word_left(selecting);
                 self.ensure_cursor_visible();
             }
-            (KeyCode::Right, m) if m.contains(KeyModifiers::CONTROL) => {
+            EditorAction::MoveWordRight { selecting } => {
                 self.editor.current_mut().move_word_right(selecting);
                 self.ensure_cursor_visible();
             }
-            (KeyCode::Left, _) => {
+            EditorAction::MoveLeft { selecting } => {
                 self.editor.current_mut().move_left(selecting);
                 self.ensure_cursor_visible();
             }
-            (KeyCode::Right, _) => {
+            EditorAction::MoveRight { selecting } => {
                 self.editor.current_mut().move_right(selecting);
                 self.ensure_cursor_visible();
             }
-            (KeyCode::Up, _) => self.move_vertical(-1, selecting),
-            (KeyCode::Down, _) => self.move_vertical(1, selecting),
-            (KeyCode::PageUp, _) => {
-                let half_page = (self.viewport_rows / 2).max(1) as isize;
-                self.move_vertical(-half_page, selecting);
-            }
-            (KeyCode::PageDown, _) => {
-                let half_page = (self.viewport_rows / 2).max(1) as isize;
-                self.move_vertical(half_page, selecting);
-            }
-            (KeyCode::Home, _) => {
+            EditorAction::MoveVertical {
+                direction,
+                selecting,
+            } => self.move_vertical(direction, selecting),
+            EditorAction::MoveLineStart { selecting } => {
                 self.editor.current_mut().move_line_start(selecting);
                 self.ensure_cursor_visible();
             }
-            (KeyCode::End, _) => {
+            EditorAction::MoveLineEnd { selecting } => {
                 self.editor.current_mut().move_line_end(selecting);
                 self.ensure_cursor_visible();
             }
-            (KeyCode::Backspace, _) => {
+            EditorAction::Backspace => {
                 if !self.delete_selection_if_any() {
                     self.editor.current_mut().backspace();
                 }
                 self.on_current_buffer_changed();
                 self.ensure_cursor_visible();
             }
-            (KeyCode::Delete, _) => {
+            EditorAction::DeleteForward => {
                 if !self.delete_selection_if_any() {
                     self.editor.current_mut().delete_forward();
                 }
                 self.on_current_buffer_changed();
                 self.ensure_cursor_visible();
             }
-            (KeyCode::Enter, _) => {
-                self.insert_newline();
-            }
-            (KeyCode::Char(ch), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
-                if let Some(closing) = paired_closing_delimiter(ch) {
-                    self.editor
-                        .current_mut()
-                        .insert_paired_delimiter(ch, closing);
-                } else {
-                    self.delete_selection_if_any();
-                    self.editor.current_mut().insert_char(ch);
-                }
+            EditorAction::InsertNewline => self.insert_newline(),
+            EditorAction::InsertChar(ch) => {
+                self.delete_selection_if_any();
+                self.editor.current_mut().insert_char(ch);
                 self.on_current_buffer_changed();
                 self.ensure_cursor_visible();
             }
-            _ => {}
+            EditorAction::InsertPairedDelimiter { opening, closing } => {
+                self.editor
+                    .current_mut()
+                    .insert_paired_delimiter(opening, closing);
+                self.on_current_buffer_changed();
+                self.ensure_cursor_visible();
+            }
         }
     }
 
@@ -265,6 +414,18 @@ impl App {
             (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'l') => {
                 self.clear_selection();
                 self.open_goto_line_number_prompt();
+            }
+            (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'h') => {
+                self.open_split(SplitOrientation::Horizontal);
+            }
+            (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'v') => {
+                self.open_split(SplitOrientation::Vertical);
+            }
+            (KeyCode::Left, _) | (KeyCode::Right, _) => {
+                self.move_focus_between_vertical_split();
+            }
+            (KeyCode::Up, _) | (KeyCode::Down, _) => {
+                self.move_focus_between_horizontal_split();
             }
             (KeyCode::Char('z'), m) if m.contains(KeyModifiers::CONTROL) => {
                 self.clear_selection();
@@ -295,16 +456,52 @@ impl App {
     }
 
     fn handle_minibuffer_key(&mut self, key: KeyEvent, mode: MinibufferMode) {
-        match key.code {
+        if let Some(action) = self.classify_minibuffer_action(key, mode) {
+            self.execute_minibuffer_action(action, mode);
+        }
+    }
+
+    fn classify_minibuffer_action(
+        &self,
+        key: KeyEvent,
+        mode: MinibufferMode,
+    ) -> Option<MinibufferAction> {
+        let action = match key.code {
             KeyCode::Esc if matches!(mode, MinibufferMode::ConfirmQuitSave) => {
-                self.resolve_quit_save_confirmation('c')
+                MinibufferAction::EscQuitCancel
+            }
+            KeyCode::Esc if matches!(mode, MinibufferMode::ConfirmKillBufferSave) => {
+                MinibufferAction::EscKillCancel
             }
             KeyCode::Esc if matches!(mode, MinibufferMode::ConfirmForceCloseBuffers) => {
-                self.resolve_force_close_confirmation(false)
+                MinibufferAction::EscForceCloseCancel
             }
-            KeyCode::Esc => self.cancel_minibuffer("Cancelled"),
-            KeyCode::Enter => self.accept_minibuffer(mode),
-            KeyCode::Backspace => {
+            KeyCode::Esc => MinibufferAction::Cancel,
+            KeyCode::Enter => MinibufferAction::Accept,
+            KeyCode::Backspace => MinibufferAction::Backspace,
+            KeyCode::Up if self.minibuffer_has_completions() => MinibufferAction::MoveUp,
+            KeyCode::Down if self.minibuffer_has_completions() => MinibufferAction::MoveDown,
+            KeyCode::Tab if self.minibuffer_has_completions() => MinibufferAction::TabComplete,
+            KeyCode::Char(' ') if matches!(mode, MinibufferMode::BufferClosePicker) => {
+                MinibufferAction::ToggleBufferCloseTag
+            }
+            KeyCode::Char('!') if matches!(mode, MinibufferMode::BufferClosePicker) => {
+                MinibufferAction::RequestForceClose
+            }
+            KeyCode::Char(ch) => MinibufferAction::Char(ch),
+            _ => return None,
+        };
+        Some(action)
+    }
+
+    fn execute_minibuffer_action(&mut self, action: MinibufferAction, mode: MinibufferMode) {
+        match action {
+            MinibufferAction::EscQuitCancel => self.resolve_quit_save_confirmation('c'),
+            MinibufferAction::EscKillCancel => self.resolve_kill_buffer_confirmation('c'),
+            MinibufferAction::EscForceCloseCancel => self.resolve_force_close_confirmation(false),
+            MinibufferAction::Cancel => self.cancel_minibuffer("Cancelled"),
+            MinibufferAction::Accept => self.accept_minibuffer(mode),
+            MinibufferAction::Backspace => {
                 self.minibuffer.input.pop();
                 if matches!(mode, MinibufferMode::JumpCharHint) {
                     if let Some(state) = &mut self.jump {
@@ -315,11 +512,11 @@ impl App {
                     self.apply_minibuffer_preview(mode);
                 }
             }
-            KeyCode::Up if self.minibuffer_has_completions() => {
+            MinibufferAction::MoveUp => {
                 self.minibuffer.selected = self.minibuffer.selected.saturating_sub(1);
                 self.apply_minibuffer_preview(mode);
             }
-            KeyCode::Down if self.minibuffer_has_completions() => {
+            MinibufferAction::MoveDown => {
                 if matches!(mode, MinibufferMode::FindFile) {
                     let total = self.find_file_virtual_count();
                     if self.minibuffer.selected + 1 < total {
@@ -330,7 +527,7 @@ impl App {
                 }
                 self.apply_minibuffer_preview(mode);
             }
-            KeyCode::Tab if self.minibuffer_has_completions() => {
+            MinibufferAction::TabComplete => {
                 let next = if matches!(mode, MinibufferMode::FindFile) {
                     self.minibuffer
                         .selected
@@ -356,71 +553,82 @@ impl App {
                     self.apply_minibuffer_preview(mode);
                 }
             }
-            KeyCode::Char(' ') if matches!(mode, MinibufferMode::BufferClosePicker) => {
+            MinibufferAction::ToggleBufferCloseTag => {
                 self.toggle_tag_current_buffer_close_candidate();
             }
-            KeyCode::Char('!') if matches!(mode, MinibufferMode::BufferClosePicker) => {
+            MinibufferAction::RequestForceClose => {
                 self.request_force_close_tagged_buffers();
             }
-            KeyCode::Char(ch) => {
-                if matches!(mode, MinibufferMode::ConfirmCreateFile) {
-                    match ch.to_ascii_lowercase() {
-                        'y' => self.resolve_create_file_confirmation(true),
-                        'n' => self.resolve_create_file_confirmation(false),
-                        _ => self.status = "Type y or n".to_string(),
-                    }
-                    return;
-                }
-                if matches!(mode, MinibufferMode::ConfirmQuitSave) {
-                    match ch.to_ascii_lowercase() {
-                        'y' => self.resolve_quit_save_confirmation('y'),
-                        'n' => self.resolve_quit_save_confirmation('n'),
-                        'a' => self.resolve_quit_save_confirmation('a'),
-                        'c' => self.resolve_quit_save_confirmation('c'),
-                        _ => self.status = "Type y, n, a, or c".to_string(),
-                    }
-                    return;
-                }
-                if matches!(mode, MinibufferMode::ConfirmForceCloseBuffers) {
-                    match ch.to_ascii_lowercase() {
-                        'y' => self.resolve_force_close_confirmation(true),
-                        'n' => self.resolve_force_close_confirmation(false),
-                        _ => self.status = "Type y or n".to_string(),
-                    }
-                    return;
-                }
-                if matches!(mode, MinibufferMode::MoveToCharForward) {
-                    self.move_to_char_forward(ch);
-                    self.focus = Focus::Editor;
-                    return;
-                }
-                if matches!(mode, MinibufferMode::MoveToCharBackward) {
-                    self.move_to_char_backward(ch);
-                    self.focus = Focus::Editor;
-                    return;
-                }
-                if matches!(mode, MinibufferMode::JumpCharTarget) {
-                    self.open_jump_hint_prompt(ch);
-                    return;
-                }
-                self.minibuffer.input.push(ch);
-                if matches!(mode, MinibufferMode::JumpCharHint) {
-                    if let Some(state) = &mut self.jump {
-                        state.input = self.minibuffer.input.to_lowercase();
-                    }
-                    let matches = self.filtered_jump_targets();
-                    if matches.len() == 1 && matches[0].hint == self.minibuffer.input.to_lowercase()
-                    {
-                        self.jump_to_target(&matches[0]);
-                    } else if matches.is_empty() {
-                        self.status = "No jump matches".to_string();
-                    }
-                } else if self.minibuffer_has_completions() {
-                    self.refresh_candidates(mode);
-                    self.apply_minibuffer_preview(mode);
-                }
+            MinibufferAction::Char(ch) => {
+                self.handle_minibuffer_char(mode, ch);
             }
-            _ => {}
+        }
+    }
+
+    fn handle_minibuffer_char(&mut self, mode: MinibufferMode, ch: char) {
+        if matches!(mode, MinibufferMode::ConfirmCreateFile) {
+            match ch.to_ascii_lowercase() {
+                'y' => self.resolve_create_file_confirmation(true),
+                'n' => self.resolve_create_file_confirmation(false),
+                _ => self.status = "Type y or n".to_string(),
+            }
+            return;
+        }
+        if matches!(mode, MinibufferMode::ConfirmQuitSave) {
+            match ch.to_ascii_lowercase() {
+                'y' => self.resolve_quit_save_confirmation('y'),
+                'n' => self.resolve_quit_save_confirmation('n'),
+                'a' => self.resolve_quit_save_confirmation('a'),
+                'c' => self.resolve_quit_save_confirmation('c'),
+                _ => self.status = "Type y, n, a, or c".to_string(),
+            }
+            return;
+        }
+        if matches!(mode, MinibufferMode::ConfirmKillBufferSave) {
+            match ch.to_ascii_lowercase() {
+                'y' => self.resolve_kill_buffer_confirmation('y'),
+                'n' => self.resolve_kill_buffer_confirmation('n'),
+                'c' => self.resolve_kill_buffer_confirmation('c'),
+                _ => self.status = "Type y, n, or c".to_string(),
+            }
+            return;
+        }
+        if matches!(mode, MinibufferMode::ConfirmForceCloseBuffers) {
+            match ch.to_ascii_lowercase() {
+                'y' => self.resolve_force_close_confirmation(true),
+                'n' => self.resolve_force_close_confirmation(false),
+                _ => self.status = "Type y or n".to_string(),
+            }
+            return;
+        }
+        if matches!(mode, MinibufferMode::MoveToCharForward) {
+            self.move_to_char_forward(ch);
+            self.focus = Focus::Editor;
+            return;
+        }
+        if matches!(mode, MinibufferMode::MoveToCharBackward) {
+            self.move_to_char_backward(ch);
+            self.focus = Focus::Editor;
+            return;
+        }
+        if matches!(mode, MinibufferMode::JumpCharTarget) {
+            self.open_jump_hint_prompt(ch);
+            return;
+        }
+        self.minibuffer.input.push(ch);
+        if matches!(mode, MinibufferMode::JumpCharHint) {
+            if let Some(state) = &mut self.jump {
+                state.input = self.minibuffer.input.to_lowercase();
+            }
+            let matches = self.filtered_jump_targets();
+            if matches.len() == 1 && matches[0].hint == self.minibuffer.input.to_lowercase() {
+                self.jump_to_target(&matches[0]);
+            } else if matches.is_empty() {
+                self.status = "No jump matches".to_string();
+            }
+        } else if self.minibuffer_has_completions() {
+            self.refresh_candidates(mode);
+            self.apply_minibuffer_preview(mode);
         }
     }
 
@@ -429,6 +637,50 @@ impl App {
             .current_mut()
             .move_vertical(direction, selecting);
         self.ensure_cursor_visible();
+    }
+
+    fn handle_macro_control_key(&mut self, key: KeyEvent) -> bool {
+        if key.code == KeyCode::Char('v')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && key.modifiers.contains(KeyModifiers::ALT)
+        {
+            if self.macro_recording {
+                self.macro_recording = false;
+                self.status = format!("Macro recorded ({} keys)", self.recorded_macro.len());
+            } else {
+                self.recorded_macro.clear();
+                self.macro_recording = true;
+                self.status = "Recording macro".to_string();
+            }
+            return true;
+        }
+        if key.code == KeyCode::Char('g')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && key.modifiers.contains(KeyModifiers::ALT)
+        {
+            if self.recorded_macro.is_empty() {
+                self.status = "No recorded macro".to_string();
+                return true;
+            }
+            if self.macro_replaying {
+                return true;
+            }
+            let events = self.recorded_macro.clone();
+            self.macro_replaying = true;
+            for event in events {
+                if (event.code == KeyCode::Char('v') || event.code == KeyCode::Char('g'))
+                    && event.modifiers.contains(KeyModifiers::CONTROL)
+                    && event.modifiers.contains(KeyModifiers::ALT)
+                {
+                    continue;
+                }
+                self.handle_key(event);
+            }
+            self.macro_replaying = false;
+            self.status = format!("Ran macro ({} keys)", self.recorded_macro.len());
+            return true;
+        }
+        false
     }
 }
 

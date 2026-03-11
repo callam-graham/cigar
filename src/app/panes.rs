@@ -1,0 +1,221 @@
+use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitOrientation {
+    Vertical,
+    Horizontal,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct PaneState {
+    pub(super) buffer_id: usize,
+    pub(super) viewport_top: usize,
+}
+
+impl App {
+    pub fn split_orientation(&self) -> Option<SplitOrientation> {
+        self.split_orientation
+    }
+
+    pub fn active_pane(&self) -> usize {
+        self.active_pane
+    }
+
+    pub fn pane_count(&self) -> usize {
+        if self.secondary_pane.is_some() { 2 } else { 1 }
+    }
+
+    pub fn pane_buffer_index(&self, pane: usize) -> Option<usize> {
+        let pane_state = self.pane_state(pane)?;
+        self.editor.find_buffer_index_by_id(pane_state.buffer_id)
+    }
+
+    pub fn pane_viewport_top(&self, pane: usize) -> usize {
+        self.pane_state(pane).map(|p| p.viewport_top).unwrap_or(0)
+    }
+
+    fn pane_state(&self, pane: usize) -> Option<&PaneState> {
+        match pane {
+            0 => Some(&self.primary_pane),
+            1 => self.secondary_pane.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn pane_state_mut(&mut self, pane: usize) -> Option<&mut PaneState> {
+        match pane {
+            0 => Some(&mut self.primary_pane),
+            1 => self.secondary_pane.as_mut(),
+            _ => None,
+        }
+    }
+
+    fn active_pane_mut(&mut self) -> &mut PaneState {
+        self.pane_state_mut(self.active_pane)
+            .expect("active pane must be valid")
+    }
+
+    pub(super) fn active_viewport_top(&self) -> usize {
+        self.pane_state(self.active_pane)
+            .map(|p| p.viewport_top)
+            .unwrap_or(0)
+    }
+
+    pub(super) fn set_active_viewport_top(&mut self, top: usize) {
+        if let Some(pane) = self.pane_state_mut(self.active_pane) {
+            pane.viewport_top = top;
+        }
+    }
+
+    pub(super) fn switch_current_buffer(&mut self, idx: usize, remember_previous: bool) {
+        if idx >= self.editor.buffers.len() {
+            return;
+        }
+        if remember_previous && self.editor.current_buffer != idx {
+            let current_id = self.editor.buffers[self.editor.current_buffer].id;
+            self.previous_buffer_id = Some(current_id);
+        }
+        self.editor.current_buffer = idx;
+        let id = self.editor.buffers[idx].id;
+        self.active_pane_mut().buffer_id = id;
+    }
+
+    pub(super) fn normalize_panes_after_buffer_change(&mut self) {
+        if self.editor.buffers.is_empty() {
+            return;
+        }
+        let fallback_idx = self
+            .editor
+            .current_buffer
+            .min(self.editor.buffers.len() - 1);
+        self.editor.current_buffer = fallback_idx;
+        let fallback_id = self.editor.buffers[fallback_idx].id;
+
+        if self
+            .editor
+            .find_buffer_index_by_id(self.primary_pane.buffer_id)
+            .is_none()
+        {
+            self.primary_pane.buffer_id = fallback_id;
+        }
+        if let Some(secondary) = &mut self.secondary_pane
+            && self
+                .editor
+                .find_buffer_index_by_id(secondary.buffer_id)
+                .is_none()
+        {
+            secondary.buffer_id = fallback_id;
+        }
+
+        if self.editor.buffers.len() <= 1 {
+            self.split_orientation = None;
+            self.secondary_pane = None;
+            self.active_pane = 0;
+        }
+        if self.secondary_pane.is_none() {
+            self.split_orientation = None;
+            self.active_pane = 0;
+        }
+        if self.active_pane > 0 && self.secondary_pane.is_none() {
+            self.active_pane = 0;
+        }
+        self.sync_editor_to_active_pane();
+    }
+
+    pub(super) fn sync_editor_to_active_pane(&mut self) {
+        let desired_id = self
+            .pane_state(self.active_pane)
+            .map(|pane| pane.buffer_id)
+            .unwrap_or_else(|| self.editor.current().id);
+        if let Some(idx) = self.editor.find_buffer_index_by_id(desired_id) {
+            self.editor.current_buffer = idx;
+            return;
+        }
+        self.editor.current_buffer = self
+            .editor
+            .current_buffer
+            .min(self.editor.buffers.len() - 1);
+        let fallback_id = self.editor.current().id;
+        self.active_pane_mut().buffer_id = fallback_id;
+    }
+
+    fn choose_split_buffer_id(&self) -> usize {
+        let current_id = self.editor.current().id;
+        if let Some(prev_id) = self.previous_buffer_id
+            && prev_id != current_id
+            && self.editor.find_buffer_index_by_id(prev_id).is_some()
+        {
+            return prev_id;
+        }
+        self.editor
+            .buffers
+            .iter()
+            .find(|buffer| buffer.id != current_id)
+            .map(|buffer| buffer.id)
+            .unwrap_or(current_id)
+    }
+
+    pub(super) fn open_split(&mut self, orientation: SplitOrientation) {
+        if self.secondary_pane.is_none() {
+            let buffer_id = self.choose_split_buffer_id();
+            self.secondary_pane = Some(PaneState {
+                buffer_id,
+                viewport_top: self.active_viewport_top(),
+            });
+        }
+        self.split_orientation = Some(orientation);
+        self.status = match orientation {
+            SplitOrientation::Vertical => "Vertical split".to_string(),
+            SplitOrientation::Horizontal => "Horizontal split".to_string(),
+        };
+    }
+
+    pub(super) fn close_split_keep_focused_buffer(&mut self) {
+        let Some(secondary) = self.secondary_pane.clone() else {
+            self.status = "No split to close".to_string();
+            return;
+        };
+        let kept = if self.active_pane == 0 {
+            self.primary_pane.clone()
+        } else {
+            secondary
+        };
+        self.primary_pane = kept;
+        self.secondary_pane = None;
+        self.split_orientation = None;
+        self.active_pane = 0;
+        self.sync_editor_to_active_pane();
+        self.ensure_cursor_visible();
+        self.status = "Closed split".to_string();
+    }
+
+    pub(super) fn move_focus_between_vertical_split(&mut self) {
+        if self.secondary_pane.is_none() {
+            self.status = "No split active".to_string();
+            return;
+        }
+        if self.split_orientation != Some(SplitOrientation::Vertical) {
+            self.status = "Focus move expects a vertical split".to_string();
+            return;
+        }
+        self.active_pane = 1 - self.active_pane;
+        self.sync_editor_to_active_pane();
+        self.ensure_cursor_visible();
+        self.status = "Moved focus between vertical panes".to_string();
+    }
+
+    pub(super) fn move_focus_between_horizontal_split(&mut self) {
+        if self.secondary_pane.is_none() {
+            self.status = "No split active".to_string();
+            return;
+        }
+        if self.split_orientation != Some(SplitOrientation::Horizontal) {
+            self.status = "Focus move expects a horizontal split".to_string();
+            return;
+        }
+        self.active_pane = 1 - self.active_pane;
+        self.sync_editor_to_active_pane();
+        self.ensure_cursor_visible();
+        self.status = "Moved focus between horizontal panes".to_string();
+    }
+}
