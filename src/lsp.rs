@@ -6,7 +6,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use lsp_types::{ClientCapabilities, InitializeParams};
+use lsp_types::{ClientCapabilities, InitializeParams, Uri, WorkspaceFolder};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -131,15 +131,27 @@ impl LspManager {
         let id = session.next_id;
         session.next_id += 1;
 
+        let root_uri = path_to_uri(root);
+        let root_uri_parsed: Uri = root_uri
+            .parse()
+            .map_err(|err| format!("Invalid workspace URI: {err}"))?;
+        let workspace_folders = Some(vec![WorkspaceFolder {
+            uri: root_uri_parsed.clone(),
+            name: root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("workspace")
+                .to_string(),
+        }]);
         #[allow(deprecated)]
         let init_params = InitializeParams {
             process_id: Some(std::process::id()),
             root_path: None,
-            root_uri: None,
+            root_uri: Some(root_uri_parsed),
             initialization_options: None,
             capabilities: ClientCapabilities::default(),
             trace: None,
-            workspace_folders: None,
+            workspace_folders,
             client_info: None,
             locale: None,
             work_done_progress_params: Default::default(),

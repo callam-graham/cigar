@@ -69,6 +69,48 @@ pub(super) fn line_col_to_char(text: &Rope, line: usize, col: usize) -> usize {
     (line_start + col).min(line_end)
 }
 
+pub(super) fn char_col_to_utf16_col(text: &Rope, line: usize, col: usize) -> usize {
+    let line = line.min(text.len_lines().saturating_sub(1));
+    let line_start = text.line_to_char(line);
+    let line_end = text.line_to_char(line + 1);
+    let max_col = col.min(line_end.saturating_sub(line_start));
+    let mut utf16_col = 0usize;
+    for idx in line_start..(line_start + max_col) {
+        let ch = text.char(idx);
+        if ch == '\n' || ch == '\r' {
+            break;
+        }
+        utf16_col += ch.len_utf16();
+    }
+    utf16_col
+}
+
+pub(super) fn utf16_col_to_char_col(text: &Rope, line: usize, utf16_col: usize) -> usize {
+    let line = line.min(text.len_lines().saturating_sub(1));
+    let line_start = text.line_to_char(line);
+    let line_end = text.line_to_char(line + 1);
+    let mut cur_utf16 = 0usize;
+    let mut char_col = 0usize;
+    for idx in line_start..line_end {
+        let ch = text.char(idx);
+        if ch == '\n' || ch == '\r' {
+            break;
+        }
+        let next = cur_utf16 + ch.len_utf16();
+        if next > utf16_col {
+            break;
+        }
+        cur_utf16 = next;
+        char_col += 1;
+    }
+    char_col
+}
+
+pub(super) fn line_utf16_col_to_char(text: &Rope, line: usize, utf16_col: usize) -> usize {
+    let char_col = utf16_col_to_char_col(text, line, utf16_col);
+    line_col_to_char(text, line, char_col)
+}
+
 pub(super) fn normalize_path(path: &Path, root: &Path) -> PathBuf {
     if path.is_absolute() {
         path.to_path_buf()
@@ -111,5 +153,28 @@ pub(super) fn language_id_for_path(path: &Path) -> &'static str {
         Some("js") => "javascript",
         Some("ts") => "typescript",
         _ => "plaintext",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf16_column_round_trip_handles_surrogates() {
+        let text = Rope::from_str("a😀b\n");
+        let line = 0usize;
+        let col = 2usize;
+        let utf16 = char_col_to_utf16_col(&text, line, col);
+        assert_eq!(utf16, 3);
+        let back = utf16_col_to_char_col(&text, line, utf16);
+        assert_eq!(back, col);
+    }
+
+    #[test]
+    fn line_utf16_col_to_char_maps_to_char_index() {
+        let text = Rope::from_str("a😀b\n");
+        let idx = line_utf16_col_to_char(&text, 0, 3);
+        assert_eq!(idx, 2);
     }
 }

@@ -45,7 +45,19 @@ impl App {
         }
         let selecting = key.modifiers.contains(KeyModifiers::SHIFT);
         match (key.code, key.modifiers) {
-            (KeyCode::Char('q'), KeyModifiers::CONTROL) => self.running = false,
+            (KeyCode::Char('q'), KeyModifiers::CONTROL) => self.request_quit(),
+            (KeyCode::F(1), _) => {
+                self.clear_selection();
+                self.open_jump_line_prompt();
+            }
+            (KeyCode::F(2), _) => {
+                self.clear_selection();
+                self.open_jump_char_prompt();
+            }
+            (KeyCode::F(3), _) => {
+                self.center_cursor_in_view();
+                self.status = "Centered screen on cursor".to_string();
+            }
             (KeyCode::Char('x'), m)
                 if m.contains(KeyModifiers::ALT) && !m.contains(KeyModifiers::CONTROL) =>
             {
@@ -146,7 +158,7 @@ impl App {
                 self.status = "Cleared secondary cursors".to_string();
             }
             (KeyCode::Up, m)
-                if m.contains(KeyModifiers::CONTROL) && m.contains(KeyModifiers::ALT) =>
+                if m.contains(KeyModifiers::ALT) && !m.contains(KeyModifiers::CONTROL) =>
             {
                 if self.editor.current_mut().add_cursor_above() {
                     self.status = "Added cursor above".to_string();
@@ -155,7 +167,7 @@ impl App {
                 }
             }
             (KeyCode::Down, m)
-                if m.contains(KeyModifiers::CONTROL) && m.contains(KeyModifiers::ALT) =>
+                if m.contains(KeyModifiers::ALT) && !m.contains(KeyModifiers::CONTROL) =>
             {
                 if self.editor.current_mut().add_cursor_below() {
                     self.status = "Added cursor below".to_string();
@@ -284,6 +296,12 @@ impl App {
 
     fn handle_minibuffer_key(&mut self, key: KeyEvent, mode: MinibufferMode) {
         match key.code {
+            KeyCode::Esc if matches!(mode, MinibufferMode::ConfirmQuitSave) => {
+                self.resolve_quit_save_confirmation('c')
+            }
+            KeyCode::Esc if matches!(mode, MinibufferMode::ConfirmForceCloseBuffers) => {
+                self.resolve_force_close_confirmation(false)
+            }
             KeyCode::Esc => self.cancel_minibuffer("Cancelled"),
             KeyCode::Enter => self.accept_minibuffer(mode),
             KeyCode::Backspace => {
@@ -298,11 +316,7 @@ impl App {
                 }
             }
             KeyCode::Up if self.minibuffer_has_completions() => {
-                if matches!(mode, MinibufferMode::FindFile) {
-                    self.minibuffer.selected = self.minibuffer.selected.saturating_sub(1);
-                } else {
-                    self.minibuffer.selected = self.minibuffer.selected.saturating_sub(1);
-                }
+                self.minibuffer.selected = self.minibuffer.selected.saturating_sub(1);
                 self.apply_minibuffer_preview(mode);
             }
             KeyCode::Down if self.minibuffer_has_completions() => {
@@ -342,11 +356,35 @@ impl App {
                     self.apply_minibuffer_preview(mode);
                 }
             }
+            KeyCode::Char(' ') if matches!(mode, MinibufferMode::BufferClosePicker) => {
+                self.toggle_tag_current_buffer_close_candidate();
+            }
+            KeyCode::Char('!') if matches!(mode, MinibufferMode::BufferClosePicker) => {
+                self.request_force_close_tagged_buffers();
+            }
             KeyCode::Char(ch) => {
                 if matches!(mode, MinibufferMode::ConfirmCreateFile) {
                     match ch.to_ascii_lowercase() {
                         'y' => self.resolve_create_file_confirmation(true),
                         'n' => self.resolve_create_file_confirmation(false),
+                        _ => self.status = "Type y or n".to_string(),
+                    }
+                    return;
+                }
+                if matches!(mode, MinibufferMode::ConfirmQuitSave) {
+                    match ch.to_ascii_lowercase() {
+                        'y' => self.resolve_quit_save_confirmation('y'),
+                        'n' => self.resolve_quit_save_confirmation('n'),
+                        'a' => self.resolve_quit_save_confirmation('a'),
+                        'c' => self.resolve_quit_save_confirmation('c'),
+                        _ => self.status = "Type y, n, a, or c".to_string(),
+                    }
+                    return;
+                }
+                if matches!(mode, MinibufferMode::ConfirmForceCloseBuffers) {
+                    match ch.to_ascii_lowercase() {
+                        'y' => self.resolve_force_close_confirmation(true),
+                        'n' => self.resolve_force_close_confirmation(false),
                         _ => self.status = "Type y or n".to_string(),
                     }
                     return;

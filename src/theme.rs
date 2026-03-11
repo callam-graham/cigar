@@ -24,6 +24,7 @@ pub struct SyntaxTheme {
 
 #[derive(Clone, Copy, Debug)]
 pub struct UiTheme {
+    pub editor_bg: Color,
     pub gutter_current: Color,
     pub gutter_other: Color,
     pub minibuffer_selected_fg: Color,
@@ -53,6 +54,7 @@ pub const THEMES: &[Theme] = &[
             punctuation_special: Color::LightYellow,
         },
         ui: UiTheme {
+            editor_bg: Color::Rgb(16, 18, 22),
             gutter_current: Color::White,
             gutter_other: Color::DarkGray,
             minibuffer_selected_fg: Color::Black,
@@ -81,6 +83,7 @@ pub const THEMES: &[Theme] = &[
             punctuation_special: Color::Rgb(254, 128, 25),
         },
         ui: UiTheme {
+            editor_bg: Color::Rgb(40, 40, 40),
             gutter_current: Color::Rgb(251, 241, 199),
             gutter_other: Color::Rgb(146, 131, 116),
             minibuffer_selected_fg: Color::Rgb(40, 40, 40),
@@ -109,6 +112,7 @@ pub const THEMES: &[Theme] = &[
             punctuation_special: Color::Rgb(235, 203, 139),
         },
         ui: UiTheme {
+            editor_bg: Color::Rgb(46, 52, 64),
             gutter_current: Color::Rgb(236, 239, 244),
             gutter_other: Color::Rgb(76, 86, 106),
             minibuffer_selected_fg: Color::Rgb(46, 52, 64),

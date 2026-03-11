@@ -409,7 +409,11 @@ impl Buffer {
         true
     }
 
-    pub fn insert_newline_with_smart_indent(&mut self, smart_indent: bool) {
+    pub fn insert_newline_with_smart_indent(
+        &mut self,
+        smart_indent: bool,
+        preferred_indent_unit: Option<&str>,
+    ) {
         self.record_undo_snapshot();
         let source = self.text.clone();
         let positions = self.sorted_unique_cursors();
@@ -419,7 +423,7 @@ impl Buffer {
         let mut new_secondary = Vec::new();
 
         for pos in positions {
-            let insert = smart_indent_insert(&source, pos, smart_indent);
+            let insert = smart_indent_insert(&source, pos, smart_indent, preferred_indent_unit);
             let idx = pos + delta;
             self.text.insert(idx, &insert);
             let new_pos = idx + insert.chars().count();
@@ -1285,7 +1289,12 @@ fn line_is_blank(text: &Rope, line: usize) -> bool {
     text.line(line).to_string().trim().is_empty()
 }
 
-fn smart_indent_insert(text: &Rope, pos: usize, smart_indent: bool) -> String {
+fn smart_indent_insert(
+    text: &Rope,
+    pos: usize,
+    smart_indent: bool,
+    preferred_indent_unit: Option<&str>,
+) -> String {
     if !smart_indent {
         return "\n".to_string();
     }
@@ -1308,7 +1317,7 @@ fn smart_indent_insert(text: &Rope, pos: usize, smart_indent: bool) -> String {
         indent = prev_indent;
     }
 
-    let indent_unit = infer_indent_unit(text, line);
+    let indent_unit = infer_indent_unit(text, line, preferred_indent_unit);
     let trimmed_before = before.trim_end();
     let next_non_ws = after.chars().find(|ch| !ch.is_whitespace());
     let opens_block = trimmed_before.ends_with('{')
@@ -1343,7 +1352,7 @@ fn nearest_nonblank_indent(text: &Rope, from_line: usize) -> Option<String> {
     None
 }
 
-fn infer_indent_unit(text: &Rope, from_line: usize) -> String {
+fn infer_indent_unit(text: &Rope, from_line: usize, preferred_indent_unit: Option<&str>) -> String {
     let mut smallest_spaces: Option<usize> = None;
     for line in (0..=from_line).rev() {
         let content = text.line(line).to_string();
@@ -1365,7 +1374,7 @@ fn infer_indent_unit(text: &Rope, from_line: usize) -> String {
     match smallest_spaces {
         Some(spaces) if spaces <= 2 => " ".repeat(spaces),
         Some(_) => "    ".to_string(),
-        None => "    ".to_string(),
+        None => preferred_indent_unit.unwrap_or("    ").to_string(),
     }
 }
 
@@ -1473,7 +1482,7 @@ mod tests {
         let mut b = Buffer::scratch(0);
         b.text = ropey::Rope::from_str("fn main() {\n}");
         b.set_cursor_line_col(0, usize::MAX);
-        b.insert_newline_with_smart_indent(true);
+        b.insert_newline_with_smart_indent(true, None);
         assert_eq!(b.text.to_string(), "fn main() {\n    \n}");
     }
 

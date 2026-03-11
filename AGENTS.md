@@ -100,4 +100,5 @@ Syntax highlighting engine.
 - Cursor and selection invariants should be implemented in `src/editor.rs`, not duplicated in app/UI.
 - UI should stay presentation-focused; avoid embedding editing semantics there.
 - When adding keybindings, route dispatch in `src/app/editor_input.rs` and call existing app/editor primitives.
+- When changing keybindings, update `KEYBINDINGS.md` in the repository root in the same change.
 - LSP protocol handling changes belong in `src/lsp.rs`; keep app layer on domain-level operations.

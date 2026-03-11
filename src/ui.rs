@@ -4,10 +4,19 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, Focus, MinibufferMode};
+use crate::editor::Buffer;
+
+const TAB_WIDTH: usize = 4;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
+    frame.render_widget(
+        Block::default().style(Style::default().bg(app.theme.ui.editor_bg)),
+        frame.area(),
+    );
+
     let (buffer_name, total_lines, cursor_line, cursor_col, extension, secondary_cursors) = {
         let buffer = app.editor.current();
         let (line, col) = buffer.line_col();
@@ -23,6 +32,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     let show_minibuffer = matches!(app.focus, Focus::Minibuffer(_));
     let minibuffer_has_completions = app.minibuffer_has_completions();
+    let status_height = 3;
     let layout = if show_minibuffer {
         if minibuffer_has_completions {
             let minibuffer_height = (frame.area().height / 4).max(6);
@@ -31,7 +41,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 .constraints([
                     Constraint::Min(1),
                     Constraint::Length(minibuffer_height.max(4)),
-                    Constraint::Length(1),
+                    Constraint::Length(status_height),
                 ])
                 .split(frame.area())
         } else {
@@ -40,14 +50,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 .constraints([
                     Constraint::Min(1),
                     Constraint::Length(1),
-                    Constraint::Length(1),
+                    Constraint::Length(status_height),
                 ])
                 .split(frame.area())
         }
     } else {
         Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Min(1), Constraint::Length(1)])
+            .constraints([Constraint::Min(1), Constraint::Length(status_height)])
             .split(frame.area())
     };
 
@@ -121,16 +131,26 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Some(branch) => format!(" {} | {} | {}", buffer_name, branch, app.lsp.status_brief()),
         None => format!(" {} | {}", buffer_name, app.lsp.status_brief()),
     };
+    let status_style = Style::default().fg(app.theme.ui.gutter_current);
+    let status_block = Block::default()
+        .borders(Borders::ALL)
+        .title("Status")
+        .style(status_style)
+        .border_style(Style::default().fg(app.theme.ui.minibuffer_annotation));
+    frame.render_widget(status_block, status_area);
+    let status_inner = Block::default().borders(Borders::ALL).inner(status_area);
     let status_cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
             Constraint::Min(1),
             Constraint::Length((status_right.chars().count() as u16).saturating_add(1)),
         ])
-        .split(status_area);
-    frame.render_widget(Paragraph::new(status_left), status_cols[0]);
+        .split(status_inner);
+    frame.render_widget(Paragraph::new(status_left).style(status_style), status_cols[0]);
     frame.render_widget(
-        Paragraph::new(status_right).alignment(Alignment::Right),
+        Paragraph::new(status_right)
+            .alignment(Alignment::Right)
+            .style(status_style),
         status_cols[1],
     );
 
@@ -261,13 +281,20 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if let Some(lines) = &app.hover_overlay {
         draw_hover_overlay(frame, lines);
     }
+    if app.is_leader_pending() {
+        draw_leader_popup(frame, app);
+    }
 
     match app.focus {
         Focus::Editor => {
             let clamped_line = cursor_line.saturating_sub(app.viewport_top) as u16;
+            let col = {
+                let buffer = app.editor.current();
+                char_col_to_screen_col(buffer, cursor_line, cursor_col)
+            } as u16;
             let x = cols[1]
                 .x
-                .saturating_add((cursor_col as u16).min(cols[1].width.saturating_sub(1)));
+                .saturating_add(col.min(cols[1].width.saturating_sub(1)));
             let y = cols[1]
                 .y
                 .saturating_add(clamped_line.min(cols[1].height.saturating_sub(1)));
@@ -275,11 +302,55 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
         Focus::Minibuffer(_) => {
             if let Some(area) = mini_input_area {
-                let x = area.x + (app.minibuffer.prompt.len() + app.minibuffer.input.len()) as u16;
+                let x_off =
+                    UnicodeWidthStr::width(app.minibuffer.prompt.as_str())
+                        .saturating_add(UnicodeWidthStr::width(app.minibuffer.input.as_str()))
+                        as u16;
+                let x = area.x.saturating_add(x_off.min(area.width.saturating_sub(1)));
                 frame.set_cursor_position((x, area.y));
             }
         }
     }
+}
+
+fn draw_leader_popup(frame: &mut Frame, app: &App) {
+    let width = 38u16.min(frame.area().width.saturating_sub(2));
+    let height = 8u16.min(frame.area().height.saturating_sub(2));
+    let area = Rect {
+        x: frame
+            .area()
+            .x
+            .saturating_add(frame.area().width.saturating_sub(width + 1)),
+        y: frame
+            .area()
+            .y
+            .saturating_add(frame.area().height.saturating_sub(height + 4)),
+        width,
+        height,
+    };
+    frame.render_widget(Clear, area);
+    let block = Block::default()
+        .title("Leader")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(app.theme.ui.gutter_other));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let entries = [
+        "c / C-c      buffers",
+        "r            ripgrep",
+        "s            regex-cursor",
+        "l            goto-line",
+        "C-z          definition",
+        "PgUp / PgDn  top / end",
+        "Esc          cancel",
+    ];
+    let items = entries
+        .iter()
+        .take(inner.height as usize)
+        .map(|line| ListItem::new(Span::styled(*line, Style::default().fg(app.theme.ui.gutter_current))))
+        .collect::<Vec<_>>();
+    frame.render_widget(List::new(items), inner);
 }
 
 fn draw_secondary_cursors(frame: &mut Frame, app: &App, text_area: Rect, cursors: &[usize]) {
@@ -295,6 +366,7 @@ fn draw_secondary_cursors(frame: &mut Frame, app: &App, text_area: Rect, cursors
             continue;
         }
         let y_off = line - app.viewport_top;
+        let col = char_col_to_screen_col(buffer, line, col);
         if y_off as u16 >= text_area.height || col as u16 >= text_area.width {
             continue;
         }
@@ -348,7 +420,9 @@ fn draw_selection_overlay(frame: &mut Frame, app: &App, text_area: Rect) {
 
             let col_start = sel_start.saturating_sub(line_start);
             let col_end = sel_end.saturating_sub(line_start);
-            for col in col_start..col_end {
+            let visual_start = char_col_to_screen_col(buffer, line_idx, col_start);
+            let visual_end = char_col_to_screen_col(buffer, line_idx, col_end);
+            for col in visual_start..visual_end {
                 if col as u16 >= text_area.width {
                     break;
                 }
@@ -391,7 +465,11 @@ fn draw_jump_labels(frame: &mut Frame, app: &App, gutter_area: Rect, text_area: 
         if y_off as u16 >= text_area.height {
             continue;
         }
-        let x = text_area.x + target.col as u16;
+        let screen_col = {
+            let buffer = app.editor.current();
+            char_col_to_screen_col(buffer, target.line, target.col)
+        };
+        let x = text_area.x + screen_col as u16;
         let y = text_area.y + y_off as u16;
         if x >= text_area.x + text_area.width {
             continue;
@@ -463,5 +541,52 @@ fn centered_rect(area: Rect, width_pct: u16, height: u16) -> Rect {
         y: area.y + (area.height.saturating_sub(h)) / 2,
         width: w,
         height: h,
+    }
+}
+
+fn char_col_to_screen_col(buffer: &Buffer, line: usize, char_col: usize) -> usize {
+    let line = line.min(buffer.line_count().saturating_sub(1));
+    let start = buffer.text.line_to_char(line);
+    let end = buffer.text.line_to_char(line + 1);
+    let mut out = 0usize;
+    let stop = (start + char_col).min(end);
+    for idx in start..stop {
+        let ch = buffer.text.char(idx);
+        if ch == '\n' || ch == '\r' {
+            break;
+        }
+        out += display_width(ch, out);
+    }
+    out
+}
+
+fn display_width(ch: char, current_col: usize) -> usize {
+    if ch == '\t' {
+        let step = TAB_WIDTH - (current_col % TAB_WIDTH);
+        return step.max(1);
+    }
+    UnicodeWidthChar::width(ch).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::char_col_to_screen_col;
+    use crate::editor::Buffer;
+    use ropey::Rope;
+    use std::path::PathBuf;
+
+    #[test]
+    fn screen_col_counts_wide_characters() {
+        let mut buffer = Buffer::empty_for_path(1, PathBuf::from("wide.txt"));
+        buffer.text = Rope::from_str("a😀b\n");
+        assert_eq!(char_col_to_screen_col(&buffer, 0, 2), 3);
+    }
+
+    #[test]
+    fn screen_col_expands_tabs() {
+        let mut buffer = Buffer::empty_for_path(2, PathBuf::from("tabs.txt"));
+        buffer.text = Rope::from_str("\tX\n");
+        assert_eq!(char_col_to_screen_col(&buffer, 0, 1), 4);
+        assert_eq!(char_col_to_screen_col(&buffer, 0, 2), 5);
     }
 }

@@ -1,12 +1,13 @@
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io::{self, Stdout};
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use crossterm::event::{
-    self, Event, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    self, Event, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
     PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
@@ -28,13 +29,14 @@ mod editor_input;
 mod helpers;
 
 use self::helpers::{
-    command_candidates, detect_git_branch, fuzzy_match_score, generate_hints, language_id_for_path,
-    line_col_to_char, normalize_path,
+    char_col_to_utf16_col, command_candidates, detect_git_branch, fuzzy_match_score, generate_hints,
+    language_id_for_path, line_utf16_col_to_char, normalize_path, utf16_col_to_char_col,
 };
 
 const POLL_MS: u64 = 100;
 const MAX_CANDIDATES: usize = 200;
-const JUMP_ALPHABET: &str = "arstneioqwfpluy;dgjkhzxcvbmn";
+const JUMP_ALPHABET: &str = "123456789";
+const RIPGREP_DEBOUNCE_MS: u64 = 120;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Focus {
@@ -51,6 +53,8 @@ pub enum MinibufferMode {
     ThemePicker,
     FindFile,
     ConfirmCreateFile,
+    ConfirmQuitSave,
+    ConfirmForceCloseBuffers,
     Ripgrep,
     LspCompletion,
     JumpCharTarget,
@@ -60,6 +64,7 @@ pub enum MinibufferMode {
     MoveToCharBackward,
     GotoLineDirect,
     OpenFile,
+    BufferClosePicker,
     LspStart,
 }
 
@@ -67,6 +72,7 @@ pub enum MinibufferMode {
 pub enum CommandId {
     ExecuteExtendedCommand,
     ConsultBuffer,
+    ConsultBufferClose,
     ConsultGotoLine,
     ConsultMark,
     ConsultFind,
@@ -112,6 +118,11 @@ const COMMANDS: &[CommandSpec] = &[
         id: CommandId::ConsultBuffer,
         name: "consult-buffer",
         annotation: "Switch buffers",
+    },
+    CommandSpec {
+        id: CommandId::ConsultBufferClose,
+        name: "consult-buffer-close",
+        annotation: "Tag and close open buffers",
     },
     CommandSpec {
         id: CommandId::ConsultGotoLine,
@@ -326,6 +337,14 @@ pub struct App {
     find_preview_buffer_id: Option<usize>,
     pending_create_path: Option<PathBuf>,
     previous_buffer_id: Option<usize>,
+    pending_quit_save_buffer_id: Option<usize>,
+    quit_unsaved_queue: VecDeque<usize>,
+    pending_force_close_ids: Vec<usize>,
+    buffer_close_tagged: HashSet<usize>,
+    project_files_cache: Option<Vec<PathBuf>>,
+    ripgrep_cache_query: Option<String>,
+    ripgrep_cache_results: Vec<Candidate>,
+    ripgrep_last_compute: Option<Instant>,
 }
 
 impl App {
@@ -357,6 +376,14 @@ impl App {
             find_preview_buffer_id: None,
             pending_create_path: None,
             previous_buffer_id: None,
+            pending_quit_save_buffer_id: None,
+            quit_unsaved_queue: VecDeque::new(),
+            pending_force_close_ids: Vec::new(),
+            buffer_close_tagged: HashSet::new(),
+            project_files_cache: None,
+            ripgrep_cache_query: None,
+            ripgrep_cache_results: Vec::new(),
+            ripgrep_last_compute: None,
         })
     }
 
@@ -373,6 +400,7 @@ impl App {
             terminal.draw(|frame| crate::ui::draw(frame, self))?;
             if event::poll(Duration::from_millis(POLL_MS))?
                 && let Event::Key(key) = event::read()?
+                && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
             {
                 self.handle_key(key);
             }
@@ -472,11 +500,16 @@ impl App {
         let buffer = self.editor.current();
         let start_line = self.viewport_top;
         let end_line = (self.viewport_top + self.viewport_rows).min(buffer.line_count());
+        let pad = JUMP_ALPHABET.chars().next().unwrap_or('1');
         let hints = generate_hints(end_line.saturating_sub(start_line));
         (start_line..end_line)
             .zip(hints)
             .map(|(line, hint)| JumpTarget {
-                hint,
+                hint: if hint.chars().count() < 2 {
+                    format!("{pad}{hint}")
+                } else {
+                    hint
+                },
                 line,
                 col: 0,
                 char_idx: buffer.text.line_to_char(line),
@@ -503,13 +536,18 @@ impl App {
             .collect()
     }
 
+    pub fn is_leader_pending(&self) -> bool {
+        self.leader_pending
+    }
+
     pub fn minibuffer_has_completions(&self) -> bool {
         matches!(
             self.focus,
-            Focus::Minibuffer(
-                MinibufferMode::Command
-                    | MinibufferMode::BufferPicker
-                    | MinibufferMode::GotoLine
+                Focus::Minibuffer(
+                    MinibufferMode::Command
+                        | MinibufferMode::BufferPicker
+                        | MinibufferMode::BufferClosePicker
+                        | MinibufferMode::GotoLine
                     | MinibufferMode::MarkPicker
                     | MinibufferMode::ThemePicker
                     | MinibufferMode::FindFile
@@ -584,6 +622,17 @@ impl App {
     fn apply_minibuffer_preview(&mut self, mode: MinibufferMode) {
         match mode {
             MinibufferMode::BufferPicker => {
+                if let Some(Candidate {
+                    action: CandidateAction::Buffer(idx),
+                    ..
+                }) = self.minibuffer.candidates.get(self.minibuffer.selected)
+                    && *idx < self.editor.buffers.len()
+                {
+                    self.editor.current_buffer = *idx;
+                    self.center_cursor_in_view();
+                }
+            }
+            MinibufferMode::BufferClosePicker => {
                 if let Some(Candidate {
                     action: CandidateAction::Buffer(idx),
                     ..
@@ -671,6 +720,16 @@ impl App {
             self.minibuffer.selected = selected;
         }
         self.apply_minibuffer_preview(MinibufferMode::BufferPicker);
+    }
+
+    fn open_buffer_close_picker(&mut self) {
+        self.buffer_close_tagged.clear();
+        self.start_minibuffer_preview();
+        self.focus = Focus::Minibuffer(MinibufferMode::BufferClosePicker);
+        self.minibuffer.prompt = "consult-buffer-close ".to_string();
+        self.minibuffer.input.clear();
+        self.refresh_candidates(MinibufferMode::BufferClosePicker);
+        self.apply_minibuffer_preview(MinibufferMode::BufferClosePicker);
     }
 
     fn open_mark_picker(&mut self) {
@@ -782,6 +841,10 @@ impl App {
         self.focus = Focus::Editor;
         self.jump = None;
         self.pending_create_path = None;
+        self.pending_quit_save_buffer_id = None;
+        self.quit_unsaved_queue.clear();
+        self.pending_force_close_ids.clear();
+        self.buffer_close_tagged.clear();
         self.minibuffer.input.clear();
         self.minibuffer.candidates.clear();
         self.minibuffer.selected = 0;
@@ -803,6 +866,7 @@ impl App {
             }
             MinibufferMode::Command
             | MinibufferMode::BufferPicker
+            | MinibufferMode::BufferClosePicker
             | MinibufferMode::GotoLine
             | MinibufferMode::MarkPicker
             | MinibufferMode::ThemePicker
@@ -814,8 +878,14 @@ impl App {
                     .get(self.minibuffer.selected)
                     .map(|c| c.action.clone());
                 if let Some(action) = action {
-                    self.execute_candidate(action);
-                    self.finish_minibuffer_preview(true);
+                    if matches!(mode, MinibufferMode::BufferClosePicker) {
+                        self.close_tagged_or_selected_buffers();
+                        self.finish_minibuffer_preview(true);
+                        self.focus = Focus::Editor;
+                    } else {
+                        self.execute_candidate(action);
+                        self.finish_minibuffer_preview(true);
+                    }
                 } else {
                     self.finish_minibuffer_preview(false);
                     self.status = "No candidate selected".to_string();
@@ -900,6 +970,12 @@ impl App {
             MinibufferMode::ConfirmCreateFile => {
                 self.status = "Type y or n".to_string();
             }
+            MinibufferMode::ConfirmQuitSave => {
+                self.status = "Type y, n, a, or c".to_string();
+            }
+            MinibufferMode::ConfirmForceCloseBuffers => {
+                self.status = "Type y or n".to_string();
+            }
         }
     }
 
@@ -946,7 +1022,7 @@ impl App {
                     .current_mut()
                     .set_cursor_line_col(line.saturating_sub(1), col.saturating_sub(1));
                 self.clear_selection();
-                self.ensure_cursor_visible();
+                self.center_cursor_in_view();
                 self.status = format!(
                     "Jumped to {}:{}:{}",
                     path.display(),
@@ -971,6 +1047,7 @@ impl App {
         match id {
             CommandId::ExecuteExtendedCommand => self.open_command_prompt("F4 ".to_string()),
             CommandId::ConsultBuffer => self.open_buffer_picker(),
+            CommandId::ConsultBufferClose => self.open_buffer_close_picker(),
             CommandId::ConsultGotoLine => self.open_goto_line_prompt(),
             CommandId::ConsultMark => self.open_mark_picker(),
             CommandId::ConsultFind => self.open_find_file_picker(),
@@ -1028,8 +1105,7 @@ impl App {
                 self.expand_region();
             }
             CommandId::Quit => {
-                self.status = "Bye".to_string();
-                self.running = false;
+                self.request_quit();
             }
         }
     }
@@ -1051,6 +1127,28 @@ impl App {
                         .map(|p| format!("#{} {}", buffer.id, p.display()))
                         .unwrap_or_else(|| format!("#{} scratch", buffer.id)),
                     action: CandidateAction::Buffer(idx),
+                })
+                .collect(),
+            MinibufferMode::BufferClosePicker => self
+                .editor
+                .buffers
+                .iter()
+                .enumerate()
+                .map(|(idx, buffer)| {
+                    let marker = if self.buffer_close_tagged.contains(&buffer.id) {
+                        "[x]"
+                    } else {
+                        "[ ]"
+                    };
+                    Candidate {
+                        label: format!("{marker} {}", buffer.display_name()),
+                        annotation: buffer
+                            .path
+                            .as_ref()
+                            .map(|p| format!("#{} {}", buffer.id, p.display()))
+                            .unwrap_or_else(|| format!("#{} scratch", buffer.id)),
+                        action: CandidateAction::Buffer(idx),
+                    }
                 })
                 .collect(),
             MinibufferMode::MarkPicker => self
@@ -1085,6 +1183,8 @@ impl App {
             MinibufferMode::LspCompletion => self.lsp_completion_candidates(),
             MinibufferMode::OpenFile
             | MinibufferMode::ConfirmCreateFile
+            | MinibufferMode::ConfirmQuitSave
+            | MinibufferMode::ConfirmForceCloseBuffers
             | MinibufferMode::LspStart
             | MinibufferMode::RegexMultiCursor
             | MinibufferMode::MoveToCharForward
@@ -1262,36 +1362,19 @@ impl App {
         Ok(())
     }
 
-    fn find_file_candidates(&self) -> Vec<Candidate> {
-        let mut out = Vec::new();
-        for result in WalkBuilder::new(&self.root_dir)
-            .hidden(false)
-            .ignore(true)
-            .parents(true)
-            .require_git(false)
-            .git_ignore(true)
-            .git_exclude(true)
-            .git_global(true)
-            .build()
-        {
-            let Ok(entry) = result else {
-                continue;
-            };
-            let path = entry.path();
-            if !path.is_file() || is_in_git_dir(path) {
-                continue;
-            }
-            let rel = path.strip_prefix(&self.root_dir).unwrap_or(path);
-            out.push(Candidate {
-                label: rel.display().to_string(),
-                annotation: "file".to_string(),
-                action: CandidateAction::File(path.to_path_buf()),
-            });
-            if out.len() >= MAX_CANDIDATES {
-                break;
-            }
-        }
-        out
+    fn find_file_candidates(&mut self) -> Vec<Candidate> {
+        self.project_file_paths()
+            .iter()
+            .take(MAX_CANDIDATES)
+            .map(|path| {
+                let rel = path.strip_prefix(&self.root_dir).unwrap_or(path);
+                Candidate {
+                    label: rel.display().to_string(),
+                    annotation: "file".to_string(),
+                    action: CandidateAction::File(path.clone()),
+                }
+            })
+            .collect()
     }
 
     fn goto_line_candidates(&self) -> Vec<Candidate> {
@@ -1318,16 +1401,63 @@ impl App {
         out
     }
 
-    fn ripgrep_candidates(&self) -> Vec<Candidate> {
-        let pattern = self.minibuffer.input.trim();
+    fn ripgrep_candidates(&mut self) -> Vec<Candidate> {
+        let pattern = self.minibuffer.input.trim().to_string();
+        let pattern = pattern.as_str();
         if pattern.len() < 2 {
+            self.ripgrep_cache_query = None;
+            self.ripgrep_cache_results.clear();
             return Vec::new();
+        }
+        if self.ripgrep_cache_query.as_deref() == Some(pattern) {
+            return self.ripgrep_cache_results.clone();
+        }
+        if let Some(last) = self.ripgrep_last_compute
+            && last.elapsed() < Duration::from_millis(RIPGREP_DEBOUNCE_MS)
+        {
+            return self.ripgrep_cache_results.clone();
         }
 
         let Ok(regex) = RegexBuilder::new(pattern).case_insensitive(true).build() else {
             return Vec::new();
         };
 
+        let mut out = Vec::new();
+        for path in self.project_file_paths() {
+            let Ok(content) = fs::read_to_string(&path) else {
+                continue;
+            };
+            for (line_idx, line) in content.lines().enumerate() {
+                if let Some(mat) = regex.find(line) {
+                    let rel = path.strip_prefix(&self.root_dir).unwrap_or(path.as_path());
+                    out.push(Candidate {
+                        label: format!("{}:{}", rel.display(), line_idx + 1),
+                        annotation: line.trim().to_string(),
+                        action: CandidateAction::Ripgrep {
+                            path: path.clone(),
+                            line: line_idx + 1,
+                            col: mat.start() + 1,
+                        },
+                    });
+                    if out.len() >= MAX_CANDIDATES {
+                        self.ripgrep_cache_query = Some(pattern.to_string());
+                        self.ripgrep_cache_results = out.clone();
+                        self.ripgrep_last_compute = Some(Instant::now());
+                        return out;
+                    }
+                }
+            }
+        }
+        self.ripgrep_cache_query = Some(pattern.to_string());
+        self.ripgrep_cache_results = out.clone();
+        self.ripgrep_last_compute = Some(Instant::now());
+        out
+    }
+
+    fn project_file_paths(&mut self) -> Vec<PathBuf> {
+        if let Some(cached) = &self.project_files_cache {
+            return cached.clone();
+        }
         let mut out = Vec::new();
         for result in WalkBuilder::new(&self.root_dir)
             .hidden(false)
@@ -1346,27 +1476,9 @@ impl App {
             if !path.is_file() || is_in_git_dir(path) {
                 continue;
             }
-            let Ok(content) = fs::read_to_string(path) else {
-                continue;
-            };
-            for (line_idx, line) in content.lines().enumerate() {
-                if let Some(mat) = regex.find(line) {
-                    let rel = path.strip_prefix(&self.root_dir).unwrap_or(path);
-                    out.push(Candidate {
-                        label: format!("{}:{}", rel.display(), line_idx + 1),
-                        annotation: line.trim().to_string(),
-                        action: CandidateAction::Ripgrep {
-                            path: path.to_path_buf(),
-                            line: line_idx + 1,
-                            col: mat.start() + 1,
-                        },
-                    });
-                    if out.len() >= MAX_CANDIDATES {
-                        return out;
-                    }
-                }
-            }
+            out.push(path.to_path_buf());
         }
+        self.project_files_cache = Some(out.clone());
         out
     }
 
@@ -1418,7 +1530,8 @@ impl App {
             return;
         };
         let (line, col) = self.editor.current().line_col();
-        match self.lsp.hover(&path, line, col) {
+        let utf16_col = char_col_to_utf16_col(&self.editor.current().text, line, col);
+        match self.lsp.hover(&path, line, utf16_col) {
             Ok(Some(text)) => {
                 let lines = text
                     .lines()
@@ -1453,7 +1566,8 @@ impl App {
             return;
         };
         let (line, col) = self.editor.current().line_col();
-        match self.lsp.completion(&path, line, col) {
+        let utf16_col = char_col_to_utf16_col(&self.editor.current().text, line, col);
+        match self.lsp.completion(&path, line, utf16_col) {
             Ok(items) => {
                 if items.is_empty() {
                     self.status = "No completion candidates".to_string();
@@ -1489,8 +1603,8 @@ impl App {
         self.delete_selection_if_any();
         let edit = item.edit;
         let buffer = self.editor.current_mut();
-        let start = line_col_to_char(&buffer.text, edit.start_line, edit.start_col);
-        let end = line_col_to_char(&buffer.text, edit.end_line, edit.end_col);
+        let start = line_utf16_col_to_char(&buffer.text, edit.start_line, edit.start_col);
+        let end = line_utf16_col_to_char(&buffer.text, edit.end_line, edit.end_col);
         if start <= end && end <= buffer.text.len_chars() {
             buffer.replace_range(start, end, &edit.insert_text);
             self.status = format!("Inserted completion: {}", item.label);
@@ -1513,6 +1627,10 @@ impl App {
 
         let (line, col) = self.editor.current().line_col();
         let mut ordered = diagnostics.clone();
+        let text = &self.editor.current().text;
+        for diag in &mut ordered {
+            diag.col = utf16_col_to_char_col(text, diag.line, diag.col);
+        }
         ordered.sort_by(|a, b| (a.line, a.col).cmp(&(b.line, b.col)));
 
         let mut target = None;
@@ -1543,7 +1661,7 @@ impl App {
                 .current_mut()
                 .set_cursor_line_col(diag.line, diag.col);
             self.clear_selection();
-            self.ensure_cursor_visible();
+            self.center_cursor_in_view();
             self.status = format!(
                 "Diagnostic {}:{} {}",
                 diag.line + 1,
@@ -1557,7 +1675,12 @@ impl App {
         let Some(path) = &self.editor.current().path else {
             return Vec::new();
         };
-        self.lsp.diagnostics_for_path(path)
+        let mut diagnostics = self.lsp.diagnostics_for_path(path);
+        let text = &self.editor.current().text;
+        for diag in &mut diagnostics {
+            diag.col = utf16_col_to_char_col(text, diag.line, diag.col);
+        }
+        diagnostics
     }
 
     fn lsp_goto_definition(&mut self) {
@@ -1566,19 +1689,22 @@ impl App {
             return;
         };
         let (line, col) = self.editor.current().line_col();
-        match self.lsp.goto_definition(&path, line, col) {
+        let utf16_col = char_col_to_utf16_col(&self.editor.current().text, line, col);
+        match self.lsp.goto_definition(&path, line, utf16_col) {
             Ok(Some(location)) => {
                 let _ = self.open_path(location.path.clone());
+                let char_col =
+                    utf16_col_to_char_col(&self.editor.current().text, location.line, location.col);
                 self.editor
                     .current_mut()
-                    .set_cursor_line_col(location.line, location.col);
+                    .set_cursor_line_col(location.line, char_col);
                 self.clear_selection();
-                self.ensure_cursor_visible();
+                self.center_cursor_in_view();
                 self.status = format!(
                     "Definition: {}:{}:{}",
                     location.path.display(),
                     location.line + 1,
-                    location.col + 1
+                    char_col + 1
                 );
             }
             Ok(None) => {
@@ -1595,13 +1721,255 @@ impl App {
         self.editor.current_mut().clear_selection();
     }
 
+    fn request_quit(&mut self) {
+        self.quit_unsaved_queue.clear();
+        self.pending_quit_save_buffer_id = None;
+        for buffer in &self.editor.buffers {
+            if buffer.dirty {
+                self.quit_unsaved_queue.push_back(buffer.id);
+            }
+        }
+        if self.quit_unsaved_queue.is_empty() {
+            self.status = "Bye".to_string();
+            self.running = false;
+            return;
+        }
+        self.prompt_next_quit_save();
+    }
+
+    fn prompt_next_quit_save(&mut self) {
+        while let Some(buffer_id) = self.quit_unsaved_queue.pop_front() {
+            let Some(idx) = self.editor.find_buffer_index_by_id(buffer_id) else {
+                continue;
+            };
+            if !self.editor.buffers[idx].dirty {
+                continue;
+            }
+            self.switch_current_buffer(idx, false);
+            self.center_cursor_in_view();
+            self.pending_quit_save_buffer_id = Some(buffer_id);
+            self.focus = Focus::Minibuffer(MinibufferMode::ConfirmQuitSave);
+            self.minibuffer.prompt = format!(
+                "Save changes to {}? (y/n/c) ",
+                self.editor.buffers[idx].display_name()
+            );
+            self.minibuffer.input.clear();
+            self.minibuffer.candidates.clear();
+            self.minibuffer.selected = 0;
+            self.status = "Type y to save, n to discard, a to save all, c to cancel quit".to_string();
+            return;
+        }
+        self.pending_quit_save_buffer_id = None;
+        self.focus = Focus::Editor;
+        self.status = "Bye".to_string();
+        self.running = false;
+    }
+
+    fn resolve_quit_save_confirmation(&mut self, action: char) {
+        let Some(buffer_id) = self.pending_quit_save_buffer_id.take() else {
+            self.status = "No pending quit confirmation".to_string();
+            self.focus = Focus::Editor;
+            return;
+        };
+        let Some(idx) = self.editor.find_buffer_index_by_id(buffer_id) else {
+            self.prompt_next_quit_save();
+            return;
+        };
+        self.switch_current_buffer(idx, false);
+        match action {
+            'y' => {
+                let _ = self.save_current_buffer();
+                if self.editor.current().dirty {
+                    self.quit_unsaved_queue.clear();
+                    self.focus = Focus::Editor;
+                    self.status = "Quit cancelled: could not save current buffer".to_string();
+                    return;
+                }
+                self.prompt_next_quit_save();
+            }
+            'n' => {
+                self.prompt_next_quit_save();
+            }
+            'a' => {
+                self.save_all_pending_quit_buffers(buffer_id);
+            }
+            _ => {
+                self.quit_unsaved_queue.clear();
+                self.focus = Focus::Editor;
+                self.status = "Quit cancelled".to_string();
+            }
+        }
+    }
+
+    fn save_all_pending_quit_buffers(&mut self, current_buffer_id: usize) {
+        let mut pending = vec![current_buffer_id];
+        pending.extend(self.quit_unsaved_queue.iter().copied());
+        pending.sort_unstable();
+        pending.dedup();
+
+        for id in pending {
+            let Some(idx) = self.editor.find_buffer_index_by_id(id) else {
+                continue;
+            };
+            if !self.editor.buffers[idx].dirty {
+                continue;
+            }
+            self.switch_current_buffer(idx, false);
+            let _ = self.save_current_buffer();
+            if self.editor.current().dirty {
+                self.quit_unsaved_queue.clear();
+                self.focus = Focus::Editor;
+                self.status = "Quit cancelled: could not save all buffers".to_string();
+                return;
+            }
+        }
+
+        self.quit_unsaved_queue.clear();
+        self.pending_quit_save_buffer_id = None;
+        self.focus = Focus::Editor;
+        self.status = "Bye".to_string();
+        self.running = false;
+    }
+
+    fn toggle_tag_current_buffer_close_candidate(&mut self) {
+        let selected_buffer_id = self
+            .minibuffer
+            .candidates
+            .get(self.minibuffer.selected)
+            .and_then(|candidate| match candidate.action {
+                CandidateAction::Buffer(idx) => self.editor.buffers.get(idx).map(|b| b.id),
+                _ => None,
+            });
+        let Some(buffer_id) = selected_buffer_id else {
+            return;
+        };
+        if !self.buffer_close_tagged.insert(buffer_id) {
+            self.buffer_close_tagged.remove(&buffer_id);
+        }
+        self.refresh_candidates(MinibufferMode::BufferClosePicker);
+        self.apply_minibuffer_preview(MinibufferMode::BufferClosePicker);
+    }
+
+    fn close_tagged_or_selected_buffers(&mut self) {
+        let mut to_close = if self.buffer_close_tagged.is_empty() {
+            self.minibuffer
+                .candidates
+                .get(self.minibuffer.selected)
+                .and_then(|candidate| match candidate.action {
+                    CandidateAction::Buffer(idx) => self.editor.buffers.get(idx).map(|b| vec![b.id]),
+                    _ => None,
+                })
+                .unwrap_or_default()
+        } else {
+            self.buffer_close_tagged.iter().copied().collect::<Vec<_>>()
+        };
+        to_close.sort_unstable();
+        to_close.dedup();
+        let (closed, skipped_dirty) = self.close_buffers_by_ids(&to_close, false);
+        self.buffer_close_tagged.clear();
+        if skipped_dirty > 0 {
+            self.status = format!("Closed {closed} buffers, skipped {skipped_dirty} unsaved buffers");
+        } else {
+            self.status = format!("Closed {closed} buffers");
+        }
+        self.center_cursor_in_view();
+    }
+
+    fn request_force_close_tagged_buffers(&mut self) {
+        let mut to_close = if self.buffer_close_tagged.is_empty() {
+            self.minibuffer
+                .candidates
+                .get(self.minibuffer.selected)
+                .and_then(|candidate| match candidate.action {
+                    CandidateAction::Buffer(idx) => self.editor.buffers.get(idx).map(|b| vec![b.id]),
+                    _ => None,
+                })
+                .unwrap_or_default()
+        } else {
+            self.buffer_close_tagged.iter().copied().collect::<Vec<_>>()
+        };
+        to_close.sort_unstable();
+        to_close.dedup();
+        if to_close.is_empty() {
+            self.status = "No buffers selected for close".to_string();
+            return;
+        }
+
+        let dirty_count = to_close
+            .iter()
+            .filter(|id| {
+                self.editor
+                    .find_buffer_index_by_id(**id)
+                    .map(|idx| self.editor.buffers[idx].dirty)
+                    .unwrap_or(false)
+            })
+            .count();
+
+        self.pending_force_close_ids = to_close;
+        self.focus = Focus::Minibuffer(MinibufferMode::ConfirmForceCloseBuffers);
+        self.minibuffer.prompt = if dirty_count > 0 {
+            format!(
+                "Force close {} buffers ({} unsaved)? (y/n) ",
+                self.pending_force_close_ids.len(),
+                dirty_count
+            )
+        } else {
+            format!(
+                "Close {} selected buffers? (y/n) ",
+                self.pending_force_close_ids.len()
+            )
+        };
+        self.minibuffer.input.clear();
+        self.minibuffer.candidates.clear();
+        self.minibuffer.selected = 0;
+        self.status = "Type y to confirm, n to cancel".to_string();
+    }
+
+    fn resolve_force_close_confirmation(&mut self, confirm: bool) {
+        if !confirm {
+            self.focus = Focus::Minibuffer(MinibufferMode::BufferClosePicker);
+            self.minibuffer.prompt = "consult-buffer-close ".to_string();
+            self.refresh_candidates(MinibufferMode::BufferClosePicker);
+            self.status = "Force close cancelled".to_string();
+            self.pending_force_close_ids.clear();
+            return;
+        }
+        let ids = self.pending_force_close_ids.clone();
+        let (closed, _) = self.close_buffers_by_ids(&ids, true);
+        self.pending_force_close_ids.clear();
+        self.buffer_close_tagged.clear();
+        self.focus = Focus::Editor;
+        self.status = format!("Force-closed {closed} buffers");
+        self.center_cursor_in_view();
+    }
+
+    fn close_buffers_by_ids(&mut self, ids: &[usize], allow_dirty: bool) -> (usize, usize) {
+        let mut closed = 0usize;
+        let mut skipped_dirty = 0usize;
+        for id in ids {
+            let Some(idx) = self.editor.find_buffer_index_by_id(*id) else {
+                continue;
+            };
+            if !allow_dirty && self.editor.buffers[idx].dirty {
+                skipped_dirty += 1;
+                continue;
+            }
+            if self.editor.remove_buffer_by_id(*id).is_some() {
+                closed += 1;
+            }
+        }
+        (closed, skipped_dirty)
+    }
+
     fn insert_newline(&mut self) {
         self.delete_selection_if_any();
         let use_smart_indent =
             current_path_uses_smart_indent(self.editor.current().path.as_deref());
+        let preferred_indent_unit =
+            current_path_preferred_indent_unit(self.editor.current().path.as_deref());
         self.editor
             .current_mut()
-            .insert_newline_with_smart_indent(use_smart_indent);
+            .insert_newline_with_smart_indent(use_smart_indent, preferred_indent_unit);
         self.on_current_buffer_changed();
         self.ensure_cursor_visible();
     }
@@ -1901,6 +2269,17 @@ fn current_path_uses_smart_indent(path: Option<&Path>) -> bool {
     )
 }
 
+fn current_path_preferred_indent_unit(path: Option<&Path>) -> Option<&'static str> {
+    let ext = path
+        .and_then(|p| p.extension())
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("py") => Some("\t"),
+        _ => None,
+    }
+}
+
 fn restore_terminal(mut terminal: Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
     disable_raw_mode()?;
     execute!(
@@ -1910,4 +2289,167 @@ fn restore_terminal(mut terminal: Terminal<CrosstermBackend<Stdout>>) -> Result<
     )?;
     terminal.show_cursor()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lsp::{CompletionEdit, CompletionItemData};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_tmp_dir() -> PathBuf {
+        let mut dir = std::env::temp_dir();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before unix epoch")
+            .as_nanos();
+        dir.push(format!("cigar-test-{nanos}"));
+        fs::create_dir_all(&dir).expect("failed to create temp dir");
+        dir
+    }
+
+    #[test]
+    fn completion_edit_uses_utf16_columns_for_unicode_lines() {
+        let mut app = App::new().expect("app");
+        app.editor.current_mut().text = Rope::from_str("a😀b\n");
+        app.editor.current_mut().path = Some(PathBuf::from("unicode.rs"));
+        let item = CompletionItemData {
+            label: "replace".to_string(),
+            detail: "test".to_string(),
+            edit: CompletionEdit {
+                insert_text: "X".to_string(),
+                start_line: 0,
+                start_col: 1,
+                end_line: 0,
+                end_col: 3,
+            },
+        };
+
+        app.apply_completion(item);
+        assert_eq!(app.editor.current().text.to_string(), "aXb\n");
+    }
+
+    #[test]
+    fn project_file_cache_prevents_rewalk_until_invalidated() {
+        let tmp = unique_tmp_dir();
+        let first = tmp.join("first.txt");
+        fs::write(&first, "one").expect("write first");
+
+        let mut app = App::new().expect("app");
+        app.root_dir = tmp.clone();
+        app.project_files_cache = None;
+
+        let initial = app.project_file_paths();
+        assert_eq!(initial.len(), 1);
+
+        let second = tmp.join("second.txt");
+        fs::write(&second, "two").expect("write second");
+
+        let cached = app.project_file_paths();
+        assert_eq!(cached.len(), 1);
+
+        app.project_files_cache = None;
+        let refreshed = app.project_file_paths();
+        assert_eq!(refreshed.len(), 2);
+
+        let _ = fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn quit_prompts_for_each_unsaved_buffer() {
+        let mut app = App::new().expect("app");
+        let id = app.editor.alloc_id();
+        let mut b = Buffer::empty_for_path(id, PathBuf::from("two.rs"));
+        b.dirty = true;
+        let idx = app.editor.add_buffer(b);
+        app.editor.current_mut().dirty = true;
+        app.switch_current_buffer(idx, true);
+
+        app.request_quit();
+        assert!(app.running);
+        assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::ConfirmQuitSave));
+
+        app.resolve_quit_save_confirmation('n');
+        assert!(app.running);
+        assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::ConfirmQuitSave));
+
+        app.resolve_quit_save_confirmation('n');
+        assert!(!app.running);
+        assert_eq!(app.focus, Focus::Editor);
+    }
+
+    #[test]
+    fn quit_save_all_shortcut_saves_and_exits() {
+        let tmp = unique_tmp_dir();
+        let p1 = tmp.join("one.rs");
+        let p2 = tmp.join("two.rs");
+        fs::write(&p1, "").expect("write p1");
+        fs::write(&p2, "").expect("write p2");
+
+        let mut app = App::new().expect("app");
+        {
+            let b = app.editor.current_mut();
+            b.path = Some(p1.clone());
+            b.text = Rope::from_str("first\n");
+            b.dirty = true;
+        }
+        let id2 = app.editor.alloc_id();
+        let mut b2 = Buffer::empty_for_path(id2, p2.clone());
+        b2.text = Rope::from_str("second\n");
+        b2.dirty = true;
+        app.editor.add_buffer(b2);
+
+        app.request_quit();
+        app.resolve_quit_save_confirmation('a');
+
+        assert!(!app.running);
+        assert!(!app.editor.buffers.iter().any(|b| b.dirty));
+        assert_eq!(fs::read_to_string(&p1).expect("read p1"), "first\n");
+        assert_eq!(fs::read_to_string(&p2).expect("read p2"), "second\n");
+        let _ = fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn buffer_close_picker_closes_tagged_and_skips_dirty() {
+        let mut app = App::new().expect("app");
+
+        let id1 = app.editor.alloc_id();
+        let mut b1 = Buffer::empty_for_path(id1, PathBuf::from("one.rs"));
+        b1.dirty = false;
+        app.editor.add_buffer(b1);
+
+        let id2 = app.editor.alloc_id();
+        let mut b2 = Buffer::empty_for_path(id2, PathBuf::from("two.rs"));
+        b2.dirty = true;
+        app.editor.add_buffer(b2);
+
+        app.buffer_close_tagged.insert(id1);
+        app.buffer_close_tagged.insert(id2);
+        app.minibuffer.selected = 0;
+        app.close_tagged_or_selected_buffers();
+
+        assert!(app.editor.find_buffer_index_by_id(id1).is_none());
+        assert!(app.editor.find_buffer_index_by_id(id2).is_some());
+    }
+
+    #[test]
+    fn force_close_confirmation_closes_dirty_tagged_buffers() {
+        let mut app = App::new().expect("app");
+        let id = app.editor.alloc_id();
+        let mut b = Buffer::empty_for_path(id, PathBuf::from("dirty.rs"));
+        b.dirty = true;
+        app.editor.add_buffer(b);
+        app.open_buffer_close_picker();
+        app.buffer_close_tagged.insert(id);
+
+        app.request_force_close_tagged_buffers();
+        assert_eq!(
+            app.focus,
+            Focus::Minibuffer(MinibufferMode::ConfirmForceCloseBuffers)
+        );
+        app.resolve_force_close_confirmation(true);
+
+        assert!(app.editor.find_buffer_index_by_id(id).is_none());
+        assert_eq!(app.focus, Focus::Editor);
+    }
 }
