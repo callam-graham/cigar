@@ -31,7 +31,7 @@ High-level orchestration of editor behavior.
   - path normalization
   - line/column to char mapping
   - git branch detection
-  - jump hint generation
+  - jump hint generation (currently numeric hints using `1-9`)
   - language-id mapping for LSP document open.
 
 ### `src/editor.rs`
@@ -54,7 +54,9 @@ Ratatui rendering layer.
   - primary cursor
   - secondary cursors
   - multi-range selections
+  - leader help popup
   - diagnostics panel and hover popup.
+- Uses theme-driven editor background and status/minibuffer styling.
 
 ### `src/lsp.rs`
 LSP manager and JSON-RPC transport.
@@ -84,6 +86,7 @@ Syntax highlighting engine.
 
 ## Other Files
 - `Cargo.toml`: dependencies and crate metadata.
+- `KEYBINDINGS.md`: source-of-truth keybinding reference for users/contributors.
 - `test.md`: sample content file used for manual testing.
 
 ## Runtime Data Flow (high-level)
