@@ -369,12 +369,16 @@ pub struct App {
 
 impl App {
     pub fn new() -> Result<Self> {
+        Self::new_with_initial_path(None)
+    }
+
+    pub fn new_with_initial_path(initial_path: Option<PathBuf>) -> Result<Self> {
         let root_dir = std::env::current_dir()?;
         let git_branch = detect_git_branch(&root_dir);
         let theme = default_theme();
         let editor = EditorState::new();
         let initial_buffer_id = editor.current().id;
-        Ok(Self {
+        let mut app = Self {
             editor,
             focus: Focus::Editor,
             minibuffer: MinibufferState::new(),
@@ -418,7 +422,11 @@ impl App {
             ripgrep_cache_query: None,
             ripgrep_cache_results: Vec::new(),
             ripgrep_last_compute: None,
-        })
+        };
+        if let Some(path) = initial_path {
+            app.open_path(path)?;
+        }
+        Ok(app)
     }
 
     pub fn run(&mut self) -> Result<()> {
@@ -2442,6 +2450,32 @@ mod tests {
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn initial_path_opens_existing_file() {
+        let tmp = unique_tmp_dir();
+        let path = tmp.join("startup.txt");
+        fs::write(&path, "startup\n").expect("write startup file");
+
+        let app = App::new_with_initial_path(Some(path.clone())).expect("app");
+
+        assert_eq!(app.editor.current().path.as_deref(), Some(path.as_path()));
+        assert_eq!(app.editor.current().text.to_string(), "startup\n");
+        let _ = fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn initial_path_opens_empty_buffer_when_file_missing() {
+        let tmp = unique_tmp_dir();
+        let path = tmp.join("missing.txt");
+
+        let app = App::new_with_initial_path(Some(path.clone())).expect("app");
+
+        assert_eq!(app.editor.current().path.as_deref(), Some(path.as_path()));
+        assert_eq!(app.editor.current().name, "missing.txt");
+        assert_eq!(app.editor.current().text.to_string(), "");
+        let _ = fs::remove_dir_all(tmp);
     }
 
     #[test]
