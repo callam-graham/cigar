@@ -396,7 +396,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
 fn draw_leader_popup(frame: &mut Frame, app: &App) {
     let width = 38u16.min(frame.area().width.saturating_sub(2));
-    let height = 10u16.min(frame.area().height.saturating_sub(2));
+    let height = 12u16.min(frame.area().height.saturating_sub(2));
     let area = Rect {
         x: frame
             .area()
@@ -421,6 +421,7 @@ fn draw_leader_popup(frame: &mut Frame, app: &App) {
         "c / C-c      buffers",
         "r            ripgrep",
         "s            regex-cursor",
+        "S            line-cursors",
         "l            goto-line",
         "h / v        split h / v",
         "Arrows       move split focus",

@@ -32,7 +32,7 @@
 ## Marks and Multi-cursor
 - `Ctrl+Space`: Push mark
 - `Ctrl+Alt+D`: Mark picker
-- `Alt+Up` / `Alt+Down`: Add cursor above / below
+- `Alt+Up` / `Alt+Down`: Add cursor above / below (repeat to keep extending)
 - `Ctrl+Alt+L`: Clear secondary cursors
 - `Ctrl+Alt+N`: Expand region
 
@@ -46,6 +46,7 @@ Press `Ctrl+Alt+C`, then one of:
 - `c`: Find file (`consult-find`)
 - `r`: Ripgrep picker (`consult-ripgrep`)
 - `s`: Regex multi-cursor prompt
+- `Shift+S`: Add cursors on each line in current selection
 - `l`: Goto-line number prompt
 - `h`: Horizontal split
 - `v`: Vertical split

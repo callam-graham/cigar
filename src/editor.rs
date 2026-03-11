@@ -686,6 +686,29 @@ impl Buffer {
         self.normalize_secondary_pairs();
     }
 
+    pub fn set_cursors_for_selected_lines(&mut self) -> Option<usize> {
+        let (start, end) = self.primary_selection_range()?;
+        let len = self.len_chars();
+        if len == 0 {
+            return None;
+        }
+
+        let (_, col) = self.line_col();
+        let start_ref = start.min(len.saturating_sub(1));
+        let end_ref = end.saturating_sub(1).min(len.saturating_sub(1));
+        let start_line = self.text.char_to_line(start_ref);
+        let end_line = self.text.char_to_line(end_ref);
+
+        let mut cursors = Vec::new();
+        for line in start_line..=end_line {
+            cursors.push(self.char_index_for_line_col(line, col));
+        }
+        let primary = cursors[0];
+        let secondary = cursors.into_iter().skip(1).collect();
+        self.set_cursors(primary, secondary);
+        Some(1 + self.secondary_cursors.len())
+    }
+
     pub fn move_to_char_forward(&mut self, target: char) -> bool {
         let mut moved = false;
         if let Some(next) = self.move_to_char_forward_single(self.cursor, target) {
@@ -889,26 +912,42 @@ impl Buffer {
     }
 
     fn add_cursor_vertical(&mut self, direction: isize) -> bool {
-        let (line, col) = self.line_col();
-        let target_line = if direction < 0 {
-            line.saturating_sub(direction.unsigned_abs())
+        let step = direction.signum();
+        if step == 0 {
+            return false;
+        }
+        let all = self.sorted_unique_cursors();
+        if all.is_empty() {
+            return false;
+        }
+        let (mut anchor_line, anchor_col) = if step < 0 {
+            self.line_col_for_cursor(all[0])
         } else {
-            line.saturating_add(direction as usize)
-        }
-        .min(self.line_count().saturating_sub(1));
+            self.line_col_for_cursor(*all.last().unwrap_or(&self.cursor))
+        };
+        let max_line = self.line_count().saturating_sub(1);
 
-        if target_line == line {
-            return false;
-        }
+        loop {
+            if step < 0 {
+                if anchor_line == 0 {
+                    return false;
+                }
+                anchor_line = anchor_line.saturating_sub(1);
+            } else if anchor_line >= max_line {
+                return false;
+            } else {
+                anchor_line = anchor_line.saturating_add(1);
+            }
 
-        let pos = self.char_index_for_line_col(target_line, col);
-        if pos == self.cursor || self.secondary_cursors.contains(&pos) {
-            return false;
+            let pos = self.char_index_for_line_col(anchor_line, anchor_col);
+            if pos == self.cursor || self.secondary_cursors.contains(&pos) {
+                continue;
+            }
+            self.secondary_cursors.push(pos);
+            self.secondary_selection_anchors.push(None);
+            self.normalize_secondary_pairs();
+            return true;
         }
-        self.secondary_cursors.push(pos);
-        self.secondary_selection_anchors.push(None);
-        self.normalize_secondary_pairs();
-        true
     }
 
     fn update_selection_for_motion(&mut self, selecting: bool) {
@@ -1475,6 +1514,42 @@ mod tests {
         assert_eq!(b.selection_ranges(), vec![(0, 2), (4, 6)]);
         assert!(b.delete_selections());
         assert_eq!(b.text.to_string(), "c\nf");
+    }
+
+    #[test]
+    fn add_cursor_above_repeats_upward() {
+        let mut b = Buffer::scratch(0);
+        b.text = ropey::Rope::from_str("a\nb\nc\nd");
+        b.set_cursor_line_col(2, 0);
+
+        assert!(b.add_cursor_above());
+        assert!(b.add_cursor_above());
+        assert!(!b.add_cursor_above());
+
+        let lines = b
+            .secondary_cursors()
+            .iter()
+            .map(|&cursor| b.line_col_for_cursor(cursor).0)
+            .collect::<Vec<_>>();
+        assert_eq!(lines, vec![0, 1]);
+    }
+
+    #[test]
+    fn add_cursor_below_repeats_downward() {
+        let mut b = Buffer::scratch(0);
+        b.text = ropey::Rope::from_str("a\nb\nc\nd");
+        b.set_cursor_line_col(1, 0);
+
+        assert!(b.add_cursor_below());
+        assert!(b.add_cursor_below());
+        assert!(!b.add_cursor_below());
+
+        let lines = b
+            .secondary_cursors()
+            .iter()
+            .map(|&cursor| b.line_col_for_cursor(cursor).0)
+            .collect::<Vec<_>>();
+        assert_eq!(lines, vec![2, 3]);
     }
 
     #[test]

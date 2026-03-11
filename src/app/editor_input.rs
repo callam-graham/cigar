@@ -88,7 +88,7 @@ impl App {
         {
             self.leader_pending = true;
             self.status =
-                "Leader active: Ctrl+Alt+C buffer, c find, r ripgrep, s multi-cursor-regex, l goto-line, h split-h, v split-v"
+                "Leader active: Ctrl+Alt+C buffer, c find, r ripgrep, s regex-cursors, S line-cursors, l goto-line, h split-h, v split-v"
                     .to_string();
             return;
         }
@@ -253,7 +253,6 @@ impl App {
                 self.status = "Centered screen on cursor".to_string();
             }
             EditorAction::OpenCommandPromptAltX => {
-                self.clear_selection();
                 self.open_command_prompt("M-x ".to_string());
             }
             EditorAction::SaveBuffer => {
@@ -265,7 +264,6 @@ impl App {
             EditorAction::Redo => self.redo_edit(),
             EditorAction::Undo => self.undo_edit(),
             EditorAction::OpenCommandPromptF4 => {
-                self.clear_selection();
                 self.open_command_prompt("F4 ".to_string());
             }
             EditorAction::CloseSplit => self.close_split_keep_focused_buffer(),
@@ -407,8 +405,12 @@ impl App {
                 self.clear_selection();
                 self.open_ripgrep_picker();
             }
+            (KeyCode::Char(ch), m)
+                if m.contains(KeyModifiers::SHIFT) && ch.eq_ignore_ascii_case(&'s') =>
+            {
+                self.apply_line_multi_cursor();
+            }
             (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'s') => {
-                self.clear_selection();
                 self.open_regex_multi_cursor_prompt();
             }
             (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'l') => {

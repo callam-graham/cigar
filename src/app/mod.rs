@@ -86,6 +86,7 @@ pub enum CommandId {
     JumpWord,
     JumpLine,
     MultiCursorRegex,
+    MultiCursorLines,
     MoveToCharForward,
     MoveToCharBackward,
     GotoLine,
@@ -168,6 +169,11 @@ const COMMANDS: &[CommandSpec] = &[
         id: CommandId::MultiCursorRegex,
         name: "multi-cursor-regex",
         annotation: "Add cursors on regex matches in selection",
+    },
+    CommandSpec {
+        id: CommandId::MultiCursorLines,
+        name: "multi-cursor-lines",
+        annotation: "Add cursors on each selected line",
     },
     CommandSpec {
         id: CommandId::MoveToCharForward,
@@ -1104,6 +1110,10 @@ impl App {
             CommandId::JumpWord => self.open_jump_char_prompt(),
             CommandId::JumpLine => self.open_jump_line_prompt(),
             CommandId::MultiCursorRegex => self.open_regex_multi_cursor_prompt(),
+            CommandId::MultiCursorLines => {
+                self.apply_line_multi_cursor();
+                self.focus = Focus::Editor;
+            }
             CommandId::MoveToCharForward => self.open_move_to_char_forward_prompt(),
             CommandId::MoveToCharBackward => self.open_move_to_char_backward_prompt(),
             CommandId::GotoLine => self.open_goto_line_number_prompt(),
@@ -2292,6 +2302,15 @@ impl App {
         );
     }
 
+    fn apply_line_multi_cursor(&mut self) {
+        let Some(count) = self.editor.current_mut().set_cursors_for_selected_lines() else {
+            self.status = "Select a region first".to_string();
+            return;
+        };
+        self.ensure_cursor_visible();
+        self.status = format!("Added {count} cursors from selection lines");
+    }
+
     fn move_to_char_forward(&mut self, ch: char) {
         let moved = self.editor.current_mut().move_to_char_forward(ch);
         self.ensure_cursor_visible();
@@ -2786,6 +2805,70 @@ mod tests {
         ));
         app.handle_key(key(KeyCode::Left, KeyModifiers::NONE));
         assert_ne!(app.active_pane(), pane_before);
+    }
+
+    #[test]
+    fn opening_command_prompt_preserves_selection() {
+        let mut app = App::new().expect("app");
+        app.editor.current_mut().text = Rope::from_str("alpha beta");
+        app.editor.current_mut().set_primary_selection(0, 5);
+
+        app.handle_key(key(KeyCode::F(4), KeyModifiers::NONE));
+
+        assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::Command));
+        assert_eq!(app.editor.current().primary_selection_range(), Some((0, 5)));
+    }
+
+    #[test]
+    fn leader_regex_multi_cursor_uses_active_selection() {
+        let mut app = App::new().expect("app");
+        app.editor.current_mut().text = Rope::from_str("foo bar foo");
+        app.editor.current_mut().set_primary_selection(0, 11);
+
+        app.handle_key(key(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        app.handle_key(key(KeyCode::Char('s'), KeyModifiers::NONE));
+        app.handle_key(key(KeyCode::Char('f'), KeyModifiers::NONE));
+        app.handle_key(key(KeyCode::Char('o'), KeyModifiers::NONE));
+        app.handle_key(key(KeyCode::Char('o'), KeyModifiers::NONE));
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert_eq!(app.focus, Focus::Editor);
+        assert_eq!(app.editor.current().cursor, 0);
+        assert_eq!(app.editor.current().secondary_cursors(), &[8]);
+        assert_eq!(app.status, "Added 2 cursors from regex");
+    }
+
+    #[test]
+    fn leader_shift_s_adds_cursor_for_each_selected_line() {
+        let mut app = App::new().expect("app");
+        app.editor.current_mut().text = Rope::from_str("aa\nbb\ncc");
+        app.editor.current_mut().set_primary_selection(0, 8);
+
+        app.handle_key(key(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        app.handle_key(key(KeyCode::Char('S'), KeyModifiers::SHIFT));
+
+        let mut lines = vec![
+            app.editor
+                .current()
+                .line_col_for_cursor(app.editor.current().cursor)
+                .0,
+        ];
+        lines.extend(
+            app.editor
+                .current()
+                .secondary_cursors()
+                .iter()
+                .map(|&cursor| app.editor.current().line_col_for_cursor(cursor).0),
+        );
+        lines.sort_unstable();
+        assert_eq!(lines, vec![0, 1, 2]);
+        assert_eq!(app.status, "Added 3 cursors from selection lines");
     }
 
     #[test]

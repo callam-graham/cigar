@@ -18,11 +18,21 @@
 High-level orchestration of editor behavior.
 
 - `src/app/mod.rs`
-- Defines `App`, app-level state, command identifiers, candidate/action types, minibuffer modes, and most feature flows (buffer switching, find, ripgrep, marks, LSP actions, file open/save, viewport management).
+- Defines `App`, app-level state, command identifiers, candidate/action types, minibuffer modes, and most feature flows (buffer switching, find, ripgrep, marks, LSP actions, file open/save).
 
 - `src/app/editor_input.rs`
 - Keyboard input handling for editor mode, leader keys, and minibuffer key handling.
-- Dispatches movement/editing to `editor::Buffer` methods.
+- Uses an action-layer pattern:
+  - decode key events into `EditorAction` / `MinibufferAction`
+  - execute actions in dedicated dispatch functions
+- Handles macro toggle/run input and macro event replay.
+
+- `src/app/panes.rs`
+- Split/pane state and behavior:
+  - split orientation (`horizontal` / `vertical`)
+  - per-pane buffer mapping and viewport tracking
+  - active pane focus movement and split open/close flows
+  - pane normalization when buffers are removed.
 
 - `src/app/helpers.rs`
 - Utility helpers used by app logic:
@@ -49,7 +59,7 @@ Editor data model and editing semantics.
 ### `src/ui.rs`
 Ratatui rendering layer.
 
-- Draws gutter, editor text, status line, minibuffer, overlays.
+- Draws one or two editor panes (split-aware), plus shared status line/minibuffer/overlays.
 - Renders:
   - primary cursor
   - secondary cursors
@@ -57,6 +67,7 @@ Ratatui rendering layer.
   - leader help popup
   - diagnostics panel and hover popup.
 - Uses theme-driven editor background and status/minibuffer styling.
+- Shows `REC` in the status line while macro recording is active.
 
 ### `src/lsp.rs`
 LSP manager and JSON-RPC transport.
@@ -95,9 +106,10 @@ Syntax highlighting engine.
 3. Input handlers in `app/editor_input.rs` call app actions.
 4. Text/cursor/selection mutations happen in `editor::Buffer`.
 5. App syncs changes to LSP (`did_open/did_change/did_save`).
-6. UI asks syntax engine for highlighted `Text` for the current buffer.
-7. Syntax cache invalidates automatically when `Buffer.text_revision` changes.
-8. UI renders highlighted text and overlays each frame.
+6. Pane state in `app/panes.rs` decides which buffer(s) and viewport(s) are active/visible.
+7. UI asks syntax engine for highlighted `Text` per visible pane buffer.
+8. Syntax cache invalidates automatically when `Buffer.text_revision` changes.
+9. UI renders highlighted text and overlays each frame.
 
 ## Notes for Contributors
 - Cursor and selection invariants should be implemented in `src/editor.rs`, not duplicated in app/UI.
@@ -105,3 +117,4 @@ Syntax highlighting engine.
 - When adding keybindings, route dispatch in `src/app/editor_input.rs` and call existing app/editor primitives.
 - When changing keybindings, update `KEYBINDINGS.md` in the repository root in the same change.
 - LSP protocol handling changes belong in `src/lsp.rs`; keep app layer on domain-level operations.
+- Keep pane/split invariants in `src/app/panes.rs` (avoid duplicating pane-selection logic in UI/input modules).
