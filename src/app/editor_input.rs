@@ -63,6 +63,7 @@ enum EditorAction {
     DiredDeleteEntries,
     DiredRenameEntry,
     DiredAddEntry,
+    DiredFilter,
     DiredArchiveZip,
     DiredArchiveTarGz,
 }
@@ -115,7 +116,7 @@ impl App {
         {
             self.pending_input = PendingInput::Leader;
             self.status =
-                "Leader active: Ctrl+Alt+C buffer, c find, r ripgrep, s regex-cursors, S line-cursors, l goto-line, h split-h, v split-v"
+                "Leader active: Ctrl+Alt+C buffer, c find, r ripgrep, s regex-cursors, S line-cursors, l goto-line, n line-numbers, h split-h, v split-v"
                     .to_string();
             return;
         }
@@ -309,9 +310,16 @@ impl App {
                 self.ensure_cursor_visible();
             }
             EditorAction::InsertPairedDelimiter { opening, closing } => {
-                self.editor
-                    .current_mut()
-                    .insert_paired_delimiter(opening, closing);
+                if opening == '\''
+                    && closing == '\''
+                    && super::current_path_is_markdown(self.editor.current().path.as_deref())
+                {
+                    self.editor.current_mut().insert_char(opening);
+                } else {
+                    self.editor
+                        .current_mut()
+                        .insert_paired_delimiter(opening, closing);
+                }
                 self.on_current_buffer_changed();
                 self.ensure_cursor_visible();
             }
@@ -329,6 +337,7 @@ impl App {
             EditorAction::DiredDeleteEntries => self.dired_delete_entries(),
             EditorAction::DiredRenameEntry => self.dired_prompt_rename(),
             EditorAction::DiredAddEntry => self.dired_prompt_add(),
+            EditorAction::DiredFilter => self.open_dired_filter_prompt(),
             EditorAction::DiredArchiveZip => {
                 self.dired_prompt_archive_confirmation(DiredArchiveFormat::Zip)
             }
@@ -365,6 +374,9 @@ impl App {
             (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'l') => {
                 self.clear_selection();
                 self.open_goto_line_number_prompt();
+            }
+            (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'n') => {
+                self.toggle_line_number_mode();
             }
             (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'h') => {
                 self.open_split(SplitOrientation::Horizontal);
@@ -433,6 +445,8 @@ impl App {
                     if let Some(state) = &mut self.jump {
                         state.input = self.minibuffer.input.clone();
                     }
+                } else if matches!(mode, MinibufferMode::DiredFilter) {
+                    self.update_dired_filter_preview();
                 } else if self.minibuffer_has_completions() {
                     self.refresh_candidates(mode);
                     self.apply_minibuffer_preview(mode);
@@ -568,6 +582,8 @@ impl App {
             } else if matches.is_empty() {
                 self.status = "No jump matches".to_string();
             }
+        } else if matches!(mode, MinibufferMode::DiredFilter) {
+            self.update_dired_filter_preview();
         } else if self.minibuffer_has_completions() {
             self.refresh_candidates(mode);
             self.apply_minibuffer_preview(mode);

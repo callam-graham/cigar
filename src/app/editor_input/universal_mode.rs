@@ -5,7 +5,11 @@ use super::EditorAction;
 pub(super) fn classify(key: KeyEvent) -> Option<EditorAction> {
     let action = match (key.code, key.modifiers) {
         (KeyCode::Char('q'), KeyModifiers::CONTROL) => EditorAction::RequestQuit,
-        (KeyCode::F(1), _) => EditorAction::OpenJumpLinePrompt,
+        (KeyCode::Char('\''), m)
+            if m.contains(KeyModifiers::CONTROL) && m.contains(KeyModifiers::ALT) =>
+        {
+            EditorAction::OpenJumpLinePrompt
+        }
         (KeyCode::F(2), _) => EditorAction::OpenJumpCharPrompt,
         (KeyCode::F(3), _) => EditorAction::CenterCursor,
         (KeyCode::Char('x'), m)

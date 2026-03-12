@@ -464,6 +464,7 @@ impl Buffer {
         &mut self,
         smart_indent: bool,
         preferred_indent_unit: Option<&str>,
+        markdown_lists: bool,
     ) {
         self.record_undo_snapshot();
         let source = self.text.clone();
@@ -474,16 +475,25 @@ impl Buffer {
         let mut new_secondary = Vec::new();
 
         for pos in positions {
-            let insert = smart_indent_insert(&source, pos, smart_indent, preferred_indent_unit);
-            let idx = pos + delta;
-            self.text.insert(idx, &insert);
-            let new_pos = idx + insert.chars().count();
+            let edit = newline_insert(
+                &source,
+                pos,
+                smart_indent,
+                preferred_indent_unit,
+                markdown_lists,
+            );
+            let start = edit.start + delta;
+            let end = edit.end + delta;
+            self.text.remove(start..end);
+            self.text.insert(start, &edit.insert);
+            let new_pos = start + edit.cursor_offset;
             if pos == old_primary {
                 new_primary = new_pos;
             } else {
                 new_secondary.push(new_pos);
             }
-            delta += insert.chars().count();
+            let removed_len = edit.end.saturating_sub(edit.start);
+            delta += edit.insert.chars().count().saturating_sub(removed_len);
         }
 
         self.cursor = new_primary;
@@ -1379,6 +1389,90 @@ fn line_is_blank(text: &Rope, line: usize) -> bool {
     text.line(line).to_string().trim().is_empty()
 }
 
+struct NewlineEdit {
+    start: usize,
+    end: usize,
+    insert: String,
+    cursor_offset: usize,
+}
+
+fn newline_insert(
+    text: &Rope,
+    pos: usize,
+    smart_indent: bool,
+    preferred_indent_unit: Option<&str>,
+    markdown_lists: bool,
+) -> NewlineEdit {
+    if markdown_lists
+        && let Some(edit) = markdown_bullet_newline(text, pos)
+    {
+        return edit;
+    }
+    let insert = smart_indent_insert(text, pos, smart_indent, preferred_indent_unit);
+    let cursor_offset = insert.chars().count();
+    NewlineEdit {
+        start: pos,
+        end: pos,
+        insert,
+        cursor_offset,
+    }
+}
+
+fn markdown_bullet_newline(text: &Rope, pos: usize) -> Option<NewlineEdit> {
+    let len = text.len_chars();
+    let pos = pos.min(len);
+    let line = if len == 0 {
+        0
+    } else {
+        text.char_to_line(pos.min(len.saturating_sub(1)))
+    };
+    let line_start = text.line_to_char(line);
+    let line_end = text.line_to_char(line + 1);
+    let line_content_end = if line_end > line_start && text.char(line_end - 1) == '\n' {
+        line_end - 1
+    } else {
+        line_end
+    };
+    let line_content = text.slice(line_start..line_content_end).to_string();
+    let trimmed = line_content.trim();
+    let Some(rest) = trimmed.strip_prefix('-') else {
+        return None;
+    };
+    if !rest.is_empty()
+        && !rest.starts_with(char::is_whitespace)
+        && !rest.chars().all(|ch| ch.is_whitespace())
+    {
+        return None;
+    }
+
+    if rest.chars().all(|ch| ch.is_whitespace()) {
+        if line_content_end < line_end {
+            return Some(NewlineEdit {
+                start: line_start,
+                end: line_content_end,
+                insert: String::new(),
+                cursor_offset: 1,
+            });
+        }
+        return Some(NewlineEdit {
+            start: line_start,
+            end: line_content_end,
+            insert: "\n".to_string(),
+            cursor_offset: 1,
+        });
+    }
+
+    let indent = leading_whitespace(&line_content);
+    let insert = format!("\n{indent}- ");
+    let cursor_offset = insert.chars().count();
+    Some(NewlineEdit {
+        start: pos,
+        end: pos,
+        insert,
+        cursor_offset,
+    })
+}
+
 fn smart_indent_insert(
     text: &Rope,
     pos: usize,
@@ -1608,8 +1702,28 @@ mod tests {
         let mut b = Buffer::scratch(0);
         b.text = ropey::Rope::from_str("fn main() {\n}");
         b.set_cursor_line_col(0, usize::MAX);
-        b.insert_newline_with_smart_indent(true, None);
+        b.insert_newline_with_smart_indent(true, None, false);
         assert_eq!(b.text.to_string(), "fn main() {\n    \n}");
+    }
+
+    #[test]
+    fn markdown_newline_continues_dash_bullet() {
+        let mut b = Buffer::scratch(0);
+        b.text = ropey::Rope::from_str("- item");
+        b.set_cursor_line_col(0, usize::MAX);
+        b.insert_newline_with_smart_indent(false, None, true);
+        assert_eq!(b.text.to_string(), "- item\n- ");
+        assert_eq!(b.cursor, b.text.len_chars());
+    }
+
+    #[test]
+    fn markdown_newline_exits_empty_dash_bullet() {
+        let mut b = Buffer::scratch(0);
+        b.text = ropey::Rope::from_str("- ");
+        b.set_cursor_line_col(0, usize::MAX);
+        b.insert_newline_with_smart_indent(false, None, true);
+        assert_eq!(b.text.to_string(), "\n");
+        assert_eq!(b.cursor, 1);
     }
 
     #[test]

@@ -19,6 +19,10 @@ pub struct LspManager {
     response_backlog: VecDeque<Value>,
     notification_backlog: VecDeque<Value>,
     diagnostics: HashMap<String, Vec<DiagnosticItem>>,
+    #[cfg(test)]
+    last_did_change: Option<(PathBuf, i32, String)>,
+    #[cfg(test)]
+    last_did_close: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -71,7 +75,11 @@ impl LspManager {
     }
 
     pub fn health_check(&self) -> String {
-        let checks = [("Rust", "rust-analyzer"), ("Python", "pylsp")];
+        let checks = [
+            ("Rust", "rust-analyzer"),
+            ("Python", "pylsp"),
+            ("Markdown", "markdown-oxide"),
+        ];
         let mut lines = Vec::new();
         for (lang, cmd) in checks {
             lines.push(command_health_line(lang, cmd));
@@ -91,16 +99,11 @@ impl LspManager {
 
     pub fn start(&mut self, command: String, root: &Path) -> Result<String, String> {
         self.stop_session();
-
-        let Some(parts) = shlex::split(&command) else {
-            return Err("Invalid command quoting".to_string());
-        };
-        let Some((program, args)) = parts.split_first() else {
+        if command.trim().is_empty() {
             return Err("Expected an LSP server command".to_string());
-        };
+        }
 
-        let mut child = Command::new(program)
-            .args(args)
+        let mut child = build_lsp_command(&command)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -248,6 +251,10 @@ impl LspManager {
     }
 
     pub fn did_change(&mut self, path: &Path, version: i32, text: String) {
+        #[cfg(test)]
+        {
+            self.last_did_change = Some((path.to_path_buf(), version, text.clone()));
+        }
         let Some(session) = self.session.as_mut() else {
             return;
         };
@@ -268,6 +275,33 @@ impl LspManager {
                         "text": text,
                     }
                 ]
+            }),
+        ) {
+            self.last_error = Some(err);
+        }
+    }
+
+    pub fn did_close(&mut self, path: &Path) {
+        #[cfg(test)]
+        {
+            self.last_did_close = Some(path.to_path_buf());
+        }
+        let uri = path_to_uri(path);
+        self.diagnostics.remove(&uri);
+
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if !session.open_docs.remove(&uri) {
+            return;
+        }
+        if let Err(err) = send_notification(
+            &mut session.stdin,
+            "textDocument/didClose",
+            json!({
+                "textDocument": {
+                    "uri": uri,
+                }
             }),
         ) {
             self.last_error = Some(err);
@@ -471,6 +505,17 @@ pub fn health_report() -> String {
     manager.health_check()
 }
 
+#[cfg(test)]
+impl LspManager {
+    pub(crate) fn last_did_change(&self) -> Option<(PathBuf, i32, String)> {
+        self.last_did_change.clone()
+    }
+
+    pub(crate) fn last_did_close(&self) -> Option<PathBuf> {
+        self.last_did_close.clone()
+    }
+}
+
 fn command_health_line(language: &str, command: &str) -> String {
     match Command::new(command).arg("--version").output() {
         Ok(output) if output.status.success() => {
@@ -493,6 +538,22 @@ fn command_health_line(language: &str, command: &str) -> String {
             }
         }
         Err(_) => format!("{language}: {command} not found"),
+    }
+}
+
+fn build_lsp_command(command: &str) -> Command {
+    #[cfg(windows)]
+    {
+        let mut process = Command::new("cmd");
+        process.arg("/C").arg(command);
+        process
+    }
+
+    #[cfg(not(windows))]
+    {
+        let mut process = Command::new("sh");
+        process.arg("-lc").arg(command);
+        process
     }
 }
 
@@ -830,11 +891,10 @@ fn parse_diagnostic(value: &Value) -> Option<DiagnosticItem> {
 #[cfg(test)]
 mod tests {
     use super::{path_to_uri, uri_to_path};
-    use std::path::PathBuf;
 
     #[test]
     fn file_uri_roundtrip_with_spaces() {
-        let path = PathBuf::from("/tmp/cigar test.rs");
+        let path = std::env::temp_dir().join("cigar test.rs");
         let uri = path_to_uri(&path);
         let back = uri_to_path(&uri).expect("uri should convert back to path");
         assert_eq!(back, path);

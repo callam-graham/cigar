@@ -1,13 +1,17 @@
 use std::collections::HashSet;
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command as ProcessCommand;
 use std::time::UNIX_EPOCH;
 
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use ropey::Rope;
+use tar::Builder as TarBuilder;
+use zip::CompressionMethod;
+use zip::write::{ExtendedFileOptions, FileOptions, ZipWriter};
 
 use super::*;
 use crate::editor::{Buffer, DiredEntry, DiredState, MajorMode};
@@ -231,25 +235,123 @@ pub fn validate_transfer(source: &Path, destination: &Path) -> bool {
     source.exists() && source != destination && !destination.exists()
 }
 
+#[cfg(windows)]
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let drive = std::env::var_os("HOMEDRIVE")?;
+            let path = std::env::var_os("HOMEPATH")?;
+            Some(PathBuf::from(drive).join(path))
+        })
+}
+
+#[cfg(not(windows))]
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
 pub fn goto_destination_from_key(key: KeyEvent) -> Option<Option<PathBuf>> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = home_dir();
     match (key.code, key.modifiers) {
-        (KeyCode::Char('.'), _) => Some(home.map(|p| p.join(".dotfiles"))),
-        (KeyCode::Char('p'), _) => Some(home.map(|p| p.join("Projects"))),
-        (KeyCode::Char('d'), _) => Some(home.map(|p| p.join("Documents"))),
-        (KeyCode::Char('o'), _) => Some(home.map(|p| p.join("Documents/Obsidian"))),
+        #[cfg(windows)]
         (KeyCode::Char('h'), _) => Some(home),
+        #[cfg(not(windows))]
+        (KeyCode::Char('.'), _) => Some(home.map(|p| p.join(".dotfiles"))),
+        #[cfg(not(windows))]
+        (KeyCode::Char('p'), _) => Some(home.map(|p| p.join("Projects"))),
+        #[cfg(not(windows))]
+        (KeyCode::Char('d'), _) => Some(home.map(|p| p.join("Documents"))),
+        #[cfg(not(windows))]
+        (KeyCode::Char('o'), _) => Some(home.map(|p| p.join("Documents/Obsidian"))),
+        #[cfg(not(windows))]
+        (KeyCode::Char('h'), _) => Some(home),
+        #[cfg(not(windows))]
         (KeyCode::Char('s'), _) => Some(Some(PathBuf::from("/mnt/ssd1"))),
+        #[cfg(not(windows))]
         (KeyCode::Char('n'), _) => Some(Some(PathBuf::from("/mnt/data1"))),
+        #[cfg(not(windows))]
         (KeyCode::Char(ch), m)
             if m.contains(KeyModifiers::SHIFT) && ch.eq_ignore_ascii_case(&'d') =>
         {
             Some(home.map(|p| p.join("Downloads")))
         }
+        #[cfg(not(windows))]
         (KeyCode::Char('c'), _) => Some(home.map(|p| p.join("Projects/cigar"))),
+        #[cfg(not(windows))]
         (KeyCode::Char('t'), _) => Some(home.map(|p| p.join("Projects/project"))),
         _ => None,
     }
+}
+
+fn archive_relative_paths(paths: &[PathBuf], cwd: &Path) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for path in paths {
+        let relative = path
+            .strip_prefix(cwd)
+            .map(|rel| rel.to_path_buf())
+            .unwrap_or_else(|_| {
+                path.file_name()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| path.to_path_buf())
+            });
+        if seen.insert(relative.clone()) {
+            out.push(relative);
+        }
+    }
+    out
+}
+
+fn create_zip_archive(output_path: &Path, cwd: &Path, entries: &[PathBuf]) -> io::Result<()> {
+    let file = File::create(output_path)?;
+    let mut zip = ZipWriter::new(file);
+    for relative in entries {
+        let source = cwd.join(relative);
+        write_zip_entry(&mut zip, &source, relative)?;
+    }
+    zip.finish()?;
+    Ok(())
+}
+
+fn write_zip_entry(zip: &mut ZipWriter<File>, source: &Path, relative: &Path) -> io::Result<()> {
+    let options: FileOptions<'_, ExtendedFileOptions> = FileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .unix_permissions(if source.is_dir() { 0o755 } else { 0o644 });
+
+    if source.is_dir() {
+        let dir_name = format!("{}/", relative.to_string_lossy().replace('\\', "/"));
+        zip.add_directory(dir_name, options.clone())?;
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            let child_source = entry.path();
+            let child_relative = relative.join(entry.file_name());
+            write_zip_entry(zip, &child_source, &child_relative)?;
+        }
+        return Ok(());
+    }
+
+    zip.start_file(relative.to_string_lossy().replace('\\', "/"), options)?;
+    let mut file = File::open(source)?;
+    io::copy(&mut file, zip)?;
+    zip.flush()?;
+    Ok(())
+}
+
+fn create_tar_gz_archive(output_path: &Path, cwd: &Path, entries: &[PathBuf]) -> io::Result<()> {
+    let file = File::create(output_path)?;
+    let encoder = GzEncoder::new(file, Compression::default());
+    let mut tar = TarBuilder::new(encoder);
+    for relative in entries {
+        let source = cwd.join(relative);
+        if source.is_dir() {
+            tar.append_dir_all(relative, &source)?;
+        } else {
+            tar.append_path_with_name(&source, relative)?;
+        }
+    }
+    tar.finish()?;
+    Ok(())
 }
 
 pub fn format_size(size: u64) -> String {
@@ -298,6 +400,8 @@ impl App {
 
     pub(super) fn open_dired(&mut self, dir: impl AsRef<Path>, focus_editor: bool) -> Result<()> {
         let cwd = normalize_path(dir.as_ref(), &self.root_dir);
+        self.dired_filter_query = None;
+        self.dired_filter_preview_origin = None;
         let dired_ids = self
             .editor
             .buffers
@@ -311,7 +415,7 @@ impl App {
                 self.switch_current_buffer(idx, true);
             }
             for id in dired_ids.into_iter().skip(1) {
-                let _ = self.editor.remove_buffer_by_id(id);
+                let _ = self.remove_buffer_with_cleanup(id);
             }
             self.normalize_panes_after_buffer_change();
             self.replace_current_with_dired(cwd.clone())?;
@@ -344,7 +448,17 @@ impl App {
     }
 
     fn read_dired_entries(&self, cwd: &Path) -> Result<Vec<DiredEntry>> {
-        Ok(self.fs.read_dired_entries(cwd, self.dired_show_dotfiles)?)
+        let mut entries = self.fs.read_dired_entries(cwd, self.dired_show_dotfiles)?;
+        if let Some(pattern) = self
+            .dired_filter_query
+            .as_deref()
+            .map(str::trim)
+            .filter(|pattern| !pattern.is_empty())
+            && let Ok(regex) = RegexBuilder::new(pattern).build()
+        {
+            entries.retain(|entry| regex.is_match(&entry.name));
+        }
+        Ok(entries)
     }
 
     pub(super) fn render_dired_text(&self, entries: &[DiredEntry]) -> String {
@@ -610,6 +724,53 @@ impl App {
         self.status_info("Dired goto: press target key");
     }
 
+    pub(super) fn open_dired_filter_prompt(&mut self) {
+        let Some(_) = self.current_dired_state() else {
+            return;
+        };
+        if self.dired_filter_preview_origin.is_none() {
+            self.dired_filter_preview_origin = Some(self.dired_filter_query.clone());
+        }
+        self.focus = Focus::Minibuffer(MinibufferMode::DiredFilter);
+        self.minibuffer.prompt = "dired-filter ".to_string();
+        self.minibuffer.input = self.dired_filter_query.clone().unwrap_or_default();
+        self.minibuffer.candidates.clear();
+        self.minibuffer.selected = 0;
+        self.status = "Type regex to filter dired entries".to_string();
+    }
+
+    pub(super) fn update_dired_filter_preview(&mut self) {
+        let next = self.minibuffer.input.trim().to_string();
+        if !next.is_empty() && RegexBuilder::new(&next).build().is_err() {
+            self.status = "Invalid dired filter regex".to_string();
+            return;
+        }
+        self.dired_filter_query = if next.is_empty() { None } else { Some(next) };
+        if self.refresh_current_dired_buffer().is_ok() {
+            self.status = self
+                .dired_filter_query
+                .as_ref()
+                .map(|query| format!("Dired filter: {query}"))
+                .unwrap_or_else(|| "Dired filter cleared".to_string());
+        } else {
+            self.status = "Failed to refresh dired filter".to_string();
+        }
+    }
+
+    pub(super) fn resolve_dired_filter_submit(&mut self) {
+        self.update_dired_filter_preview();
+        self.dired_filter_preview_origin = None;
+        self.focus = Focus::Editor;
+    }
+
+    pub(super) fn restore_dired_filter_preview(&mut self) {
+        let Some(origin) = self.dired_filter_preview_origin.take() else {
+            return;
+        };
+        self.dired_filter_query = origin;
+        let _ = self.refresh_current_dired_buffer();
+    }
+
     pub(super) fn dired_goto_from_leader_key(&mut self, key: KeyEvent) {
         if key.code == KeyCode::Esc {
             self.status_warn("Dired goto cancelled");
@@ -621,7 +782,7 @@ impl App {
             return;
         };
         let Some(target) = target else {
-            self.status_error("HOME is not set");
+            self.status_error("Home directory is not available");
             return;
         };
         if !self.fs.path_exists(&target) {
@@ -692,6 +853,7 @@ impl App {
         }
         self.clipboard.files.paths.clear();
         self.clipboard.files.mode = None;
+        self.invalidate_project_search_cache();
         let _ = self.refresh_current_dired_buffer();
         self.status = match mode {
             FileClipboardMode::Copy => format!("Copied {ok} entries ({skipped} skipped)"),
@@ -739,6 +901,7 @@ impl App {
             }
         }
         self.focus = Focus::Editor;
+        self.invalidate_project_search_cache();
         let _ = self.refresh_current_dired_buffer();
         self.status = format!("Deleted {deleted} entries ({failed} failed)");
     }
@@ -802,6 +965,7 @@ impl App {
 
         match self.fs.move_path(&source, &destination) {
             Ok(()) => {
+                self.invalidate_project_search_cache();
                 let _ = self.refresh_current_dired_buffer();
                 self.focus = Focus::Editor;
                 self.status = format!("Renamed to {}", destination.display());
@@ -866,6 +1030,7 @@ impl App {
             Ok(()) => {
                 self.pending_dired_add_dir = None;
                 self.focus = Focus::Editor;
+                self.invalidate_project_search_cache();
                 let _ = self.refresh_current_dired_buffer();
                 self.status = if create_dir {
                     format!("Created directory {}", target.display())
@@ -931,53 +1096,27 @@ impl App {
             self.focus = Focus::Editor;
             return;
         };
-        let output_name = pending
-            .output_path
-            .file_name()
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_else(|| pending.output_path.display().to_string());
-        let mut args = pending
-            .paths
-            .iter()
-            .map(|path| {
-                path.strip_prefix(&cwd)
-                    .map(|rel| rel.to_path_buf())
-                    .unwrap_or_else(|_| {
-                        path.file_name()
-                            .map(PathBuf::from)
-                            .unwrap_or_else(|| path.to_path_buf())
-                    })
-            })
-            .collect::<Vec<_>>();
-        args.dedup();
-        if args.is_empty() {
+        let archive_paths = archive_relative_paths(&pending.paths, &cwd);
+        if archive_paths.is_empty() {
             self.status = "Archive failed: no valid entries".to_string();
             self.focus = Focus::Editor;
             return;
         }
 
-        let command_result = match pending.format {
-            DiredArchiveFormat::Zip => ProcessCommand::new("zip")
-                .current_dir(&cwd)
-                .arg("-r")
-                .arg(&output_name)
-                .args(&args)
-                .output(),
-            DiredArchiveFormat::TarGz => ProcessCommand::new("tar")
-                .current_dir(&cwd)
-                .arg("-czf")
-                .arg(&output_name)
-                .args(&args)
-                .output(),
+        let archive_result = match pending.format {
+            DiredArchiveFormat::Zip => {
+                create_zip_archive(&pending.output_path, &cwd, &archive_paths)
+            }
+            DiredArchiveFormat::TarGz => {
+                create_tar_gz_archive(&pending.output_path, &cwd, &archive_paths)
+            }
         };
         self.focus = Focus::Editor;
-        match command_result {
-            Ok(output) if output.status.success() => {
+        match archive_result {
+            Ok(()) => {
+                self.invalidate_project_search_cache();
                 let _ = self.refresh_current_dired_buffer();
                 self.status = format!("Created {}", pending.output_path.display());
-            }
-            Ok(output) => {
-                self.status = format!("Archive failed with exit status {}", output.status);
             }
             Err(err) => {
                 self.status = format!("Archive failed: {err}");
@@ -1012,10 +1151,18 @@ mod tests {
 
     #[test]
     fn goto_destination_mapping_resolves_known_keys() {
+        #[cfg(windows)]
+        let event = KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE);
+        #[cfg(not(windows))]
         let event = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE);
+
         let target = goto_destination_from_key(event)
             .expect("known key")
-            .expect("fixed path");
+            .expect("resolved path");
+
+        #[cfg(windows)]
+        assert!(target.is_absolute());
+        #[cfg(not(windows))]
         assert_eq!(target, PathBuf::from("/mnt/ssd1"));
     }
 }

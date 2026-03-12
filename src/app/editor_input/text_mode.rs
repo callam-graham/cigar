@@ -33,11 +33,6 @@ pub(super) fn classify(
         (KeyCode::Char(';'), m) if m.contains(KeyModifiers::ALT) => {
             EditorAction::OpenJumpCharPrompt
         }
-        (KeyCode::Char('\\'), m)
-            if m.contains(KeyModifiers::ALT) && !m.contains(KeyModifiers::CONTROL) =>
-        {
-            EditorAction::OpenJumpLinePrompt
-        }
         (KeyCode::Left, m)
             if m.contains(KeyModifiers::ALT) && !m.contains(KeyModifiers::CONTROL) =>
         {

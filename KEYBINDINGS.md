@@ -14,8 +14,10 @@
 
 ## Major Modes
 - `Text` mode: Existing editing keybindings and text operations
+- Markdown files do not auto-pair single quotes
+- In markdown files, pressing `Enter` on a `-` list item continues the list; pressing `Enter` on an empty `-` item exits the list
 - `Dired` mode: Directory browser as a normal text buffer
-- Universal bindings in all major modes: `F1`, `F2`, `F3`, `F4`, `F5`, plus consult flows (`consult-buffer`, `consult-find`, `consult-ripgrep`, `consult-line`, `consult-mark`)
+- Universal bindings in all major modes: `F2`, `F3`, `F4`, `F5`, plus consult flows (`consult-buffer`, `consult-find`, `consult-ripgrep`, `consult-line`, `consult-mark`)
 
 ## Navigation and Selection
 - `Left` / `Right` / `Up` / `Down`: Move cursor
@@ -40,16 +42,20 @@
 - `Shift+D`: Delete marked entries (or current entry) recursively, with confirmation
 - `r`: Rename current entry (prompts for new filename)
 - `a`: Add entry (creates file; trailing `/` creates directory)
+- `f`: Filter visible entries by regex in the minibuffer; updates live while typing
 - `z`: Archive marked entries (or current entry) into a `.zip` file with confirmation
 - `Shift+Z`: Archive marked entries (or current entry) into a `.tar.gz` file with confirmation
 - `g`: Dired goto leader popup
+  - On Windows:
+  - `g h`: home directory
+  - On Linux:
   - `g .`: `~/.dotfiles`
   - `g p`: `~/Projects`
   - `g d`: `~/Documents`
   - `g o`: `~/Documents/Obsidian`
   - `g h`: `~`
   - `g s`: `/mnt/ssd1`
-  - `g n`: `/mnt/data`
+  - `g n`: `/mnt/data1`
   - `g Shift+D`: `~/Downloads`
   - `g c`: `~/Projects/cigar`
   - `g t`: `~/Projects/project`
@@ -58,7 +64,7 @@
 
 ## Jump / Avy-style
 - `F2` or `Alt+;`: Jump-to-char flow
-- `F1` or `Alt+\\`: Jump-to-line flow
+- `Ctrl+Alt+'`: Jump-to-line flow
 - Jump overlays use numeric hints generated from `1-9` (no letter hints)
 
 ## LSP and Diagnostics
@@ -86,6 +92,7 @@ Press `Ctrl+Alt+C`, then one of:
 - `s`: Regex multi-cursor prompt
 - `Shift+S`: Add cursors on each line in current selection
 - `l`: Goto-line number prompt
+- `n`: Toggle line numbers (`off` -> `relative` -> `absolute`)
 - `h`: Horizontal split
 - `v`: Vertical split
 - `Left` / `Right`: Move focus between vertical split panes

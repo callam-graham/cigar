@@ -1,4 +1,26 @@
 use super::*;
+use flate2::read::GzDecoder;
+use tar::Archive as TarArchive;
+use zip::ZipArchive;
+
+fn test_home_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .or_else(|| {
+                let drive = std::env::var_os("HOMEDRIVE")?;
+                let path = std::env::var_os("HOMEPATH")?;
+                Some(PathBuf::from(drive).join(path))
+            })
+            .expect("home")
+    }
+
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME").map(PathBuf::from).expect("home")
+    }
+}
 
 #[test]
 fn opening_directory_creates_dired_buffer() {
@@ -140,7 +162,7 @@ fn dired_copy_name_and_path_to_clipboard() {
 
 #[test]
 fn dired_goto_home_shortcut_navigates() {
-    let home = std::env::var_os("HOME").map(PathBuf::from).expect("home");
+    let home = test_home_dir();
     let mut app = App::new().expect("app");
     app.root_dir = home.clone();
     app.open_dired(home.clone(), true).expect("open dired");
@@ -253,6 +275,80 @@ fn dired_add_file_and_directory_via_minibuffer_prompt() {
 }
 
 #[test]
+fn dired_mutations_invalidate_project_search_cache() {
+    let tmp = unique_tmp_dir();
+    let dir = tmp.join("dir");
+    fs::create_dir_all(&dir).expect("mkdir");
+    let original = dir.join("old.txt");
+    fs::write(&original, "old\n").expect("write old");
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.root_dir = dir.clone();
+
+    let initial = app.project_file_paths();
+    assert_eq!(initial, vec![original.clone()]);
+    assert!(app.project_files_cache.is_some());
+
+    app.handle_key(key(KeyCode::Char('a'), KeyModifiers::NONE));
+    app.minibuffer.input = "created.txt".to_string();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.project_files_cache.is_none());
+    let created = dir.join("created.txt");
+    let after_add = app.project_file_paths();
+    assert!(after_add.contains(&created));
+
+    move_cursor_to_dired_path(&mut app, &original);
+    app.handle_key(key(KeyCode::Char('r'), KeyModifiers::NONE));
+    app.minibuffer.input = "renamed.txt".to_string();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.project_files_cache.is_none());
+    let renamed = dir.join("renamed.txt");
+    let after_rename = app.project_file_paths();
+    assert!(after_rename.contains(&renamed));
+    assert!(!after_rename.contains(&original));
+
+    move_cursor_to_dired_path(&mut app, &created);
+    app.handle_key(key(KeyCode::Char('D'), KeyModifiers::SHIFT));
+    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    assert!(app.project_files_cache.is_none());
+    let after_delete = app.project_file_paths();
+    assert!(!after_delete.contains(&created));
+
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn dired_filter_updates_live_and_cancel_restores_entries() {
+    let tmp = unique_tmp_dir();
+    let dir = tmp.join("dir");
+    fs::create_dir_all(&dir).expect("mkdir");
+    let alpha = dir.join("alpha.txt");
+    let beta = dir.join("beta.txt");
+    fs::write(&alpha, "a\n").expect("write alpha");
+    fs::write(&beta, "b\n").expect("write beta");
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    assert!(app.editor.current().text.to_string().contains("alpha.txt"));
+    assert!(app.editor.current().text.to_string().contains("beta.txt"));
+
+    app.handle_key(key(KeyCode::Char('f'), KeyModifiers::NONE));
+    assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::DiredFilter));
+    app.handle_key(key(KeyCode::Char('^'), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('a'), KeyModifiers::NONE));
+
+    let filtered = app.editor.current().text.to_string();
+    assert!(filtered.contains("alpha.txt"));
+    assert!(!filtered.contains("beta.txt"));
+
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    let restored = app.editor.current().text.to_string();
+    assert!(restored.contains("alpha.txt"));
+    assert!(restored.contains("beta.txt"));
+    assert_eq!(app.focus, Focus::Editor);
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
 fn dired_archive_commands_prompt_for_confirmation() {
     let tmp = unique_tmp_dir();
     let dir = tmp.join("dir");
@@ -272,6 +368,62 @@ fn dired_archive_commands_prompt_for_confirmation() {
     assert!(app.minibuffer.prompt.contains(".tar.gz"));
     app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
     assert_eq!(app.focus, Focus::Editor);
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn dired_zip_archive_creates_readable_archive() {
+    let tmp = unique_tmp_dir();
+    let dir = tmp.join("dir");
+    fs::create_dir_all(&dir).expect("mkdir");
+    fs::write(dir.join("a.txt"), "alpha\n").expect("write");
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+
+    let archive_path = dir.join("archive.zip");
+    let file = fs::File::open(&archive_path).expect("open archive");
+    let mut archive = ZipArchive::new(file).expect("zip archive");
+    let mut entry = archive.by_name("a.txt").expect("zip entry");
+    let mut body = String::new();
+    use std::io::Read;
+    entry.read_to_string(&mut body).expect("read zip entry");
+
+    assert_eq!(body, "alpha\n");
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn dired_tar_gz_archive_preserves_directory_tree() {
+    let tmp = unique_tmp_dir();
+    let dir = tmp.join("dir");
+    let nested = dir.join("tree/inner");
+    fs::create_dir_all(&nested).expect("mkdir");
+    fs::write(nested.join("data.txt"), "tree\n").expect("write");
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    move_cursor_to_dired_path(&mut app, &dir.join("tree"));
+    app.handle_key(key(KeyCode::Char('Z'), KeyModifiers::SHIFT));
+    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+
+    let archive_path = dir.join("archive.tar.gz");
+    let file = fs::File::open(&archive_path).expect("open archive");
+    let decoder = GzDecoder::new(file);
+    let mut archive = TarArchive::new(decoder);
+    let entries = archive.entries().expect("tar entries");
+    let names = entries
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .path()
+                .expect("path")
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect::<Vec<_>>();
+
+    assert!(names.iter().any(|name| name == "tree/inner/data.txt"));
     let _ = fs::remove_dir_all(tmp);
 }
 
@@ -345,7 +497,7 @@ fn dired_multi_mark_copy_text_uses_stable_sorted_order() {
 
 #[test]
 fn dired_goto_unknown_key_exits_pending_without_navigation() {
-    let home = std::env::var_os("HOME").map(PathBuf::from).expect("home");
+    let home = test_home_dir();
     let mut app = App::new_with_initial_path(Some(home.clone())).expect("app");
     let before = app.editor.current().path.clone();
 
@@ -358,9 +510,10 @@ fn dired_goto_unknown_key_exits_pending_without_navigation() {
     assert!(app.status.contains("Unknown dired goto key"));
 }
 
+#[cfg(not(windows))]
 #[test]
 fn dired_goto_missing_target_keeps_buffer_and_sets_error_status() {
-    let home = std::env::var_os("HOME").map(PathBuf::from).expect("home");
+    let home = test_home_dir();
     let mut app = App::new_with_initial_path(Some(home.clone())).expect("app");
     let before = app.editor.current().path.clone();
 
@@ -371,7 +524,7 @@ fn dired_goto_missing_target_keeps_buffer_and_sets_error_status() {
         ),
         (
             key(KeyCode::Char('o'), KeyModifiers::NONE),
-            home.join("Obsidian"),
+            home.join("Documents/Obsidian"),
         ),
         (
             key(KeyCode::Char('D'), KeyModifiers::SHIFT),
@@ -383,7 +536,7 @@ fn dired_goto_missing_target_keeps_buffer_and_sets_error_status() {
         ),
         (
             key(KeyCode::Char('n'), KeyModifiers::NONE),
-            PathBuf::from("/mnt/data"),
+            PathBuf::from("/mnt/data1"),
         ),
         (
             key(KeyCode::Char('s'), KeyModifiers::NONE),
@@ -405,7 +558,12 @@ fn dired_goto_missing_target_keeps_buffer_and_sets_error_status() {
 
 #[test]
 fn dired_parent_navigation_at_root_is_stable() {
-    let root = PathBuf::from("/");
+    let root = std::env::current_dir()
+        .expect("cwd")
+        .ancestors()
+        .last()
+        .expect("root")
+        .to_path_buf();
     let mut app = App::new_with_initial_path(Some(root.clone())).expect("app");
     app.handle_key(key(KeyCode::Left, KeyModifiers::NONE));
 

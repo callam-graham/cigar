@@ -77,6 +77,14 @@ pub enum MinibufferMode {
     OpenFile,
     BufferClosePicker,
     LspStart,
+    DiredFilter,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineNumberMode {
+    None,
+    Relative,
+    Absolute,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -387,6 +395,7 @@ pub struct App {
     pub status: String,
     pub syntax: SyntaxEngine,
     pub theme: Theme,
+    line_number_mode: LineNumberMode,
     running: bool,
     clipboard: ClipboardState,
     pub root_dir: PathBuf,
@@ -412,6 +421,8 @@ pub struct App {
     pending_dired_add_dir: Option<PathBuf>,
     pending_dired_delete_paths: Option<Vec<PathBuf>>,
     pending_dired_archive: Option<PendingDiredArchive>,
+    dired_filter_query: Option<String>,
+    dired_filter_preview_origin: Option<Option<String>>,
     previous_buffer_id: Option<usize>,
     pending_quit_save_buffer_id: Option<usize>,
     quit_unsaved_queue: VecDeque<usize>,
@@ -448,6 +459,7 @@ impl App {
             status: "Ready".to_string(),
             syntax: SyntaxEngine::new(theme),
             theme,
+            line_number_mode: LineNumberMode::None,
             running: true,
             clipboard: ClipboardState::default(),
             root_dir,
@@ -476,6 +488,8 @@ impl App {
             pending_dired_add_dir: None,
             pending_dired_delete_paths: None,
             pending_dired_archive: None,
+            dired_filter_query: None,
+            dired_filter_preview_origin: None,
             previous_buffer_id: None,
             pending_quit_save_buffer_id: None,
             quit_unsaved_queue: VecDeque::new(),
@@ -666,12 +680,17 @@ impl App {
                     | MinibufferMode::FindFile
                     | MinibufferMode::Ripgrep
                     | MinibufferMode::LspCompletion
+                    | MinibufferMode::DiredFilter
             )
         )
     }
 
     pub fn is_macro_recording(&self) -> bool {
         self.macro_recording
+    }
+
+    pub fn line_number_mode(&self) -> LineNumberMode {
+        self.line_number_mode
     }
 
     pub fn update_viewport_rows(&mut self, rows: usize) {
@@ -912,7 +931,14 @@ impl App {
     fn open_lsp_start_prompt(&mut self) {
         self.focus = Focus::Minibuffer(MinibufferMode::LspStart);
         self.minibuffer.prompt = "lsp-start ".to_string();
-        self.minibuffer.input.clear();
+        self.minibuffer.input = self
+            .editor
+            .current()
+            .path
+            .as_deref()
+            .and_then(Self::preferred_lsp_command_for_path)
+            .unwrap_or_default()
+            .to_string();
         self.minibuffer.candidates.clear();
         self.minibuffer.selected = 0;
     }
@@ -953,7 +979,23 @@ impl App {
         self.status = "Type line number".to_string();
     }
 
+    fn toggle_line_number_mode(&mut self) {
+        self.line_number_mode = match self.line_number_mode {
+            LineNumberMode::None => LineNumberMode::Relative,
+            LineNumberMode::Relative => LineNumberMode::Absolute,
+            LineNumberMode::Absolute => LineNumberMode::None,
+        };
+        self.status = match self.line_number_mode {
+            LineNumberMode::None => "Line numbers off".to_string(),
+            LineNumberMode::Relative => "Line numbers: relative".to_string(),
+            LineNumberMode::Absolute => "Line numbers: absolute".to_string(),
+        };
+    }
+
     fn cancel_minibuffer(&mut self, msg: &str) {
+        if matches!(self.focus, Focus::Minibuffer(MinibufferMode::DiredFilter)) {
+            self.restore_dired_filter_preview();
+        }
         self.finish_minibuffer_preview(false);
         self.status = msg.to_string();
         self.focus = Focus::Editor;
@@ -963,6 +1005,7 @@ impl App {
         self.pending_dired_add_dir = None;
         self.pending_dired_delete_paths = None;
         self.pending_dired_archive = None;
+        self.dired_filter_preview_origin = None;
         self.pending_quit_save_buffer_id = None;
         self.quit_unsaved_queue.clear();
         self.pending_kill_save_buffer_id = None;
@@ -1039,6 +1082,9 @@ impl App {
             }
             MinibufferMode::DiredAdd => {
                 self.resolve_dired_add_submit();
+            }
+            MinibufferMode::DiredFilter => {
+                self.resolve_dired_filter_submit();
             }
             MinibufferMode::ConfirmDiredDelete => {
                 self.status = "Type y or n".to_string();
@@ -1357,6 +1403,7 @@ impl App {
             | MinibufferMode::ConfirmForceCloseBuffers
             | MinibufferMode::DiredRename
             | MinibufferMode::DiredAdd
+            | MinibufferMode::DiredFilter
             | MinibufferMode::ConfirmDiredDelete
             | MinibufferMode::ConfirmDiredArchive
             | MinibufferMode::LspStart
@@ -1522,7 +1569,7 @@ impl App {
         let Some(id) = self.find_preview_buffer_id.take() else {
             return;
         };
-        if self.editor.remove_buffer_by_id(id).is_some() {
+        if self.remove_buffer_with_cleanup(id).is_some() {
             self.normalize_panes_after_buffer_change();
             self.ensure_cursor_visible();
         }
@@ -1544,6 +1591,7 @@ impl App {
             buffer.dirty = false;
             (path, text)
         };
+        self.invalidate_project_search_cache();
         self.lsp.did_save(&path, Some(text));
         self.status = format!("Saved {}", path.display());
         Ok(())
@@ -1714,6 +1762,17 @@ impl App {
         self.status = msg.into();
     }
 
+    fn invalidate_ripgrep_cache(&mut self) {
+        self.ripgrep_cache_query = None;
+        self.ripgrep_cache_results.clear();
+        self.ripgrep_last_compute = None;
+    }
+
+    fn invalidate_project_search_cache(&mut self) {
+        self.project_files_cache = None;
+        self.invalidate_ripgrep_cache();
+    }
+
     fn working_context(&self) -> WorkingContext {
         WorkingContext {
             search_root: self.active_working_dir(),
@@ -1721,6 +1780,7 @@ impl App {
     }
 
     fn on_current_buffer_changed(&mut self) {
+        self.invalidate_ripgrep_cache();
         if !matches!(self.editor.current().major_mode, MajorMode::Text) {
             return;
         }
@@ -1846,6 +1906,8 @@ impl App {
             buffer.insert_str(&edit.insert_text);
             self.status = format!("Inserted completion: {}", item.label);
         }
+        self.on_current_buffer_changed();
+        self.ensure_cursor_visible();
     }
 
     fn lsp_diag_jump(&mut self, forward: bool) {
@@ -2201,7 +2263,7 @@ impl App {
                     "Type y to save+kill, n to kill without saving, c to cancel".to_string();
                 return;
             }
-            if self.editor.remove_buffer_by_id(buffer_id).is_some() {
+            if self.remove_buffer_with_cleanup(buffer_id).is_some() {
                 self.kill_closed_count += 1;
                 self.normalize_panes_after_buffer_change();
             }
@@ -2233,14 +2295,14 @@ impl App {
                     self.kill_closed_count = 0;
                     return;
                 }
-                if self.editor.remove_buffer_by_id(buffer_id).is_some() {
+                if self.remove_buffer_with_cleanup(buffer_id).is_some() {
                     self.kill_closed_count += 1;
                     self.normalize_panes_after_buffer_change();
                 }
                 self.advance_kill_buffer_flow();
             }
             'n' => {
-                if self.editor.remove_buffer_by_id(buffer_id).is_some() {
+                if self.remove_buffer_with_cleanup(buffer_id).is_some() {
                     self.kill_closed_count += 1;
                     self.normalize_panes_after_buffer_change();
                 }
@@ -2269,12 +2331,22 @@ impl App {
                 skipped_dirty += 1;
                 continue;
             }
-            if self.editor.remove_buffer_by_id(*id).is_some() {
+            if self.remove_buffer_with_cleanup(*id).is_some() {
                 closed += 1;
                 self.normalize_panes_after_buffer_change();
             }
         }
         (closed, skipped_dirty)
+    }
+
+    fn remove_buffer_with_cleanup(&mut self, id: usize) -> Option<Buffer> {
+        let removed = self.editor.remove_buffer_by_id(id)?;
+        if let MajorMode::Text = removed.major_mode
+            && let Some(path) = removed.path.as_ref()
+        {
+            self.lsp.did_close(path);
+        }
+        Some(removed)
     }
 
     fn insert_newline(&mut self) {
@@ -2283,9 +2355,14 @@ impl App {
             current_path_uses_smart_indent(self.editor.current().path.as_deref());
         let preferred_indent_unit =
             current_path_preferred_indent_unit(self.editor.current().path.as_deref());
+        let use_markdown_lists = current_path_is_markdown(self.editor.current().path.as_deref());
         self.editor
             .current_mut()
-            .insert_newline_with_smart_indent(use_smart_indent, preferred_indent_unit);
+            .insert_newline_with_smart_indent(
+                use_smart_indent,
+                preferred_indent_unit,
+                use_markdown_lists,
+            );
         self.on_current_buffer_changed();
         self.ensure_cursor_visible();
     }
@@ -2433,6 +2510,7 @@ impl App {
         match path.extension().and_then(|ext| ext.to_str()) {
             Some("rs") => Some("rust-analyzer"),
             Some("py") => Some("pylsp"),
+            Some("md") | Some("markdown") => Some("markdown-oxide"),
             _ => None,
         }
     }
@@ -2583,6 +2661,16 @@ fn current_path_uses_smart_indent(path: Option<&Path>) -> bool {
             | "yaml"
             | "yml"
             | "toml"
+    )
+}
+
+fn current_path_is_markdown(path: Option<&Path>) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
+    matches!(
+        path.extension().and_then(|ext| ext.to_str()),
+        Some("md") | Some("markdown")
     )
 }
 

@@ -28,6 +28,7 @@ High-level orchestration of editor behavior.
   - opening directories into dired buffers
   - single-dired-buffer invariant
   - dired entry refresh/render text model helpers
+  - regex-based dired filtering via minibuffer, with live updates while typing
   - file operations (mark/copy/cut/paste/delete)
   - dired toggles (dotfiles/details), with dotfiles hidden by default and toggle state persisted for the editor session
   - dired goto-leader destination mapping
@@ -95,6 +96,7 @@ Ratatui rendering layer.
   - diagnostics panel and hover popup.
 - Uses dired-specific row rendering for dired buffers (icons, extension-based colors, optional details columns).
 - Suppresses line-number gutter for dired buffers.
+- Text buffers can render line numbers in three modes: `none` (default), `relative`, or `absolute`.
 - Renders dired rows without a heading row; entries start at the first line.
 - Highlights the active dired row instead of rendering a terminal cursor/marker in dired.
 - Uses theme-driven editor background and status/minibuffer styling.
@@ -109,6 +111,7 @@ LSP manager and JSON-RPC transport.
 - Tracks diagnostics per file URI.
 - Parses definition/hover/completion/diagnostics responses.
 - Uses `url::Url` for robust file URI/path conversion.
+- Preferred built-in server mapping currently uses `rust-analyzer` for Rust, `pylsp` for Python, and `markdown-oxide` for Markdown.
 
 ### `src/syntax.rs`
 Syntax highlighting engine.
@@ -155,6 +158,7 @@ Syntax highlighting engine.
 - UI should stay presentation-focused; avoid embedding editing semantics there.
 - When adding keybindings, route dispatch in `src/app/editor_input.rs` and call existing app/editor primitives.
 - When changing keybindings, update `KEYBINDINGS.md` in the repository root in the same change.
+- Editing semantics that vary by file type but still operate on text buffers should live in `src/editor.rs`; path-based/mode selection can stay in `src/app/`.
 - Dired filesystem behaviors (navigation, refresh, copy/move/delete, goto destinations) belong in `src/app/dired.rs`.
 - Keep dired rendering-only concerns in `src/ui.rs`; avoid moving file operation semantics into UI.
 - LSP protocol handling changes belong in `src/lsp.rs`; keep app layer on domain-level operations.
@@ -168,6 +172,7 @@ Syntax highlighting engine.
 - Marking via `Space` toggles mark and advances to next row when possible.
 - File operations requiring confirmation are confirmation-gated in minibuffer (`y/n`), including delete and archive.
 - `Ctrl+V` clears staged dired file clipboard for both copy and cut flows after paste.
+- Dired regex filtering is live while the minibuffer is open; `Enter` keeps the filter and `Esc` restores the previous filter.
 - Dired goto leader paths that depend on home should be derived from `$HOME` (e.g. `g t` -> `~/Projects/project`).
 
 ## AI Contributor Checklist

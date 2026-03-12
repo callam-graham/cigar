@@ -7,7 +7,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::dired::{self, DiredStyleKey};
-use crate::app::{App, Focus, MinibufferMode, SplitOrientation};
+use crate::app::{App, Focus, LineNumberMode, MinibufferMode, SplitOrientation};
 use crate::editor::{Buffer, DiredEntry, MajorMode};
 
 const TAB_WIDTH: usize = 4;
@@ -115,8 +115,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         if pane_idx == active_pane {
             app.update_viewport_rows(content_area.height as usize);
         }
-        let cols = if is_dired {
-            vec![content_area, content_area]
+        let show_line_numbers = !is_dired && app.line_number_mode() != LineNumberMode::None;
+        let cols = if is_dired || !show_line_numbers {
+            vec![content_area]
         } else {
             let gutter_width = total_lines.to_string().len().max(2) as u16 + 1;
             Layout::default()
@@ -146,7 +147,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             }
         }
 
-        if !is_dired {
+        if show_line_numbers {
             let gutter_width = total_lines.to_string().len().max(2) as u16 + 1;
             let mut gutter_lines = Vec::new();
             for visual_row in 0..(content_area.height as usize) {
@@ -154,10 +155,16 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 if line_idx >= total_lines {
                     break;
                 }
-                let rel = if line_idx == cursor_line {
-                    0
-                } else {
-                    cursor_line.abs_diff(line_idx)
+                let number = match app.line_number_mode() {
+                    LineNumberMode::Relative => {
+                        if line_idx == cursor_line {
+                            0
+                        } else {
+                            cursor_line.abs_diff(line_idx)
+                        }
+                    }
+                    LineNumberMode::Absolute => line_idx + 1,
+                    LineNumberMode::None => 0,
                 };
                 let gutter_style = if line_idx == cursor_line {
                     Style::default()
@@ -169,7 +176,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 gutter_lines.push(Line::from(Span::styled(
                     format!(
                         "{:>width$}",
-                        rel,
+                        number,
                         width = (gutter_width as usize).saturating_sub(1)
                     ),
                     gutter_style,
@@ -177,27 +184,29 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             }
             frame.render_widget(Paragraph::new(Text::from(gutter_lines)), cols[0]);
         }
-        frame.render_widget(Paragraph::new(Text::from(text_lines)), cols[1]);
+        let text_area = if show_line_numbers { cols[1] } else { cols[0] };
+        frame.render_widget(Paragraph::new(Text::from(text_lines)), text_area);
         {
             let buffer = &app.editor.buffers[buffer_idx];
             draw_selection_overlay(
                 frame,
                 buffer,
                 viewport_top,
-                cols[1],
+                text_area,
                 app.theme.ui.selection_bg,
             );
             draw_secondary_cursors(
                 frame,
                 buffer,
                 viewport_top,
-                cols[1],
+                text_area,
                 buffer.secondary_cursors(),
                 app.theme.ui.secondary_cursor_bg,
                 app.theme.ui.secondary_cursor_fg,
             );
             if app.jump.is_some() && pane_idx == active_pane {
-                draw_jump_labels(frame, app, buffer, viewport_top, cols[0], cols[1]);
+                let gutter_area = if show_line_numbers { cols[0] } else { text_area };
+                draw_jump_labels(frame, app, buffer, viewport_top, gutter_area, text_area);
             }
         }
 
@@ -205,7 +214,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             active_cursor_line = cursor_line;
             active_cursor_col = cursor_col;
             active_buffer_name = app.editor.buffers[buffer_idx].display_name();
-            active_text_area = cols[1];
+            active_text_area = text_area;
             active_viewport_top = viewport_top;
             active_buffer_index = Some(buffer_idx);
         }
@@ -557,6 +566,9 @@ fn draw_dired_goto_popup(frame: &mut Frame, app: &App) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
+    #[cfg(windows)]
+    let entries = ["h   home", "Esc cancel"];
+    #[cfg(not(windows))]
     let entries = [
         ".   ~/.dotfiles",
         "p   ~/Projects",

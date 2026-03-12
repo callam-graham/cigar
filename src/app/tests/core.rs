@@ -30,7 +30,8 @@ fn initial_path_opens_empty_buffer_when_file_missing() {
 fn completion_edit_uses_utf16_columns_for_unicode_lines() {
     let mut app = App::new().expect("app");
     app.editor.current_mut().text = Rope::from_str("a😀b\n");
-    app.editor.current_mut().path = Some(PathBuf::from("unicode.rs"));
+    let path = PathBuf::from("unicode.rs");
+    app.editor.current_mut().path = Some(path.clone());
     let item = CompletionItemData {
         label: "replace".to_string(),
         detail: "test".to_string(),
@@ -45,6 +46,65 @@ fn completion_edit_uses_utf16_columns_for_unicode_lines() {
 
     app.apply_completion(item);
     assert_eq!(app.editor.current().text.to_string(), "aXb\n");
+    let Some((changed_path, _, changed_text)) = app.lsp.last_did_change() else {
+        panic!("expected completion to notify LSP");
+    };
+    assert_eq!(changed_path, path);
+    assert_eq!(changed_text, "aXb\n");
+}
+
+#[test]
+fn markdown_single_quote_does_not_autopair() {
+    let mut app = App::new().expect("app");
+    let buffer = app.editor.current_mut();
+    buffer.path = Some(PathBuf::from("notes.md"));
+    buffer.text = Rope::new();
+    buffer.cursor = 0;
+
+    app.handle_key(key(KeyCode::Char('\''), KeyModifiers::NONE));
+
+    assert_eq!(app.editor.current().text.to_string(), "'");
+    assert_eq!(app.editor.current().cursor, 1);
+}
+
+#[test]
+fn markdown_files_prefer_markdown_oxide_lsp() {
+    let path = PathBuf::from("notes.md");
+    assert_eq!(
+        App::preferred_lsp_command_for_path(&path),
+        Some("markdown-oxide")
+    );
+}
+
+#[test]
+fn ctrl_alt_quote_opens_jump_line_prompt() {
+    let mut app = App::new().expect("app");
+
+    app.handle_key(key(
+        KeyCode::Char('\''),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ));
+
+    assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::JumpCharHint));
+    assert!(app.jump_is_line_mode());
+}
+
+#[test]
+fn leader_n_cycles_line_number_modes() {
+    let mut app = App::new().expect("app");
+    assert_eq!(app.line_number_mode(), LineNumberMode::None);
+
+    app.handle_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL | KeyModifiers::ALT));
+    app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
+    assert_eq!(app.line_number_mode(), LineNumberMode::Relative);
+
+    app.handle_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL | KeyModifiers::ALT));
+    app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
+    assert_eq!(app.line_number_mode(), LineNumberMode::Absolute);
+
+    app.handle_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL | KeyModifiers::ALT));
+    app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
+    assert_eq!(app.line_number_mode(), LineNumberMode::None);
 }
 
 #[test]
@@ -175,6 +235,21 @@ fn force_close_confirmation_closes_dirty_tagged_buffers() {
 
     assert!(app.editor.find_buffer_index_by_id(id).is_none());
     assert_eq!(app.focus, Focus::Editor);
+}
+
+#[test]
+fn closing_text_buffer_notifies_lsp_did_close() {
+    let mut app = App::new().expect("app");
+    let path = PathBuf::from("close-me.rs");
+    let id = app.editor.alloc_id();
+    app.editor
+        .add_buffer(Buffer::empty_for_path(id, path.clone()));
+
+    let (closed, skipped) = app.close_buffers_by_ids(&[id], true);
+
+    assert_eq!(closed, 1);
+    assert_eq!(skipped, 0);
+    assert_eq!(app.lsp.last_did_close(), Some(path));
 }
 
 #[test]
