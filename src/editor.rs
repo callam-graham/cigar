@@ -4,6 +4,29 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use ropey::Rope;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiredEntry {
+    pub path: PathBuf,
+    pub name: String,
+    pub is_dir: bool,
+    pub marked: bool,
+    pub extension: Option<String>,
+    pub size_bytes: u64,
+    pub modified_unix_secs: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiredState {
+    pub cwd: PathBuf,
+    pub entries: Vec<DiredEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MajorMode {
+    Text,
+    Dired(DiredState),
+}
+
 #[derive(Clone, Debug)]
 struct BufferSnapshot {
     text: String,
@@ -18,6 +41,7 @@ pub struct Buffer {
     pub id: usize,
     pub name: String,
     pub path: Option<PathBuf>,
+    pub major_mode: MajorMode,
     pub text: Rope,
     pub cursor: usize,
     secondary_cursors: Vec<usize>,
@@ -37,6 +61,7 @@ impl Buffer {
             id,
             name: "*scratch*".to_string(),
             path: None,
+            major_mode: MajorMode::Text,
             text: Rope::from_str(
                 "Welcome to Cigar.\n\nAlt+X or F4 opens the command minibuffer.\n",
             ),
@@ -64,6 +89,7 @@ impl Buffer {
             id,
             name,
             path: Some(path),
+            major_mode: MajorMode::Text,
             text: Rope::from_str(&content),
             cursor: 0,
             secondary_cursors: Vec::new(),
@@ -88,8 +114,33 @@ impl Buffer {
             id,
             name,
             path: Some(path),
+            major_mode: MajorMode::Text,
             text: Rope::new(),
             cursor: 0,
+            secondary_cursors: Vec::new(),
+            selection_anchor: None,
+            secondary_selection_anchors: Vec::new(),
+            mark_ring: Vec::new(),
+            dirty: false,
+            lsp_version: 1,
+            text_revision: 0,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        }
+    }
+
+    pub fn dired(id: usize, cwd: PathBuf, entries: Vec<DiredEntry>, text: String) -> Self {
+        let name = format!("*dired:{}*", cwd.display());
+        let rope = Rope::from_str(&text);
+        let row = if entries.is_empty() { 1 } else { 2 };
+        let cursor = rope.line_to_char(row.min(rope.len_lines().saturating_sub(1)));
+        Self {
+            id,
+            name,
+            path: Some(cwd.clone()),
+            major_mode: MajorMode::Dired(DiredState { cwd, entries }),
+            text: rope,
+            cursor,
             secondary_cursors: Vec::new(),
             selection_anchor: None,
             secondary_selection_anchors: Vec::new(),

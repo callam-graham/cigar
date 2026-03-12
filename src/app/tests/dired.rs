@@ -1,0 +1,518 @@
+use super::*;
+
+#[test]
+fn opening_directory_creates_dired_buffer() {
+    let tmp = unique_tmp_dir();
+    let dir = tmp.join("docs");
+    fs::create_dir_all(&dir).expect("mkdir");
+    fs::write(dir.join("note.md"), "hello\n").expect("write");
+
+    let app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    assert!(matches!(
+        app.editor.current().major_mode,
+        MajorMode::Dired(_)
+    ));
+    assert_eq!(app.editor.current().path.as_deref(), Some(dir.as_path()));
+    assert!(app.editor.current().text.to_string().contains("note.md"));
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn ctrl_alt_d_opens_dired_mode() {
+    let tmp = unique_tmp_dir();
+    fs::write(tmp.join("a.txt"), "x\n").expect("write");
+
+    let mut app = App::new().expect("app");
+    app.root_dir = tmp.clone();
+    app.handle_key(key(
+        KeyCode::Char('d'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ));
+
+    assert!(matches!(
+        app.editor.current().major_mode,
+        MajorMode::Dired(_)
+    ));
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn ctrl_alt_d_from_file_opens_parent_directory() {
+    let tmp = unique_tmp_dir();
+    let nested = tmp.join("workspace/src");
+    fs::create_dir_all(&nested).expect("mkdir");
+    let file = nested.join("main.rs");
+    fs::write(&file, "fn main() {}\n").expect("write");
+
+    let mut app = App::new_with_initial_path(Some(file)).expect("app");
+    assert!(matches!(app.editor.current().major_mode, MajorMode::Text));
+
+    app.handle_key(key(
+        KeyCode::Char('d'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ));
+
+    assert!(matches!(
+        app.editor.current().major_mode,
+        MajorMode::Dired(_)
+    ));
+    assert_eq!(app.editor.current().path.as_deref(), Some(nested.as_path()));
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn dired_reuses_single_dired_buffer() {
+    let tmp = unique_tmp_dir();
+    let dir_a = tmp.join("a");
+    let dir_b = tmp.join("b");
+    fs::create_dir_all(&dir_a).expect("mkdir a");
+    fs::create_dir_all(&dir_b).expect("mkdir b");
+
+    let mut app = App::new_with_initial_path(Some(dir_a.clone())).expect("app");
+    app.open_dired(dir_b.clone(), true).expect("open b");
+    let dired_count = app
+        .editor
+        .buffers
+        .iter()
+        .filter(|buffer| matches!(buffer.major_mode, MajorMode::Dired(_)))
+        .count();
+    assert_eq!(dired_count, 1);
+    assert_eq!(app.editor.current().path.as_deref(), Some(dir_b.as_path()));
+
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn dired_dotfiles_toggle_controls_visibility() {
+    let tmp = unique_tmp_dir();
+    let dir = tmp.join("dir");
+    fs::create_dir_all(&dir).expect("mkdir");
+    fs::write(dir.join(".hidden"), "h\n").expect("write hidden");
+    fs::write(dir.join("shown"), "s\n").expect("write shown");
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    let initial = app.editor.current().text.to_string();
+    assert!(initial.contains("shown"));
+    assert!(!initial.contains(".hidden"));
+
+    app.handle_key(key(KeyCode::Char('.'), KeyModifiers::NONE));
+    let toggled = app.editor.current().text.to_string();
+    assert!(toggled.contains(".hidden"));
+
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn dired_details_toggle_changes_rendered_line() {
+    let tmp = unique_tmp_dir();
+    let dir = tmp.join("dir");
+    fs::create_dir_all(&dir).expect("mkdir");
+    fs::write(dir.join("data.bin"), "1234567890\n").expect("write");
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    let before = app.editor.current().text.to_string();
+    app.handle_key(key(KeyCode::Char('t'), KeyModifiers::NONE));
+    let after = app.editor.current().text.to_string();
+
+    assert_ne!(before, after);
+    assert!(after.contains("B"));
+    assert!(after.contains('-'));
+
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn dired_copy_name_and_path_to_clipboard() {
+    let tmp = unique_tmp_dir();
+    let dir = tmp.join("dir");
+    fs::create_dir_all(&dir).expect("mkdir");
+    let file = dir.join("file.txt");
+    fs::write(&file, "x\n").expect("write");
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::Char('c'), KeyModifiers::NONE));
+    assert_eq!(app.clipboard.text.text, "file.txt");
+
+    app.handle_key(key(KeyCode::Char('C'), KeyModifiers::SHIFT));
+    assert_eq!(app.clipboard.text.text, file.display().to_string());
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn dired_goto_home_shortcut_navigates() {
+    let home = std::env::var_os("HOME").map(PathBuf::from).expect("home");
+    let mut app = App::new().expect("app");
+    app.root_dir = home.clone();
+    app.open_dired(home.clone(), true).expect("open dired");
+
+    app.handle_key(key(KeyCode::Char('g'), KeyModifiers::NONE));
+    assert!(matches!(app.pending_input, PendingInput::DiredGoto));
+    app.handle_key(key(KeyCode::Char('h'), KeyModifiers::NONE));
+
+    assert!(matches!(
+        app.editor.current().major_mode,
+        MajorMode::Dired(_)
+    ));
+    assert_eq!(app.editor.current().path.as_deref(), Some(home.as_path()));
+    assert!(matches!(app.pending_input, PendingInput::None));
+}
+
+#[test]
+fn dired_right_arrow_opens_selected_file() {
+    let tmp = unique_tmp_dir();
+    let dir = tmp.join("workspace");
+    fs::create_dir_all(&dir).expect("mkdir");
+    let file = dir.join("main.rs");
+    fs::write(&file, "fn main() {}\n").expect("write");
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::Right, KeyModifiers::NONE));
+
+    assert!(matches!(app.editor.current().major_mode, MajorMode::Text));
+    assert_eq!(app.editor.current().path.as_deref(), Some(file.as_path()));
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn dired_copy_and_delete_file_ops_work() {
+    let tmp = unique_tmp_dir();
+    let source_dir = tmp.join("source");
+    let target_dir = tmp.join("target");
+    fs::create_dir_all(&source_dir).expect("mkdir source");
+    fs::create_dir_all(&target_dir).expect("mkdir target");
+    let source_file = source_dir.join("copy.txt");
+    fs::write(&source_file, "payload\n").expect("write source");
+
+    let mut app = App::new_with_initial_path(Some(source_dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+
+    app.open_dired(target_dir.clone(), true)
+        .expect("open target");
+    app.handle_key(key(KeyCode::Char('v'), KeyModifiers::CONTROL));
+    assert_eq!(
+        fs::read_to_string(target_dir.join("copy.txt")).expect("read pasted"),
+        "payload\n"
+    );
+
+    app.open_dired(source_dir.clone(), true)
+        .expect("open source");
+    app.handle_key(key(KeyCode::Char('D'), KeyModifiers::SHIFT));
+    assert!(!source_file.exists());
+
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn dired_marks_persist_across_toggle_refreshes() {
+    let tmp = unique_tmp_dir();
+    let dir = tmp.join("dir");
+    fs::create_dir_all(&dir).expect("mkdir");
+    let marked = dir.join("keep.txt");
+    fs::write(&marked, "x\n").expect("write");
+    fs::write(dir.join(".hidden"), "h\n").expect("write hidden");
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    mark_dired_path(&mut app, &marked);
+    app.handle_key(key(KeyCode::Char('.'), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('t'), KeyModifiers::NONE));
+
+    let state = app.current_dired_state().expect("dired");
+    let entry = state
+        .entries
+        .iter()
+        .find(|entry| entry.path == marked)
+        .expect("marked entry exists");
+    assert!(entry.marked);
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn dired_multi_mark_copy_text_uses_stable_sorted_order() {
+    let tmp = unique_tmp_dir();
+    let dir = tmp.join("dir");
+    fs::create_dir_all(&dir).expect("mkdir");
+    let a = dir.join("a.txt");
+    let b = dir.join("b.txt");
+    fs::write(&a, "a\n").expect("write a");
+    fs::write(&b, "b\n").expect("write b");
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    mark_dired_path(&mut app, &b);
+    mark_dired_path(&mut app, &a);
+
+    app.handle_key(key(KeyCode::Char('c'), KeyModifiers::NONE));
+    assert_eq!(app.clipboard.text.text, "a.txt\nb.txt");
+
+    app.handle_key(key(KeyCode::Char('C'), KeyModifiers::SHIFT));
+    assert_eq!(
+        app.clipboard.text.text,
+        format!("{}\n{}", a.display(), b.display())
+    );
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn dired_goto_unknown_key_exits_pending_without_navigation() {
+    let home = std::env::var_os("HOME").map(PathBuf::from).expect("home");
+    let mut app = App::new_with_initial_path(Some(home.clone())).expect("app");
+    let before = app.editor.current().path.clone();
+
+    app.handle_key(key(KeyCode::Char('g'), KeyModifiers::NONE));
+    assert!(matches!(app.pending_input, PendingInput::DiredGoto));
+    app.handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE));
+
+    assert!(matches!(app.pending_input, PendingInput::None));
+    assert_eq!(app.editor.current().path, before);
+    assert!(app.status.contains("Unknown dired goto key"));
+}
+
+#[test]
+fn dired_goto_missing_target_keeps_buffer_and_sets_error_status() {
+    let home = std::env::var_os("HOME").map(PathBuf::from).expect("home");
+    let mut app = App::new_with_initial_path(Some(home.clone())).expect("app");
+    let before = app.editor.current().path.clone();
+
+    let missing = [
+        (
+            key(KeyCode::Char('.'), KeyModifiers::NONE),
+            home.join(".dotfiles"),
+        ),
+        (
+            key(KeyCode::Char('o'), KeyModifiers::NONE),
+            home.join("Obsidian"),
+        ),
+        (
+            key(KeyCode::Char('D'), KeyModifiers::SHIFT),
+            home.join("Downloads"),
+        ),
+        (
+            key(KeyCode::Char('t'), KeyModifiers::NONE),
+            PathBuf::from("/Projects/project"),
+        ),
+        (
+            key(KeyCode::Char('n'), KeyModifiers::NONE),
+            PathBuf::from("/mnt/data"),
+        ),
+        (
+            key(KeyCode::Char('s'), KeyModifiers::NONE),
+            PathBuf::from("/mnt/ssd1"),
+        ),
+    ]
+    .into_iter()
+    .find(|(_, path)| !path.exists());
+
+    let Some((goto_key, _)) = missing else {
+        return;
+    };
+
+    app.handle_key(key(KeyCode::Char('g'), KeyModifiers::NONE));
+    app.handle_key(goto_key);
+    assert_eq!(app.editor.current().path, before);
+    assert!(app.status.starts_with("Path does not exist:"));
+}
+
+#[test]
+fn dired_parent_navigation_at_root_is_stable() {
+    let root = PathBuf::from("/");
+    let mut app = App::new_with_initial_path(Some(root.clone())).expect("app");
+    app.handle_key(key(KeyCode::Left, KeyModifiers::NONE));
+
+    assert_eq!(app.editor.current().path.as_deref(), Some(root.as_path()));
+    assert_eq!(app.status, "Already at filesystem root");
+}
+
+#[test]
+fn dired_orders_directories_first_and_applies_dotfile_filter() {
+    let tmp = unique_tmp_dir();
+    let dir = tmp.join("dir");
+    fs::create_dir_all(dir.join("folder")).expect("mkdir folder");
+    fs::write(dir.join("file.txt"), "f\n").expect("write file");
+    fs::write(dir.join(".hidden"), "h\n").expect("write hidden");
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    let state = app.current_dired_state().expect("dired");
+    assert!(
+        !state
+            .entries
+            .iter()
+            .any(|entry| entry.name.starts_with('.'))
+    );
+    let folder_idx = state
+        .entries
+        .iter()
+        .position(|entry| entry.name == "folder")
+        .expect("folder");
+    let file_idx = state
+        .entries
+        .iter()
+        .position(|entry| entry.name == "file.txt")
+        .expect("file");
+    assert!(folder_idx < file_idx);
+
+    app.handle_key(key(KeyCode::Char('.'), KeyModifiers::NONE));
+    let state = app.current_dired_state().expect("dired");
+    assert!(state.entries.iter().any(|entry| entry.name == ".hidden"));
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn dired_details_columns_are_aligned() {
+    let mut app = App::new().expect("app");
+    app.dired_show_details = true;
+    let entries = vec![
+        DiredEntry {
+            path: PathBuf::from("/tmp/a.rs"),
+            name: "a.rs".to_string(),
+            is_dir: false,
+            marked: false,
+            extension: Some("rs".to_string()),
+            size_bytes: 12,
+            modified_unix_secs: Some(1_704_067_200),
+        },
+        DiredEntry {
+            path: PathBuf::from("/tmp/very_long_name.txt"),
+            name: "very_long_name.txt".to_string(),
+            is_dir: false,
+            marked: false,
+            extension: Some("txt".to_string()),
+            size_bytes: 123_456,
+            modified_unix_secs: Some(1_704_067_200),
+        },
+    ];
+
+    let rendered = app.render_dired_text(&entries);
+    let lines = rendered.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 2);
+    let date = "2024-01-01";
+    let left = lines[0].find(date).expect("date col");
+    let right = lines[1].find(date).expect("date col");
+    assert_eq!(left, right);
+}
+
+#[test]
+fn dired_paste_skips_existing_destination_entries() {
+    let tmp = unique_tmp_dir();
+    let source = tmp.join("source");
+    let target = tmp.join("target");
+    fs::create_dir_all(&source).expect("mkdir source");
+    fs::create_dir_all(&target).expect("mkdir target");
+    fs::write(source.join("same.txt"), "new\n").expect("write source");
+    fs::write(target.join("same.txt"), "old\n").expect("write target");
+
+    let mut app = App::new_with_initial_path(Some(source.clone())).expect("app");
+    app.handle_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    app.open_dired(target.clone(), true).expect("open target");
+    app.handle_key(key(KeyCode::Char('v'), KeyModifiers::CONTROL));
+
+    assert_eq!(
+        fs::read_to_string(target.join("same.txt")).expect("read"),
+        "old\n"
+    );
+    assert!(app.status.contains("skipped"));
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn dired_recursive_copy_and_delete_directory_tree() {
+    let tmp = unique_tmp_dir();
+    let source = tmp.join("source");
+    let target = tmp.join("target");
+    let nested = source.join("tree/inner");
+    fs::create_dir_all(&nested).expect("mkdir nested");
+    fs::create_dir_all(&target).expect("mkdir target");
+    fs::write(nested.join("data.txt"), "tree\n").expect("write data");
+
+    let mut app = App::new_with_initial_path(Some(source.clone())).expect("app");
+    mark_dired_path(&mut app, &source.join("tree"));
+    app.handle_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+
+    app.open_dired(target.clone(), true).expect("open target");
+    app.handle_key(key(KeyCode::Char('v'), KeyModifiers::CONTROL));
+    assert!(target.join("tree/inner/data.txt").exists());
+
+    app.open_dired(source.clone(), true).expect("open source");
+    mark_dired_path(&mut app, &source.join("tree"));
+    app.handle_key(key(KeyCode::Char('D'), KeyModifiers::SHIFT));
+    assert!(!source.join("tree").exists());
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn single_dired_buffer_invariant_holds_with_splits() {
+    let tmp = unique_tmp_dir();
+    let dir_a = tmp.join("a");
+    let dir_b = tmp.join("b");
+    fs::create_dir_all(&dir_a).expect("mkdir a");
+    fs::create_dir_all(&dir_b).expect("mkdir b");
+    let text_file = tmp.join("file.txt");
+    fs::write(&text_file, "x\n").expect("write");
+
+    let mut app = App::new_with_initial_path(Some(dir_a.clone())).expect("app");
+    let _ = app.open_path(text_file);
+    app.open_split(SplitOrientation::Vertical);
+    app.open_dired(dir_b.clone(), true).expect("open dired b");
+
+    let dired_count = app
+        .editor
+        .buffers
+        .iter()
+        .filter(|buffer| matches!(buffer.major_mode, MajorMode::Dired(_)))
+        .count();
+    assert_eq!(dired_count, 1);
+    for pane in 0..app.pane_count() {
+        assert!(app.pane_buffer_index(pane).is_some());
+    }
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn dired_and_text_modes_use_expected_consult_search_roots() {
+    let tmp = unique_tmp_dir();
+    let cwd = tmp.join("cwd");
+    fs::create_dir_all(&cwd).expect("mkdir cwd");
+    let cwd_file = cwd.join("inside.txt");
+    let root_file = tmp.join("outside.txt");
+    fs::write(&cwd_file, "needle\n").expect("write cwd");
+    fs::write(&root_file, "needle\n").expect("write root");
+
+    let mut app = App::new().expect("app");
+    app.root_dir = tmp.clone();
+    app.open_dired(cwd.clone(), true).expect("open dired");
+
+    let paths = app.project_file_paths();
+    assert!(paths.iter().any(|path| path.ends_with("inside.txt")));
+    assert!(!paths.iter().any(|path| path.ends_with("outside.txt")));
+
+    app.minibuffer.input = "needle".to_string();
+    let labels = app
+        .ripgrep_candidates()
+        .iter()
+        .map(|c| c.label.clone())
+        .collect::<Vec<_>>();
+    assert!(labels.iter().any(|label| label.contains("inside.txt")));
+    assert!(!labels.iter().any(|label| label.contains("outside.txt")));
+
+    let _ = app.open_path(root_file.clone());
+    let paths = app.project_file_paths();
+    assert!(paths.iter().any(|path| path.ends_with("inside.txt")));
+    assert!(paths.iter().any(|path| path.ends_with("outside.txt")));
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn dired_refresh_keeps_cursor_on_same_entry_path() {
+    let tmp = unique_tmp_dir();
+    let dir = tmp.join("dir");
+    fs::create_dir_all(&dir).expect("mkdir");
+    let target = dir.join("target.txt");
+    fs::write(dir.join("a.txt"), "a\n").expect("write a");
+    fs::write(&target, "t\n").expect("write target");
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    move_cursor_to_dired_path(&mut app, &target);
+    let before = dired_entry_path_at_cursor(&app).expect("before path");
+    app.handle_key(key(KeyCode::Char('t'), KeyModifiers::NONE));
+    let after = dired_entry_path_at_cursor(&app).expect("after path");
+    assert_eq!(before, after);
+    let _ = fs::remove_dir_all(tmp);
+}

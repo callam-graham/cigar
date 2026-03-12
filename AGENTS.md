@@ -4,6 +4,7 @@
 `cigar` is a terminal text editor implemented in Rust. The architecture is split into:
 - app orchestration and command/minibuffer flows
 - editor core state and editing semantics (including multi-cursor)
+- buffer major modes (text and dired)
 - rendering/UI
 - LSP process and protocol integration
 - syntax highlighting
@@ -18,14 +19,35 @@
 High-level orchestration of editor behavior.
 
 - `src/app/mod.rs`
-- Defines `App`, app-level state, command identifiers, candidate/action types, minibuffer modes, and most feature flows (buffer switching, find, ripgrep, marks, LSP actions, file open/save).
+- Defines `App`, app-level state, command identifiers, candidate/action types, minibuffer modes, and most feature flows.
+- Owns shared app state, run loop, minibuffer flows, consult/project operations, LSP integration, and pane coordination.
+
+- `src/app/dired.rs`
+- Dired/domain module for filesystem-backed directory editing.
+- Owns dired behavior:
+  - opening directories into dired buffers
+  - single-dired-buffer invariant
+  - dired entry refresh/render text model helpers
+  - file operations (mark/copy/cut/paste/delete)
+  - dired toggles (dotfiles/details), with dotfiles hidden by default and toggle state persisted for the editor session
+  - dired goto-leader destination mapping
+  - `FileSystem` trait + real filesystem implementation.
 
 - `src/app/editor_input.rs`
-- Keyboard input handling for editor mode, leader keys, and minibuffer key handling.
+- Keyboard input handling for editor mode, leader keys, dired goto-leader, and minibuffer key handling.
 - Uses an action-layer pattern:
   - decode key events into `EditorAction` / `MinibufferAction`
   - execute actions in dedicated dispatch functions
+- Supports mode-aware dispatch:
+  - universal bindings (shared across major modes)
+  - text-mode bindings
+  - dired-mode bindings.
 - Handles macro toggle/run input and macro event replay.
+- Key classification is split into dedicated submodules under `src/app/editor_input/`:
+  - `universal_mode.rs`
+  - `text_mode.rs`
+  - `dired_mode.rs`
+  - `minibuffer_mode.rs`.
 
 - `src/app/panes.rs`
 - Split/pane state and behavior:
@@ -49,6 +71,10 @@ Editor data model and editing semantics.
 
 - Defines `EditorState` (buffer list/current buffer) and `Buffer`.
 - Owns text content (`ropey::Rope`), cursor model, undo/redo snapshots.
+- Defines major-mode data model:
+  - `MajorMode::Text`
+  - `MajorMode::Dired(DiredState)`
+  - dired entry metadata used by UI/details rendering.
 - Tracks `text_revision` to signal text mutations to rendering/highlighting caches.
 - Implements multi-cursor behavior:
   - primary + secondary cursors
@@ -65,7 +91,12 @@ Ratatui rendering layer.
   - secondary cursors
   - multi-range selections
   - leader help popup
+  - dired goto popup
   - diagnostics panel and hover popup.
+- Uses dired-specific row rendering for dired buffers (icons, extension-based colors, optional details columns).
+- Suppresses line-number gutter for dired buffers.
+- Renders dired rows without a heading row; entries start at the first line.
+- Uses a `>` line cursor marker in dired rows for stronger visibility.
 - Uses theme-driven editor background and status/minibuffer styling.
 - Shows `REC` in the status line while macro recording is active.
 
@@ -100,14 +131,21 @@ Syntax highlighting engine.
 - `KEYBINDINGS.md`: source-of-truth keybinding reference for users/contributors.
 - `test.md`: sample content file used for manual testing.
 
+## Tests
+- App integration tests live in `src/app/tests/`.
+- Shared test helpers: `src/app/tests/mod.rs`
+- Core app tests: `src/app/tests/core.rs`
+- Dired-focused app tests: `src/app/tests/dired.rs`
+- Dired unit tests for row/goto helpers: `src/app/dired.rs` (`#[cfg(test)]` module).
+
 ## Runtime Data Flow (high-level)
 1. `main` creates `App` and enters app run loop.
 2. Run loop polls LSP, draws UI, reads key events.
-3. Input handlers in `app/editor_input.rs` call app actions.
-4. Text/cursor/selection mutations happen in `editor::Buffer`.
-5. App syncs changes to LSP (`did_open/did_change/did_save`).
+3. Input handlers in `app/editor_input.rs` route by major mode and call app actions.
+4. Text/cursor/selection mutations happen in `editor::Buffer`; dired operations happen in app-level dired flows.
+5. App syncs text-buffer changes to LSP (`did_open/did_change/did_save`).
 6. Pane state in `app/panes.rs` decides which buffer(s) and viewport(s) are active/visible.
-7. UI asks syntax engine for highlighted `Text` per visible pane buffer.
+7. UI asks syntax engine for highlighted `Text` per visible text buffer and uses dired renderer for dired buffers.
 8. Syntax cache invalidates automatically when `Buffer.text_revision` changes.
 9. UI renders highlighted text and overlays each frame.
 
@@ -116,5 +154,7 @@ Syntax highlighting engine.
 - UI should stay presentation-focused; avoid embedding editing semantics there.
 - When adding keybindings, route dispatch in `src/app/editor_input.rs` and call existing app/editor primitives.
 - When changing keybindings, update `KEYBINDINGS.md` in the repository root in the same change.
+- Dired filesystem behaviors (navigation, refresh, copy/move/delete, goto destinations) belong in `src/app/dired.rs`.
+- Keep dired rendering-only concerns in `src/ui.rs`; avoid moving file operation semantics into UI.
 - LSP protocol handling changes belong in `src/lsp.rs`; keep app layer on domain-level operations.
 - Keep pane/split invariants in `src/app/panes.rs` (avoid duplicating pane-selection logic in UI/input modules).
