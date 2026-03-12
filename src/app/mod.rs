@@ -20,15 +20,17 @@ use ratatui::backend::CrosstermBackend;
 use regex::RegexBuilder;
 use ropey::Rope;
 
-use crate::editor::{Buffer, EditorState};
+use crate::editor::{Buffer, EditorState, MajorMode};
 use crate::lsp::{CompletionItemData, DiagnosticItem, LspManager};
 use crate::syntax::SyntaxEngine;
 use crate::theme::{THEMES, Theme, default_theme, find_theme};
 
+pub(crate) mod dired;
 mod editor_input;
 mod helpers;
 mod panes;
 
+use self::dired::{FileSystem, PendingInput, RealFileSystem};
 use self::helpers::{
     char_col_to_utf16_col, command_candidates, detect_git_branch, fuzzy_match_score,
     generate_hints, language_id_for_path, line_utf16_col_to_char, normalize_path,
@@ -76,6 +78,7 @@ pub enum MinibufferMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandId {
     ExecuteExtendedCommand,
+    Dired,
     ConsultBuffer,
     ConsultBufferClose,
     ConsultGotoLine,
@@ -119,6 +122,11 @@ const COMMANDS: &[CommandSpec] = &[
         id: CommandId::ExecuteExtendedCommand,
         name: "execute-extended-command",
         annotation: "F4 dispatcher",
+    },
+    CommandSpec {
+        id: CommandId::Dired,
+        name: "dired",
+        annotation: "Open directory browser in current directory",
     },
     CommandSpec {
         id: CommandId::ConsultBuffer,
@@ -324,6 +332,34 @@ pub struct JumpState {
     pub line_mode: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileClipboardMode {
+    Copy,
+    Cut,
+}
+
+#[derive(Clone, Debug, Default)]
+struct FileClipboardState {
+    paths: Vec<PathBuf>,
+    mode: Option<FileClipboardMode>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct TextClipboardState {
+    text: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ClipboardState {
+    text: TextClipboardState,
+    files: FileClipboardState,
+}
+
+#[derive(Clone, Debug)]
+struct WorkingContext {
+    search_root: PathBuf,
+}
+
 pub struct App {
     pub editor: EditorState,
     pub focus: Focus,
@@ -335,13 +371,15 @@ pub struct App {
     pub syntax: SyntaxEngine,
     pub theme: Theme,
     running: bool,
-    clipboard: String,
+    clipboard: ClipboardState,
     pub root_dir: PathBuf,
+    dired_show_dotfiles: bool,
+    dired_show_details: bool,
     git_branch: Option<String>,
     pub lsp: LspManager,
     lsp_completion_cache: Vec<Candidate>,
     viewport_rows: usize,
-    leader_pending: bool,
+    pending_input: PendingInput,
     split_orientation: Option<SplitOrientation>,
     primary_pane: PaneState,
     secondary_pane: Option<PaneState>,
@@ -365,6 +403,7 @@ pub struct App {
     ripgrep_cache_query: Option<String>,
     ripgrep_cache_results: Vec<Candidate>,
     ripgrep_last_compute: Option<Instant>,
+    fs: Box<dyn FileSystem>,
 }
 
 impl App {
@@ -389,13 +428,15 @@ impl App {
             syntax: SyntaxEngine::new(theme),
             theme,
             running: true,
-            clipboard: String::new(),
+            clipboard: ClipboardState::default(),
             root_dir,
+            dired_show_dotfiles: false,
+            dired_show_details: false,
             git_branch,
             lsp: LspManager::default(),
             lsp_completion_cache: Vec::new(),
             viewport_rows: 1,
-            leader_pending: false,
+            pending_input: PendingInput::None,
             split_orientation: None,
             primary_pane: PaneState {
                 buffer_id: initial_buffer_id,
@@ -422,6 +463,7 @@ impl App {
             ripgrep_cache_query: None,
             ripgrep_cache_results: Vec::new(),
             ripgrep_last_compute: None,
+            fs: Box::new(RealFileSystem),
         };
         if let Some(path) = initial_path {
             app.open_path(path)?;
@@ -579,7 +621,11 @@ impl App {
     }
 
     pub fn is_leader_pending(&self) -> bool {
-        self.leader_pending
+        matches!(self.pending_input, PendingInput::Leader)
+    }
+
+    pub fn is_dired_goto_pending(&self) -> bool {
+        matches!(self.pending_input, PendingInput::DiredGoto)
     }
 
     pub fn minibuffer_has_completions(&self) -> bool {
@@ -1055,7 +1101,9 @@ impl App {
                     self.switch_current_buffer(idx, true);
                 }
                 self.clear_selection();
-                self.sync_current_lsp_open();
+                if matches!(self.editor.current().major_mode, MajorMode::Text) {
+                    self.sync_current_lsp_open();
+                }
                 self.center_cursor_in_view();
                 self.status = format!("Switched to {}", self.editor.current().name);
                 self.focus = Focus::Editor;
@@ -1108,6 +1156,10 @@ impl App {
     fn run_command(&mut self, id: CommandId) {
         match id {
             CommandId::ExecuteExtendedCommand => self.open_command_prompt("F4 ".to_string()),
+            CommandId::Dired => {
+                let dir = self.dired_command_dir();
+                let _ = self.open_dired(dir, true);
+            }
             CommandId::ConsultBuffer => self.open_buffer_picker(),
             CommandId::ConsultBufferClose => self.open_buffer_close_picker(),
             CommandId::ConsultGotoLine => self.open_goto_line_prompt(),
@@ -1340,10 +1392,15 @@ impl App {
 
     fn open_path_internal(&mut self, path: impl AsRef<Path>, focus_editor: bool) -> Result<()> {
         let path = normalize_path(path.as_ref(), &self.root_dir);
+        if path.is_dir() {
+            return self.open_dired(path, focus_editor);
+        }
         if let Some(existing) = self.editor.find_buffer_by_path(&path) {
             self.switch_current_buffer(existing, true);
             self.clear_selection();
-            self.sync_current_lsp_open();
+            if matches!(self.editor.current().major_mode, MajorMode::Text) {
+                self.sync_current_lsp_open();
+            }
             self.ensure_cursor_visible();
             self.status = format!("Switched to {}", path.display());
             if focus_editor {
@@ -1374,6 +1431,9 @@ impl App {
 
     fn preview_find_path(&mut self, path: impl AsRef<Path>) -> Result<()> {
         let path = normalize_path(path.as_ref(), &self.root_dir);
+        if path.is_dir() {
+            return Ok(());
+        }
         let current_path = self.editor.current().path.clone();
         if current_path.as_deref() == Some(path.as_path()) {
             return Ok(());
@@ -1414,6 +1474,10 @@ impl App {
     }
 
     fn save_current_buffer(&mut self) -> Result<()> {
+        if !matches!(self.editor.current().major_mode, MajorMode::Text) {
+            self.status = "Current buffer is not a file buffer".to_string();
+            return Ok(());
+        }
         let (path, text) = {
             let buffer = self.editor.current_mut();
             let Some(path) = buffer.path.clone() else {
@@ -1431,11 +1495,12 @@ impl App {
     }
 
     fn find_file_candidates(&mut self) -> Vec<Candidate> {
+        let search_root = self.working_context().search_root;
         self.project_file_paths()
             .iter()
             .take(MAX_CANDIDATES)
             .map(|path| {
-                let rel = path.strip_prefix(&self.root_dir).unwrap_or(path);
+                let rel = path.strip_prefix(&search_root).unwrap_or(path);
                 Candidate {
                     label: rel.display().to_string(),
                     annotation: "file".to_string(),
@@ -1491,13 +1556,14 @@ impl App {
         };
 
         let mut out = Vec::new();
+        let search_root = self.working_context().search_root;
         for path in self.project_file_paths() {
             let Ok(content) = fs::read_to_string(&path) else {
                 continue;
             };
             for (line_idx, line) in content.lines().enumerate() {
                 if let Some(mat) = regex.find(line) {
-                    let rel = path.strip_prefix(&self.root_dir).unwrap_or(path.as_path());
+                    let rel = path.strip_prefix(&search_root).unwrap_or(path.as_path());
                     out.push(Candidate {
                         label: format!("{}:{}", rel.display(), line_idx + 1),
                         annotation: line.trim().to_string(),
@@ -1523,11 +1589,14 @@ impl App {
     }
 
     fn project_file_paths(&mut self) -> Vec<PathBuf> {
-        if let Some(cached) = &self.project_files_cache {
+        let search_root = self.working_context().search_root;
+        if search_root == self.root_dir
+            && let Some(cached) = &self.project_files_cache
+        {
             return cached.clone();
         }
         let mut out = Vec::new();
-        for result in WalkBuilder::new(&self.root_dir)
+        for result in WalkBuilder::new(&search_root)
             .hidden(false)
             .ignore(true)
             .parents(true)
@@ -1546,7 +1615,9 @@ impl App {
             }
             out.push(path.to_path_buf());
         }
-        self.project_files_cache = Some(out.clone());
+        if search_root == self.root_dir {
+            self.project_files_cache = Some(out.clone());
+        }
         out
     }
 
@@ -1554,7 +1625,28 @@ impl App {
         self.git_branch.as_deref()
     }
 
+    fn status_info(&mut self, msg: impl Into<String>) {
+        self.status = msg.into();
+    }
+
+    fn status_warn(&mut self, msg: impl Into<String>) {
+        self.status = msg.into();
+    }
+
+    fn status_error(&mut self, msg: impl Into<String>) {
+        self.status = msg.into();
+    }
+
+    fn working_context(&self) -> WorkingContext {
+        WorkingContext {
+            search_root: self.active_working_dir(),
+        }
+    }
+
     fn on_current_buffer_changed(&mut self) {
+        if !matches!(self.editor.current().major_mode, MajorMode::Text) {
+            return;
+        }
         if let Some(path) = self.editor.current().path.clone() {
             let text = self.editor.current().text.to_string();
             let buffer = self.editor.current_mut();
@@ -1565,6 +1657,9 @@ impl App {
     }
 
     fn sync_current_lsp_open(&mut self) {
+        if !matches!(self.editor.current().major_mode, MajorMode::Text) {
+            return;
+        }
         let Some(path) = self.editor.current().path.clone() else {
             return;
         };
@@ -1575,6 +1670,9 @@ impl App {
 
     fn sync_all_lsp_documents(&mut self) {
         for buffer in &self.editor.buffers {
+            if !matches!(buffer.major_mode, MajorMode::Text) {
+                continue;
+            }
             let Some(path) = &buffer.path else {
                 continue;
             };
@@ -2196,12 +2294,12 @@ impl App {
             self.status = "No selection to copy".to_string();
             return;
         }
-        self.clipboard = ranges
+        self.clipboard.text.text = ranges
             .into_iter()
             .map(|(start, end)| self.editor.current().text_range(start, end))
             .collect::<Vec<_>>()
             .join("\n");
-        self.status = format!("Copied {} chars", self.clipboard.chars().count());
+        self.status = format!("Copied {} chars", self.clipboard.text.text.chars().count());
     }
 
     fn cut_selection(&mut self) {
@@ -2210,7 +2308,7 @@ impl App {
             self.status = "No selection to cut".to_string();
             return;
         }
-        self.clipboard = ranges
+        self.clipboard.text.text = ranges
             .into_iter()
             .map(|(start, end)| self.editor.current().text_range(start, end))
             .collect::<Vec<_>>()
@@ -2218,16 +2316,16 @@ impl App {
         self.editor.current_mut().delete_selections();
         self.on_current_buffer_changed();
         self.ensure_cursor_visible();
-        self.status = format!("Cut {} chars", self.clipboard.chars().count());
+        self.status = format!("Cut {} chars", self.clipboard.text.text.chars().count());
     }
 
     fn paste_clipboard(&mut self) {
-        if self.clipboard.is_empty() {
+        if self.clipboard.text.text.is_empty() {
             self.status = "Clipboard is empty".to_string();
             return;
         }
         self.delete_selection_if_any();
-        let clip = self.clipboard.clone();
+        let clip = self.clipboard.text.text.clone();
         self.editor.current_mut().insert_str(&clip);
         self.on_current_buffer_changed();
         self.ensure_cursor_visible();
@@ -2263,6 +2361,9 @@ impl App {
     }
 
     fn ensure_lsp_for_current_path(&mut self) {
+        if !matches!(self.editor.current().major_mode, MajorMode::Text) {
+            return;
+        }
         let Some(path) = self.editor.current().path.as_deref() else {
             return;
         };
@@ -2431,491 +2532,4 @@ fn restore_terminal(mut terminal: Terminal<CrosstermBackend<Stdout>>) -> Result<
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::lsp::{CompletionEdit, CompletionItemData};
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn unique_tmp_dir() -> PathBuf {
-        let mut dir = std::env::temp_dir();
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock before unix epoch")
-            .as_nanos();
-        dir.push(format!("cigar-test-{nanos}"));
-        fs::create_dir_all(&dir).expect("failed to create temp dir");
-        dir
-    }
-
-    fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
-        KeyEvent::new(code, modifiers)
-    }
-
-    #[test]
-    fn initial_path_opens_existing_file() {
-        let tmp = unique_tmp_dir();
-        let path = tmp.join("startup.txt");
-        fs::write(&path, "startup\n").expect("write startup file");
-
-        let app = App::new_with_initial_path(Some(path.clone())).expect("app");
-
-        assert_eq!(app.editor.current().path.as_deref(), Some(path.as_path()));
-        assert_eq!(app.editor.current().text.to_string(), "startup\n");
-        let _ = fs::remove_dir_all(tmp);
-    }
-
-    #[test]
-    fn initial_path_opens_empty_buffer_when_file_missing() {
-        let tmp = unique_tmp_dir();
-        let path = tmp.join("missing.txt");
-
-        let app = App::new_with_initial_path(Some(path.clone())).expect("app");
-
-        assert_eq!(app.editor.current().path.as_deref(), Some(path.as_path()));
-        assert_eq!(app.editor.current().name, "missing.txt");
-        assert_eq!(app.editor.current().text.to_string(), "");
-        let _ = fs::remove_dir_all(tmp);
-    }
-
-    #[test]
-    fn completion_edit_uses_utf16_columns_for_unicode_lines() {
-        let mut app = App::new().expect("app");
-        app.editor.current_mut().text = Rope::from_str("a😀b\n");
-        app.editor.current_mut().path = Some(PathBuf::from("unicode.rs"));
-        let item = CompletionItemData {
-            label: "replace".to_string(),
-            detail: "test".to_string(),
-            edit: CompletionEdit {
-                insert_text: "X".to_string(),
-                start_line: 0,
-                start_col: 1,
-                end_line: 0,
-                end_col: 3,
-            },
-        };
-
-        app.apply_completion(item);
-        assert_eq!(app.editor.current().text.to_string(), "aXb\n");
-    }
-
-    #[test]
-    fn project_file_cache_prevents_rewalk_until_invalidated() {
-        let tmp = unique_tmp_dir();
-        let first = tmp.join("first.txt");
-        fs::write(&first, "one").expect("write first");
-
-        let mut app = App::new().expect("app");
-        app.root_dir = tmp.clone();
-        app.project_files_cache = None;
-
-        let initial = app.project_file_paths();
-        assert_eq!(initial.len(), 1);
-
-        let second = tmp.join("second.txt");
-        fs::write(&second, "two").expect("write second");
-
-        let cached = app.project_file_paths();
-        assert_eq!(cached.len(), 1);
-
-        app.project_files_cache = None;
-        let refreshed = app.project_file_paths();
-        assert_eq!(refreshed.len(), 2);
-
-        let _ = fs::remove_dir_all(tmp);
-    }
-
-    #[test]
-    fn quit_prompts_for_each_unsaved_buffer() {
-        let mut app = App::new().expect("app");
-        let id = app.editor.alloc_id();
-        let mut b = Buffer::empty_for_path(id, PathBuf::from("two.rs"));
-        b.dirty = true;
-        let idx = app.editor.add_buffer(b);
-        app.editor.current_mut().dirty = true;
-        app.switch_current_buffer(idx, true);
-
-        app.request_quit();
-        assert!(app.running);
-        assert_eq!(
-            app.focus,
-            Focus::Minibuffer(MinibufferMode::ConfirmQuitSave)
-        );
-
-        app.resolve_quit_save_confirmation('n');
-        assert!(app.running);
-        assert_eq!(
-            app.focus,
-            Focus::Minibuffer(MinibufferMode::ConfirmQuitSave)
-        );
-
-        app.resolve_quit_save_confirmation('n');
-        assert!(!app.running);
-        assert_eq!(app.focus, Focus::Editor);
-    }
-
-    #[test]
-    fn quit_save_all_shortcut_saves_and_exits() {
-        let tmp = unique_tmp_dir();
-        let p1 = tmp.join("one.rs");
-        let p2 = tmp.join("two.rs");
-        fs::write(&p1, "").expect("write p1");
-        fs::write(&p2, "").expect("write p2");
-
-        let mut app = App::new().expect("app");
-        {
-            let b = app.editor.current_mut();
-            b.path = Some(p1.clone());
-            b.text = Rope::from_str("first\n");
-            b.dirty = true;
-        }
-        let id2 = app.editor.alloc_id();
-        let mut b2 = Buffer::empty_for_path(id2, p2.clone());
-        b2.text = Rope::from_str("second\n");
-        b2.dirty = true;
-        app.editor.add_buffer(b2);
-
-        app.request_quit();
-        app.resolve_quit_save_confirmation('a');
-
-        assert!(!app.running);
-        assert!(!app.editor.buffers.iter().any(|b| b.dirty));
-        assert_eq!(fs::read_to_string(&p1).expect("read p1"), "first\n");
-        assert_eq!(fs::read_to_string(&p2).expect("read p2"), "second\n");
-        let _ = fs::remove_dir_all(tmp);
-    }
-
-    #[test]
-    fn buffer_close_picker_closes_tagged_and_skips_dirty() {
-        let mut app = App::new().expect("app");
-
-        let id1 = app.editor.alloc_id();
-        let mut b1 = Buffer::empty_for_path(id1, PathBuf::from("one.rs"));
-        b1.dirty = false;
-        app.editor.add_buffer(b1);
-
-        let id2 = app.editor.alloc_id();
-        let mut b2 = Buffer::empty_for_path(id2, PathBuf::from("two.rs"));
-        b2.dirty = true;
-        app.editor.add_buffer(b2);
-
-        app.buffer_close_tagged.insert(id1);
-        app.buffer_close_tagged.insert(id2);
-        app.minibuffer.selected = 0;
-        app.close_tagged_or_selected_buffers();
-
-        assert!(app.editor.find_buffer_index_by_id(id1).is_none());
-        assert!(app.editor.find_buffer_index_by_id(id2).is_some());
-    }
-
-    #[test]
-    fn force_close_confirmation_closes_dirty_tagged_buffers() {
-        let mut app = App::new().expect("app");
-        let id = app.editor.alloc_id();
-        let mut b = Buffer::empty_for_path(id, PathBuf::from("dirty.rs"));
-        b.dirty = true;
-        app.editor.add_buffer(b);
-        app.open_buffer_close_picker();
-        app.buffer_close_tagged.insert(id);
-
-        app.request_force_close_tagged_buffers();
-        assert_eq!(
-            app.focus,
-            Focus::Minibuffer(MinibufferMode::ConfirmForceCloseBuffers)
-        );
-        app.resolve_force_close_confirmation(true);
-
-        assert!(app.editor.find_buffer_index_by_id(id).is_none());
-        assert_eq!(app.focus, Focus::Editor);
-    }
-
-    #[test]
-    fn split_focus_switches_current_buffer() {
-        let mut app = App::new().expect("app");
-        let id = app.editor.alloc_id();
-        let b = Buffer::empty_for_path(id, PathBuf::from("second.rs"));
-        let idx = app.editor.add_buffer(b);
-        let second_id = app.editor.buffers[idx].id;
-        app.previous_buffer_id = Some(second_id);
-
-        app.open_split(SplitOrientation::Vertical);
-        assert_eq!(app.pane_count(), 2);
-        let original_id = app.editor.current().id;
-
-        app.move_focus_between_vertical_split();
-        assert_eq!(app.editor.current().id, second_id);
-        assert_ne!(app.editor.current().id, original_id);
-    }
-
-    #[test]
-    fn split_lifecycle_keeps_focused_buffer_on_close() {
-        let mut app = App::new().expect("app");
-        let id = app.editor.alloc_id();
-        let b = Buffer::empty_for_path(id, PathBuf::from("second.rs"));
-        let idx = app.editor.add_buffer(b);
-        let second_id = app.editor.buffers[idx].id;
-        app.previous_buffer_id = Some(second_id);
-
-        app.open_split(SplitOrientation::Vertical);
-        app.move_focus_between_vertical_split();
-        let focused_id = app.editor.current().id;
-        app.handle_key(key(KeyCode::F(5), KeyModifiers::NONE));
-
-        assert_eq!(app.pane_count(), 1);
-        assert_eq!(app.active_pane(), 0);
-        assert_eq!(app.editor.current().id, focused_id);
-        assert_eq!(app.editor.current().id, second_id);
-        assert_eq!(app.split_orientation(), None);
-    }
-
-    #[test]
-    fn split_kill_buffer_remaps_panes_to_valid_buffers() {
-        let mut app = App::new().expect("app");
-        let id2 = app.editor.alloc_id();
-        let idx2 = app
-            .editor
-            .add_buffer(Buffer::empty_for_path(id2, PathBuf::from("two.rs")));
-        let two_id = app.editor.buffers[idx2].id;
-        let id3 = app.editor.alloc_id();
-        app.editor
-            .add_buffer(Buffer::empty_for_path(id3, PathBuf::from("three.rs")));
-        app.previous_buffer_id = Some(two_id);
-        app.open_split(SplitOrientation::Vertical);
-
-        app.move_focus_between_vertical_split();
-        let killed_id = app.editor.current().id;
-        app.close_buffers_by_ids(&[killed_id], true);
-
-        assert_eq!(app.pane_count(), 2);
-        let p0_idx = app.pane_buffer_index(0).expect("pane 0");
-        let p1_idx = app.pane_buffer_index(1).expect("pane 1");
-        assert_ne!(app.editor.buffers[p0_idx].id, killed_id);
-        assert_ne!(app.editor.buffers[p1_idx].id, killed_id);
-    }
-
-    #[test]
-    fn kill_buffer_picker_prompts_to_save_dirty_buffers() {
-        let mut app = App::new().expect("app");
-        let id = app.editor.alloc_id();
-        let mut b = Buffer::empty_for_path(id, PathBuf::from("dirty.rs"));
-        b.dirty = true;
-        app.editor.add_buffer(b);
-        app.open_buffer_close_picker();
-        app.buffer_close_tagged.insert(id);
-
-        app.close_tagged_or_selected_buffers();
-        assert_eq!(
-            app.focus,
-            Focus::Minibuffer(MinibufferMode::ConfirmKillBufferSave)
-        );
-    }
-
-    #[test]
-    fn kill_buffer_flow_can_cancel_after_clean_then_dirty() {
-        let mut app = App::new().expect("app");
-        let clean_id = app.editor.alloc_id();
-        let clean = Buffer::empty_for_path(clean_id, PathBuf::from("clean.rs"));
-        app.editor.add_buffer(clean);
-        let dirty_id = app.editor.alloc_id();
-        let mut dirty = Buffer::empty_for_path(dirty_id, PathBuf::from("dirty.rs"));
-        dirty.dirty = true;
-        app.editor.add_buffer(dirty);
-
-        app.open_buffer_close_picker();
-        app.buffer_close_tagged.insert(clean_id);
-        app.buffer_close_tagged.insert(dirty_id);
-        app.close_tagged_or_selected_buffers();
-
-        assert_eq!(
-            app.focus,
-            Focus::Minibuffer(MinibufferMode::ConfirmKillBufferSave)
-        );
-        app.resolve_kill_buffer_confirmation('c');
-
-        assert!(app.editor.find_buffer_index_by_id(clean_id).is_none());
-        assert!(app.editor.find_buffer_index_by_id(dirty_id).is_some());
-        assert_eq!(app.focus, Focus::Editor);
-        assert!(app.status.contains("after closing 1"));
-    }
-
-    #[test]
-    fn macro_record_and_playback_replays_edits() {
-        let mut app = App::new().expect("app");
-        app.editor.current_mut().text = Rope::from_str("");
-        app.editor.current_mut().cursor = 0;
-
-        app.handle_key(key(
-            KeyCode::Char('v'),
-            KeyModifiers::CONTROL | KeyModifiers::ALT,
-        ));
-        app.handle_key(key(KeyCode::Char('a'), KeyModifiers::NONE));
-        app.handle_key(key(
-            KeyCode::Char('v'),
-            KeyModifiers::CONTROL | KeyModifiers::ALT,
-        ));
-        app.handle_key(key(
-            KeyCode::Char('g'),
-            KeyModifiers::CONTROL | KeyModifiers::ALT,
-        ));
-
-        assert_eq!(app.editor.current().text.to_string(), "aa");
-    }
-
-    #[test]
-    fn macro_replay_applies_with_secondary_cursors() {
-        let mut app = App::new().expect("app");
-        app.editor.current_mut().text = Rope::from_str("xy\nxy\n");
-        app.editor.current_mut().set_cursors(0, vec![3]);
-
-        app.handle_key(key(
-            KeyCode::Char('v'),
-            KeyModifiers::CONTROL | KeyModifiers::ALT,
-        ));
-        app.handle_key(key(KeyCode::Char('A'), KeyModifiers::SHIFT));
-        app.handle_key(key(
-            KeyCode::Char('v'),
-            KeyModifiers::CONTROL | KeyModifiers::ALT,
-        ));
-        app.handle_key(key(
-            KeyCode::Char('g'),
-            KeyModifiers::CONTROL | KeyModifiers::ALT,
-        ));
-
-        assert_eq!(app.editor.current().text.to_string(), "AAxy\nAAxy\n");
-    }
-
-    #[test]
-    fn macro_replay_with_minibuffer_events_is_safe() {
-        let mut app = App::new().expect("app");
-        let before = app.editor.current().text.to_string();
-
-        app.handle_key(key(
-            KeyCode::Char('v'),
-            KeyModifiers::CONTROL | KeyModifiers::ALT,
-        ));
-        app.handle_key(key(KeyCode::F(4), KeyModifiers::NONE));
-        app.handle_key(key(KeyCode::Char('q'), KeyModifiers::NONE));
-        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
-        app.handle_key(key(
-            KeyCode::Char('v'),
-            KeyModifiers::CONTROL | KeyModifiers::ALT,
-        ));
-        app.handle_key(key(
-            KeyCode::Char('g'),
-            KeyModifiers::CONTROL | KeyModifiers::ALT,
-        ));
-
-        assert_eq!(app.focus, Focus::Editor);
-        assert_eq!(app.editor.current().text.to_string(), before);
-    }
-
-    #[test]
-    fn leader_split_bindings_dispatch_correctly() {
-        let mut app = App::new().expect("app");
-        let id = app.editor.alloc_id();
-        let b = Buffer::empty_for_path(id, PathBuf::from("second.rs"));
-        let idx = app.editor.add_buffer(b);
-        let second_id = app.editor.buffers[idx].id;
-        app.previous_buffer_id = Some(second_id);
-
-        app.handle_key(key(
-            KeyCode::Char('c'),
-            KeyModifiers::CONTROL | KeyModifiers::ALT,
-        ));
-        app.handle_key(key(KeyCode::Char('h'), KeyModifiers::NONE));
-        assert_eq!(app.split_orientation(), Some(SplitOrientation::Horizontal));
-
-        app.handle_key(key(
-            KeyCode::Char('c'),
-            KeyModifiers::CONTROL | KeyModifiers::ALT,
-        ));
-        app.handle_key(key(KeyCode::Char('v'), KeyModifiers::NONE));
-        assert_eq!(app.split_orientation(), Some(SplitOrientation::Vertical));
-
-        let pane_before = app.active_pane();
-        app.handle_key(key(
-            KeyCode::Char('c'),
-            KeyModifiers::CONTROL | KeyModifiers::ALT,
-        ));
-        app.handle_key(key(KeyCode::Left, KeyModifiers::NONE));
-        assert_ne!(app.active_pane(), pane_before);
-    }
-
-    #[test]
-    fn opening_command_prompt_preserves_selection() {
-        let mut app = App::new().expect("app");
-        app.editor.current_mut().text = Rope::from_str("alpha beta");
-        app.editor.current_mut().set_primary_selection(0, 5);
-
-        app.handle_key(key(KeyCode::F(4), KeyModifiers::NONE));
-
-        assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::Command));
-        assert_eq!(app.editor.current().primary_selection_range(), Some((0, 5)));
-    }
-
-    #[test]
-    fn leader_regex_multi_cursor_uses_active_selection() {
-        let mut app = App::new().expect("app");
-        app.editor.current_mut().text = Rope::from_str("foo bar foo");
-        app.editor.current_mut().set_primary_selection(0, 11);
-
-        app.handle_key(key(
-            KeyCode::Char('c'),
-            KeyModifiers::CONTROL | KeyModifiers::ALT,
-        ));
-        app.handle_key(key(KeyCode::Char('s'), KeyModifiers::NONE));
-        app.handle_key(key(KeyCode::Char('f'), KeyModifiers::NONE));
-        app.handle_key(key(KeyCode::Char('o'), KeyModifiers::NONE));
-        app.handle_key(key(KeyCode::Char('o'), KeyModifiers::NONE));
-        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
-
-        assert_eq!(app.focus, Focus::Editor);
-        assert_eq!(app.editor.current().cursor, 0);
-        assert_eq!(app.editor.current().secondary_cursors(), &[8]);
-        assert_eq!(app.status, "Added 2 cursors from regex");
-    }
-
-    #[test]
-    fn leader_shift_s_adds_cursor_for_each_selected_line() {
-        let mut app = App::new().expect("app");
-        app.editor.current_mut().text = Rope::from_str("aa\nbb\ncc");
-        app.editor.current_mut().set_primary_selection(0, 8);
-
-        app.handle_key(key(
-            KeyCode::Char('c'),
-            KeyModifiers::CONTROL | KeyModifiers::ALT,
-        ));
-        app.handle_key(key(KeyCode::Char('S'), KeyModifiers::SHIFT));
-
-        let mut lines = vec![
-            app.editor
-                .current()
-                .line_col_for_cursor(app.editor.current().cursor)
-                .0,
-        ];
-        lines.extend(
-            app.editor
-                .current()
-                .secondary_cursors()
-                .iter()
-                .map(|&cursor| app.editor.current().line_col_for_cursor(cursor).0),
-        );
-        lines.sort_unstable();
-        assert_eq!(lines, vec![0, 1, 2]);
-        assert_eq!(app.status, "Added 3 cursors from selection lines");
-    }
-
-    #[test]
-    fn ctrl_alt_n_triggers_expand_region() {
-        let mut app = App::new().expect("app");
-        app.editor.current_mut().text = Rope::from_str("hello world");
-        app.editor.current_mut().cursor = 1;
-
-        app.handle_key(key(
-            KeyCode::Char('n'),
-            KeyModifiers::CONTROL | KeyModifiers::ALT,
-        ));
-
-        assert!(app.editor.current().primary_selection_range().is_some());
-    }
-}
+mod tests;

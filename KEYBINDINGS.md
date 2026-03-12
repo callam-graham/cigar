@@ -7,8 +7,15 @@
 - `Ctrl+Z`: Undo
 - `Ctrl+Shift+Z`: Redo
 - `Alt+X` or `F4`: Open command minibuffer
+- `Ctrl+Alt+D`: Open dired in the current working directory
 - `F5`: Close split and keep the focused pane
 - `F8`: Kill-buffer picker (tag buffers, then close with save prompts for unsaved)
+- `M-x dired`: Open dired command (same behavior as `Ctrl+Alt+D`)
+
+## Major Modes
+- `Text` mode: Existing editing keybindings and text operations
+- `Dired` mode: Directory browser as a normal text buffer
+- Universal bindings in all major modes: `F1`, `F2`, `F3`, `F4`, `F5`, plus consult flows (`consult-buffer`, `consult-find`, `consult-ripgrep`, `consult-line`, `consult-mark`)
 
 ## Navigation and Selection
 - `Left` / `Right` / `Up` / `Down`: Move cursor
@@ -17,6 +24,33 @@
 - `Home` / `End`: Move to line start/end
 - `PageUp` / `PageDown`: Move by half page
 - `F3`: Center screen on current cursor line
+
+## Dired Mode
+- `Left`: Move to parent directory
+- `Right` or `Enter`: Open selected file, or enter selected directory
+- `Up` / `Down` / `PageUp` / `PageDown`: Move between dired rows
+- `Space`: Toggle mark on selected entry
+- `c`: Copy selected filename(s) to clipboard text
+- `Shift+C`: Copy selected full path(s) to clipboard text
+- `.`: Toggle hidden dotfiles visibility
+- `t`: Toggle details columns (size + last modified date)
+- `Ctrl+C`: Stage marked entries (or current entry) for copy
+- `Ctrl+X`: Stage marked entries (or current entry) for move
+- `Ctrl+V`: Paste staged entries into current dired directory
+- `Shift+D`: Delete marked entries (or current entry) recursively
+- `g`: Dired goto leader popup
+  - `g .`: `~/.dotfiles`
+  - `g p`: `~/Projects`
+  - `g d`: `~/Documents`
+  - `g o`: `~/Obsidian`
+  - `g h`: `~`
+  - `g s`: `/mnt/ssd1`
+  - `g n`: `/mnt/data`
+  - `g Shift+D`: `~/Downloads`
+  - `g c`: `~/Projects/cigar`
+  - `g t`: `/Projects/project`
+- Only one dired buffer is kept open at a time (opening another reuses it)
+- `consult-ripgrep` / `consult-find` run relative to the current dired directory
 
 ## Jump / Avy-style
 - `F2` or `Alt+;`: Jump-to-char flow
@@ -31,7 +65,7 @@
 
 ## Marks and Multi-cursor
 - `Ctrl+Space`: Push mark
-- `Ctrl+Alt+D`: Mark picker
+- `Ctrl+Alt+M`: Mark picker
 - `Alt+Up` / `Alt+Down`: Add cursor above / below (repeat to keep extending)
 - `Ctrl+Alt+L`: Clear secondary cursors
 - `Ctrl+Alt+N`: Expand region

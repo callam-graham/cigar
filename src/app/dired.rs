@@ -1,0 +1,714 @@
+use std::collections::HashSet;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use anyhow::Result;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ropey::Rope;
+
+use super::*;
+use crate::editor::{Buffer, DiredEntry, DiredState, MajorMode};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingInput {
+    None,
+    Leader,
+    DiredGoto,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiredStyleKey {
+    Directory,
+    Rust,
+    Python,
+    Markdown,
+    JsTs,
+    Data,
+    Markup,
+    Default,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiredRow {
+    pub mark: char,
+    pub icon: &'static str,
+    pub name: String,
+    pub details: Option<String>,
+    pub style_key: DiredStyleKey,
+}
+
+pub trait FileSystem {
+    fn read_dired_entries(&self, cwd: &Path, show_dotfiles: bool) -> io::Result<Vec<DiredEntry>>;
+    fn copy_path_recursive(&self, source: &Path, destination: &Path) -> io::Result<()>;
+    fn remove_path_recursive(&self, path: &Path) -> io::Result<()>;
+    fn move_path(&self, source: &Path, destination: &Path) -> io::Result<()>;
+    fn path_exists(&self, path: &Path) -> bool;
+}
+
+#[derive(Default)]
+pub struct RealFileSystem;
+
+impl FileSystem for RealFileSystem {
+    fn read_dired_entries(&self, cwd: &Path, show_dotfiles: bool) -> io::Result<Vec<DiredEntry>> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(cwd)? {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !show_dotfiles && name.starts_with('.') {
+                continue;
+            }
+            let is_dir = path.is_dir();
+            let metadata = entry.metadata().ok();
+            let size_bytes = metadata
+                .as_ref()
+                .map(|m| if m.is_file() { m.len() } else { 0 })
+                .unwrap_or(0);
+            let modified_unix_secs = metadata
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs());
+            let extension = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(|s| s.to_ascii_lowercase());
+            out.push(DiredEntry {
+                path,
+                name,
+                is_dir,
+                marked: false,
+                extension,
+                size_bytes,
+                modified_unix_secs,
+            });
+        }
+        out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+        Ok(out)
+    }
+
+    fn copy_path_recursive(&self, source: &Path, destination: &Path) -> io::Result<()> {
+        if source.is_dir() {
+            fs::create_dir_all(destination)?;
+            for entry in fs::read_dir(source)? {
+                let entry = entry?;
+                let src = entry.path();
+                let dst = destination.join(entry.file_name());
+                self.copy_path_recursive(&src, &dst)?;
+            }
+            Ok(())
+        } else {
+            if let Some(parent) = destination.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(source, destination)?;
+            Ok(())
+        }
+    }
+
+    fn remove_path_recursive(&self, path: &Path) -> io::Result<()> {
+        if path.is_dir() {
+            fs::remove_dir_all(path)
+        } else {
+            fs::remove_file(path)
+        }
+    }
+
+    fn move_path(&self, source: &Path, destination: &Path) -> io::Result<()> {
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        match fs::rename(source, destination) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                self.copy_path_recursive(source, destination)?;
+                self.remove_path_recursive(source)
+            }
+        }
+    }
+
+    fn path_exists(&self, path: &Path) -> bool {
+        path.exists()
+    }
+}
+
+pub fn build_rows(entries: &[DiredEntry], show_details: bool) -> Vec<DiredRow> {
+    let name_width = entries
+        .iter()
+        .map(|entry| {
+            let base = entry.name.chars().count();
+            if entry.is_dir { base + 1 } else { base }
+        })
+        .max()
+        .unwrap_or(0);
+
+    entries
+        .iter()
+        .map(|entry| {
+            let mark = if entry.marked { '*' } else { ' ' };
+            let icon = if entry.is_dir { "📁" } else { "📄" };
+            let mut name = entry.name.clone();
+            if entry.is_dir {
+                name.push('/');
+            }
+            let details = if show_details {
+                let name_len = name.chars().count();
+                let pad = " ".repeat(name_width.saturating_sub(name_len) + 2);
+                let size = format_size(entry.size_bytes);
+                let modified = entry
+                    .modified_unix_secs
+                    .map(format_unix_date)
+                    .unwrap_or_else(|| "-".to_string());
+                Some(format!("{pad}{size:>8}  {modified}"))
+            } else {
+                None
+            };
+            DiredRow {
+                mark,
+                icon,
+                name,
+                details,
+                style_key: style_key_for_entry(entry),
+            }
+        })
+        .collect()
+}
+
+pub fn render_text(rows: &[DiredRow]) -> String {
+    if rows.is_empty() {
+        return "(empty)".to_string();
+    }
+    rows.iter()
+        .map(|row| {
+            if let Some(details) = &row.details {
+                format!("{} {} {}{}", row.mark, row.icon, row.name, details)
+            } else {
+                format!("{} {} {}", row.mark, row.icon, row.name)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn style_key_for_entry(entry: &DiredEntry) -> DiredStyleKey {
+    if entry.is_dir {
+        return DiredStyleKey::Directory;
+    }
+    match entry.extension.as_deref() {
+        Some("rs") => DiredStyleKey::Rust,
+        Some("py") => DiredStyleKey::Python,
+        Some("md") | Some("markdown") => DiredStyleKey::Markdown,
+        Some("js") | Some("jsx") | Some("ts") | Some("tsx") => DiredStyleKey::JsTs,
+        Some("json") | Some("toml") | Some("yaml") | Some("yml") => DiredStyleKey::Data,
+        Some("html") | Some("xml") => DiredStyleKey::Markup,
+        _ => DiredStyleKey::Default,
+    }
+}
+
+pub fn validate_transfer(source: &Path, destination: &Path) -> bool {
+    source.exists() && source != destination && !destination.exists()
+}
+
+pub fn goto_destination_from_key(key: KeyEvent) -> Option<Option<PathBuf>> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    match (key.code, key.modifiers) {
+        (KeyCode::Char('.'), _) => Some(home.map(|p| p.join(".dotfiles"))),
+        (KeyCode::Char('p'), _) => Some(home.map(|p| p.join("Projects"))),
+        (KeyCode::Char('d'), _) => Some(home.map(|p| p.join("Documents"))),
+        (KeyCode::Char('o'), _) => Some(home.map(|p| p.join("Obsidian"))),
+        (KeyCode::Char('h'), _) => Some(home),
+        (KeyCode::Char('s'), _) => Some(Some(PathBuf::from("/mnt/ssd1"))),
+        (KeyCode::Char('n'), _) => Some(Some(PathBuf::from("/mnt/data"))),
+        (KeyCode::Char(ch), m)
+            if m.contains(KeyModifiers::SHIFT) && ch.eq_ignore_ascii_case(&'d') =>
+        {
+            Some(home.map(|p| p.join("Downloads")))
+        }
+        (KeyCode::Char('c'), _) => Some(home.map(|p| p.join("Projects/cigar"))),
+        (KeyCode::Char('t'), _) => Some(Some(PathBuf::from("/Projects/project"))),
+        _ => None,
+    }
+}
+
+pub fn format_size(size: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = KB * 1024;
+    const GB: u64 = MB * 1024;
+    if size >= GB {
+        format!("{:.1}G", size as f64 / GB as f64)
+    } else if size >= MB {
+        format!("{:.1}M", size as f64 / MB as f64)
+    } else if size >= KB {
+        format!("{:.1}K", size as f64 / KB as f64)
+    } else {
+        format!("{size}B")
+    }
+}
+
+pub fn format_unix_date(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+impl App {
+    pub fn dired_show_details(&self) -> bool {
+        self.dired_show_details
+    }
+
+    pub(super) fn open_dired(&mut self, dir: impl AsRef<Path>, focus_editor: bool) -> Result<()> {
+        let cwd = normalize_path(dir.as_ref(), &self.root_dir);
+        let dired_ids = self
+            .editor
+            .buffers
+            .iter()
+            .filter(|buffer| matches!(buffer.major_mode, MajorMode::Dired(_)))
+            .map(|buffer| buffer.id)
+            .collect::<Vec<_>>();
+
+        if let Some(primary_id) = dired_ids.first().copied() {
+            if let Some(idx) = self.editor.find_buffer_index_by_id(primary_id) {
+                self.switch_current_buffer(idx, true);
+            }
+            for id in dired_ids.into_iter().skip(1) {
+                let _ = self.editor.remove_buffer_by_id(id);
+            }
+            self.normalize_panes_after_buffer_change();
+            self.replace_current_with_dired(cwd.clone())?;
+            self.set_active_viewport_top(0);
+            self.clear_selection();
+            if focus_editor {
+                self.focus = Focus::Editor;
+            }
+            self.status = format!("Dired {}", cwd.display());
+            return Ok(());
+        }
+
+        let id = self.editor.alloc_id();
+        let buffer = self.build_dired_buffer(id, cwd.clone())?;
+        let idx = self.editor.add_buffer(buffer);
+        self.switch_current_buffer(idx, true);
+        self.set_active_viewport_top(0);
+        self.clear_selection();
+        if focus_editor {
+            self.focus = Focus::Editor;
+        }
+        self.status = format!("Dired {}", cwd.display());
+        Ok(())
+    }
+
+    fn build_dired_buffer(&self, id: usize, cwd: PathBuf) -> Result<Buffer> {
+        let entries = self.read_dired_entries(&cwd)?;
+        let text = self.render_dired_text(&entries);
+        Ok(Buffer::dired(id, cwd, entries, text))
+    }
+
+    fn read_dired_entries(&self, cwd: &Path) -> Result<Vec<DiredEntry>> {
+        Ok(self.fs.read_dired_entries(cwd, self.dired_show_dotfiles)?)
+    }
+
+    pub(super) fn render_dired_text(&self, entries: &[DiredEntry]) -> String {
+        let rows = build_rows(entries, self.dired_show_details);
+        render_text(&rows)
+    }
+
+    fn dired_entry_row_for_index(index: usize) -> usize {
+        index
+    }
+
+    fn dired_entry_index_from_row(row: usize) -> Option<usize> {
+        Some(row)
+    }
+
+    fn replace_current_with_dired(&mut self, cwd: PathBuf) -> Result<()> {
+        let entries = self.read_dired_entries(&cwd)?;
+        let text = self.render_dired_text(&entries);
+        let buffer = self.editor.current_mut();
+        buffer.name = format!("*dired:{}*", cwd.display());
+        buffer.path = Some(cwd.clone());
+        buffer.major_mode = MajorMode::Dired(DiredState { cwd, entries });
+        buffer.text = Rope::from_str(&text);
+        buffer.cursor = 0;
+        buffer.clear_selection();
+        buffer.clear_secondary_cursors();
+        buffer.dirty = false;
+        buffer.text_revision = buffer.text_revision.saturating_add(1);
+        Ok(())
+    }
+
+    pub(super) fn current_dired_state(&self) -> Option<&DiredState> {
+        match &self.editor.current().major_mode {
+            MajorMode::Dired(state) => Some(state),
+            MajorMode::Text => None,
+        }
+    }
+
+    fn current_dired_state_mut(&mut self) -> Option<&mut DiredState> {
+        match &mut self.editor.current_mut().major_mode {
+            MajorMode::Dired(state) => Some(state),
+            MajorMode::Text => None,
+        }
+    }
+
+    pub(super) fn active_working_dir(&self) -> PathBuf {
+        if let Some(state) = self.current_dired_state() {
+            state.cwd.clone()
+        } else {
+            self.root_dir.clone()
+        }
+    }
+
+    pub(super) fn dired_command_dir(&self) -> PathBuf {
+        if let Some(state) = self.current_dired_state() {
+            return state.cwd.clone();
+        }
+
+        let buffer = self.editor.current();
+        if matches!(buffer.major_mode, MajorMode::Text)
+            && let Some(path) = buffer.path.as_ref()
+            && let Some(parent) = path.parent()
+        {
+            return parent.to_path_buf();
+        }
+
+        self.root_dir.clone()
+    }
+
+    fn current_dired_entry_index(&self) -> Option<usize> {
+        let row = self.editor.current().line_col().0;
+        let index = Self::dired_entry_index_from_row(row)?;
+        let state = self.current_dired_state()?;
+        if index < state.entries.len() {
+            Some(index)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn refresh_current_dired_buffer(&mut self) -> Result<()> {
+        let Some(state) = self.current_dired_state() else {
+            return Ok(());
+        };
+        let cwd = state.cwd.clone();
+        let selected = self
+            .current_dired_entry_index()
+            .and_then(|idx| state.entries.get(idx).map(|entry| entry.path.clone()));
+        let marks = state
+            .entries
+            .iter()
+            .filter(|entry| entry.marked)
+            .map(|entry| entry.path.clone())
+            .collect::<HashSet<_>>();
+
+        let mut entries = self.read_dired_entries(&cwd)?;
+        for entry in &mut entries {
+            entry.marked = marks.contains(&entry.path);
+        }
+        let selected_idx = selected
+            .as_ref()
+            .and_then(|path| entries.iter().position(|entry| &entry.path == path))
+            .unwrap_or(0);
+        let row = Self::dired_entry_row_for_index(selected_idx);
+
+        let text = self.render_dired_text(&entries);
+        let buffer = self.editor.current_mut();
+        if let MajorMode::Dired(state) = &mut buffer.major_mode {
+            state.entries = entries;
+            state.cwd = cwd.clone();
+        }
+        buffer.name = format!("*dired:{}*", cwd.display());
+        buffer.path = Some(cwd);
+        buffer.text = Rope::from_str(&text);
+        let row = row.min(buffer.text.len_lines().saturating_sub(1));
+        buffer.cursor = buffer.text.line_to_char(row);
+        buffer.clear_selection();
+        buffer.clear_secondary_cursors();
+        buffer.dirty = false;
+        buffer.text_revision = buffer.text_revision.saturating_add(1);
+        self.ensure_cursor_visible();
+        Ok(())
+    }
+
+    pub(super) fn dired_toggle_mark(&mut self) {
+        let Some(index) = self.current_dired_entry_index() else {
+            self.status = "No dired entry selected".to_string();
+            return;
+        };
+        let marked = if let Some(state) = self.current_dired_state_mut() {
+            if let Some(entry) = state.entries.get_mut(index) {
+                entry.marked = !entry.marked;
+                entry.marked
+            } else {
+                self.status = "No dired entry selected".to_string();
+                return;
+            }
+        } else {
+            return;
+        };
+        if self.refresh_current_dired_buffer().is_err() {
+            self.status = "Failed to refresh dired buffer".to_string();
+            return;
+        }
+        self.status = if marked {
+            "Marked entry".to_string()
+        } else {
+            "Unmarked entry".to_string()
+        };
+    }
+
+    pub(super) fn dired_toggle_dotfiles(&mut self) {
+        self.dired_show_dotfiles = !self.dired_show_dotfiles;
+        let _ = self.refresh_current_dired_buffer();
+        self.status = if self.dired_show_dotfiles {
+            "Dired: showing dotfiles".to_string()
+        } else {
+            "Dired: hiding dotfiles".to_string()
+        };
+    }
+
+    pub(super) fn dired_toggle_details(&mut self) {
+        self.dired_show_details = !self.dired_show_details;
+        let _ = self.refresh_current_dired_buffer();
+        self.status = if self.dired_show_details {
+            "Dired: details on".to_string()
+        } else {
+            "Dired: details off".to_string()
+        };
+    }
+
+    pub(super) fn dired_move_to_parent(&mut self) {
+        let Some(state) = self.current_dired_state() else {
+            return;
+        };
+        let Some(parent) = state.cwd.parent() else {
+            self.status = "Already at filesystem root".to_string();
+            return;
+        };
+        let _ = self.open_dired(parent.to_path_buf(), true);
+    }
+
+    pub(super) fn dired_open_current_entry(&mut self) {
+        let Some(index) = self.current_dired_entry_index() else {
+            self.status = "No dired entry selected".to_string();
+            return;
+        };
+        let Some(state) = self.current_dired_state() else {
+            return;
+        };
+        let Some(entry) = state.entries.get(index) else {
+            self.status = "No dired entry selected".to_string();
+            return;
+        };
+        let _ = self.open_path(entry.path.clone());
+    }
+
+    fn dired_selected_paths(&self) -> Vec<PathBuf> {
+        let Some(state) = self.current_dired_state() else {
+            return Vec::new();
+        };
+        let mut paths = state
+            .entries
+            .iter()
+            .filter(|entry| entry.marked)
+            .map(|entry| entry.path.clone())
+            .collect::<Vec<_>>();
+        if paths.is_empty()
+            && let Some(index) = self.current_dired_entry_index()
+            && let Some(entry) = state.entries.get(index)
+        {
+            paths.push(entry.path.clone());
+        }
+        paths
+    }
+
+    pub(super) fn dired_copy_names_to_clipboard(&mut self, full_path: bool) {
+        let paths = self.dired_selected_paths();
+        if paths.is_empty() {
+            self.status = "No dired entry selected".to_string();
+            return;
+        }
+        let copied = if full_path {
+            paths
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+        } else {
+            paths
+                .iter()
+                .map(|path| {
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().to_string())
+                        .unwrap_or_else(|| path.display().to_string())
+                })
+                .collect::<Vec<_>>()
+        };
+        self.clipboard.text.text = copied.join("\n");
+        self.status = if full_path {
+            format!("Copied {} full path(s)", copied.len())
+        } else {
+            format!("Copied {} file name(s)", copied.len())
+        };
+    }
+
+    pub(super) fn start_dired_goto_leader(&mut self) {
+        self.pending_input = PendingInput::DiredGoto;
+        self.status_info("Dired goto: press target key");
+    }
+
+    pub(super) fn dired_goto_from_leader_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Esc {
+            self.status_warn("Dired goto cancelled");
+            return;
+        }
+
+        let Some(target) = goto_destination_from_key(key) else {
+            self.status_warn("Unknown dired goto key");
+            return;
+        };
+        let Some(target) = target else {
+            self.status_error("HOME is not set");
+            return;
+        };
+        if !self.fs.path_exists(&target) {
+            self.status_warn(format!("Path does not exist: {}", target.display()));
+            return;
+        }
+        let _ = self.open_dired(target, true);
+    }
+
+    pub(super) fn dired_copy_entries(&mut self) {
+        let paths = self.dired_selected_paths();
+        if paths.is_empty() {
+            self.status = "No entries selected to copy".to_string();
+            return;
+        }
+        let count = paths.len();
+        self.clipboard.files.paths = paths;
+        self.clipboard.files.mode = Some(FileClipboardMode::Copy);
+        self.status = format!("Staged {count} entries for copy");
+    }
+
+    pub(super) fn dired_cut_entries(&mut self) {
+        let paths = self.dired_selected_paths();
+        if paths.is_empty() {
+            self.status = "No entries selected to cut".to_string();
+            return;
+        }
+        let count = paths.len();
+        self.clipboard.files.paths = paths;
+        self.clipboard.files.mode = Some(FileClipboardMode::Cut);
+        self.status = format!("Staged {count} entries for move");
+    }
+
+    pub(super) fn dired_paste_entries(&mut self) {
+        let Some(mode) = self.clipboard.files.mode else {
+            self.status = "No staged file entries".to_string();
+            return;
+        };
+        if self.clipboard.files.paths.is_empty() {
+            self.status = "No staged file entries".to_string();
+            return;
+        }
+        let Some(target_dir) = self.current_dired_state().map(|state| state.cwd.clone()) else {
+            return;
+        };
+
+        let mut ok = 0usize;
+        let mut skipped = 0usize;
+        for source in self.clipboard.files.paths.clone() {
+            let Some(name) = source.file_name() else {
+                skipped += 1;
+                continue;
+            };
+            let destination = target_dir.join(name);
+            if !validate_transfer(&source, &destination) {
+                skipped += 1;
+                continue;
+            }
+            let result = match mode {
+                FileClipboardMode::Copy => self.fs.copy_path_recursive(&source, &destination),
+                FileClipboardMode::Cut => self.fs.move_path(&source, &destination),
+            };
+            if result.is_ok() {
+                ok += 1;
+            } else {
+                skipped += 1;
+            }
+        }
+        if matches!(mode, FileClipboardMode::Cut) {
+            self.clipboard.files.paths.clear();
+            self.clipboard.files.mode = None;
+        }
+        let _ = self.refresh_current_dired_buffer();
+        self.status = match mode {
+            FileClipboardMode::Copy => format!("Copied {ok} entries ({skipped} skipped)"),
+            FileClipboardMode::Cut => format!("Moved {ok} entries ({skipped} skipped)"),
+        };
+    }
+
+    pub(super) fn dired_delete_entries(&mut self) {
+        let paths = self.dired_selected_paths();
+        if paths.is_empty() {
+            self.status = "No entries selected to delete".to_string();
+            return;
+        }
+        let mut deleted = 0usize;
+        let mut failed = 0usize;
+        for path in paths {
+            if self.fs.remove_path_recursive(&path).is_ok() {
+                deleted += 1;
+            } else {
+                failed += 1;
+            }
+        }
+        let _ = self.refresh_current_dired_buffer();
+        self.status = format!("Deleted {deleted} entries ({failed} failed)");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyEvent;
+
+    #[test]
+    fn row_builder_and_renderer_include_details() {
+        let rows = build_rows(
+            &[DiredEntry {
+                path: PathBuf::from("/tmp/a.rs"),
+                name: "a.rs".to_string(),
+                is_dir: false,
+                marked: true,
+                extension: Some("rs".to_string()),
+                size_bytes: 42,
+                modified_unix_secs: Some(1_704_067_200),
+            }],
+            true,
+        );
+        let rendered = render_text(&rows);
+        assert!(rendered.contains("* 📄 a.rs"));
+        assert!(rendered.contains("2024-01-01"));
+    }
+
+    #[test]
+    fn goto_destination_mapping_resolves_known_keys() {
+        let event = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE);
+        let target = goto_destination_from_key(event)
+            .expect("known key")
+            .expect("fixed path");
+        assert_eq!(target, PathBuf::from("/mnt/ssd1"));
+    }
+}

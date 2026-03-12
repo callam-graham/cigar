@@ -6,8 +6,9 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::app::dired::{self, DiredStyleKey};
 use crate::app::{App, Focus, MinibufferMode, SplitOrientation};
-use crate::editor::Buffer;
+use crate::editor::{Buffer, DiredEntry, MajorMode};
 
 const TAB_WIDTH: usize = 4;
 
@@ -94,7 +95,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         let Some(buffer_idx) = app.pane_buffer_index(pane_idx) else {
             continue;
         };
-        let (total_lines, cursor_line, cursor_col, extension) = {
+        let (total_lines, cursor_line, cursor_col, extension, is_dired) = {
             let buffer = &app.editor.buffers[buffer_idx];
             let (line, col) = buffer.line_col();
             (
@@ -107,49 +108,37 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                     .and_then(|path| path.extension())
                     .and_then(|ext| ext.to_str())
                     .map(ToString::to_string),
+                matches!(buffer.major_mode, MajorMode::Dired(_)),
             )
         };
         let viewport_top = app.pane_viewport_top(pane_idx);
         if pane_idx == active_pane {
             app.update_viewport_rows(content_area.height as usize);
         }
-        let gutter_width = total_lines.to_string().len().max(2) as u16 + 1;
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Length(gutter_width), Constraint::Min(1)])
-            .split(content_area);
+        let cols = if is_dired {
+            vec![content_area, content_area]
+        } else {
+            let gutter_width = total_lines.to_string().len().max(2) as u16 + 1;
+            Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Length(gutter_width), Constraint::Min(1)])
+                .split(content_area)
+                .to_vec()
+        };
         let highlighted = {
             let buffer = &app.editor.buffers[buffer_idx];
-            app.syntax.highlight_buffer(buffer, extension.as_deref())
+            match &buffer.major_mode {
+                MajorMode::Dired(state) => dired_text(app, &state.entries, cursor_line),
+                MajorMode::Text => app.syntax.highlight_buffer(buffer, extension.as_deref()),
+            }
         };
 
-        let mut gutter_lines = Vec::new();
         let mut text_lines = Vec::new();
         for visual_row in 0..(content_area.height as usize) {
             let line_idx = viewport_top + visual_row;
             if line_idx >= total_lines {
                 break;
             }
-            let rel = if line_idx == cursor_line {
-                0
-            } else {
-                cursor_line.abs_diff(line_idx)
-            };
-            let gutter_style = if line_idx == cursor_line {
-                Style::default()
-                    .fg(app.theme.ui.gutter_current)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(app.theme.ui.gutter_other)
-            };
-            gutter_lines.push(Line::from(Span::styled(
-                format!(
-                    "{:>width$}",
-                    rel,
-                    width = (gutter_width as usize).saturating_sub(1)
-                ),
-                gutter_style,
-            )));
             if let Some(line) = highlighted.lines.get(line_idx) {
                 text_lines.push(line.clone());
             } else {
@@ -157,7 +146,37 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             }
         }
 
-        frame.render_widget(Paragraph::new(Text::from(gutter_lines)), cols[0]);
+        if !is_dired {
+            let gutter_width = total_lines.to_string().len().max(2) as u16 + 1;
+            let mut gutter_lines = Vec::new();
+            for visual_row in 0..(content_area.height as usize) {
+                let line_idx = viewport_top + visual_row;
+                if line_idx >= total_lines {
+                    break;
+                }
+                let rel = if line_idx == cursor_line {
+                    0
+                } else {
+                    cursor_line.abs_diff(line_idx)
+                };
+                let gutter_style = if line_idx == cursor_line {
+                    Style::default()
+                        .fg(app.theme.ui.gutter_current)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(app.theme.ui.gutter_other)
+                };
+                gutter_lines.push(Line::from(Span::styled(
+                    format!(
+                        "{:>width$}",
+                        rel,
+                        width = (gutter_width as usize).saturating_sub(1)
+                    ),
+                    gutter_style,
+                )));
+            }
+            frame.render_widget(Paragraph::new(Text::from(gutter_lines)), cols[0]);
+        }
         frame.render_widget(Paragraph::new(Text::from(text_lines)), cols[1]);
         {
             let buffer = &app.editor.buffers[buffer_idx];
@@ -364,6 +383,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if app.is_leader_pending() {
         draw_leader_popup(frame, app);
     }
+    if app.is_dired_goto_pending() {
+        draw_dired_goto_popup(frame, app);
+    }
 
     match app.focus {
         Focus::Editor => {
@@ -392,6 +414,65 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             }
         }
     }
+}
+
+fn dired_text(app: &App, entries: &[DiredEntry], cursor_line: usize) -> Text<'static> {
+    let rows = dired::build_rows(entries, app.dired_show_details());
+    if rows.is_empty() {
+        return Text::from(Line::from(Span::styled(
+            "(empty)",
+            Style::default().fg(app.theme.ui.gutter_other),
+        )));
+    }
+
+    let lines = rows
+        .into_iter()
+        .enumerate()
+        .map(|(idx, row)| {
+            let name_style = dired_name_style(app, row.style_key);
+            let cursor_marker = if idx == cursor_line { ">" } else { " " };
+            let cursor_style = if idx == cursor_line {
+                Style::default().fg(app.theme.ui.gutter_current)
+            } else {
+                Style::default().fg(app.theme.ui.gutter_other)
+            };
+            let mut spans = vec![
+                Span::styled(cursor_marker.to_string(), cursor_style),
+                Span::raw(" "),
+                Span::styled(
+                    row.mark.to_string(),
+                    Style::default().fg(app.theme.ui.gutter_other),
+                ),
+                Span::raw(" "),
+                Span::styled(row.icon.to_string(), name_style),
+                Span::raw(" "),
+                Span::styled(row.name, name_style),
+            ];
+            if let Some(details) = row.details {
+                spans.push(Span::styled(
+                    details,
+                    Style::default().fg(app.theme.ui.minibuffer_annotation),
+                ));
+            }
+            Line::from(spans)
+        })
+        .collect::<Vec<_>>();
+
+    Text::from(lines)
+}
+
+fn dired_name_style(app: &App, style_key: DiredStyleKey) -> Style {
+    let color = match style_key {
+        DiredStyleKey::Directory => app.theme.syntax.tag,
+        DiredStyleKey::Rust => app.theme.syntax.keyword,
+        DiredStyleKey::Python => app.theme.syntax.function,
+        DiredStyleKey::Markdown => app.theme.syntax.markup,
+        DiredStyleKey::JsTs => app.theme.syntax.number,
+        DiredStyleKey::Data => app.theme.syntax.constant,
+        DiredStyleKey::Markup => app.theme.syntax.tag,
+        DiredStyleKey::Default => app.theme.syntax.variable,
+    };
+    Style::default().fg(color)
 }
 
 fn draw_leader_popup(frame: &mut Frame, app: &App) {
@@ -428,6 +509,55 @@ fn draw_leader_popup(frame: &mut Frame, app: &App) {
         "C-z          definition",
         "PgUp / PgDn  top / end",
         "Esc          cancel",
+    ];
+    let items = entries
+        .iter()
+        .take(inner.height as usize)
+        .map(|line| {
+            ListItem::new(Span::styled(
+                *line,
+                Style::default().fg(app.theme.ui.gutter_current),
+            ))
+        })
+        .collect::<Vec<_>>();
+    frame.render_widget(List::new(items), inner);
+}
+
+fn draw_dired_goto_popup(frame: &mut Frame, app: &App) {
+    let width = 36u16.min(frame.area().width.saturating_sub(2));
+    let height = 14u16.min(frame.area().height.saturating_sub(2));
+    let area = Rect {
+        x: frame
+            .area()
+            .x
+            .saturating_add(frame.area().width.saturating_sub(width + 1)),
+        y: frame
+            .area()
+            .y
+            .saturating_add(frame.area().height.saturating_sub(height + 4)),
+        width,
+        height,
+    };
+    frame.render_widget(Clear, area);
+    let block = Block::default()
+        .title("Dired Goto")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(app.theme.ui.gutter_other));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let entries = [
+        ".   ~/.dotfiles",
+        "p   ~/Projects",
+        "d   ~/Documents",
+        "o   ~/Obsidian",
+        "h   ~",
+        "s   /mnt/ssd1",
+        "n   /mnt/data",
+        "D   ~/Downloads",
+        "c   ~/Projects/cigar",
+        "t   /Projects/project",
+        "Esc cancel",
     ];
     let items = entries
         .iter()

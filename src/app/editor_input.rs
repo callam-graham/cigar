@@ -1,6 +1,11 @@
 use super::*;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+mod dired_mode;
+mod minibuffer_mode;
+mod text_mode;
+mod universal_mode;
+
 #[derive(Clone, Copy, Debug)]
 enum EditorAction {
     RequestQuit,
@@ -27,6 +32,7 @@ enum EditorAction {
     OpenMoveToCharBackwardPrompt,
     OpenMoveToCharForwardPrompt,
     OpenMarkPicker,
+    OpenDired,
     PushMark,
     ClearSecondaryCursors,
     AddCursorAbove,
@@ -43,6 +49,18 @@ enum EditorAction {
     InsertNewline,
     InsertChar(char),
     InsertPairedDelimiter { opening: char, closing: char },
+    DiredMoveParent,
+    DiredOpenEntry,
+    DiredToggleMark,
+    DiredToggleDotfiles,
+    DiredToggleDetails,
+    DiredCopyNames,
+    DiredCopyPaths,
+    DiredGotoLeader,
+    DiredCopyEntries,
+    DiredCutEntries,
+    DiredPasteEntries,
+    DiredDeleteEntries,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -76,8 +94,13 @@ impl App {
     }
 
     fn handle_editor_key(&mut self, key: KeyEvent) {
-        if self.leader_pending {
-            self.leader_pending = false;
+        if matches!(self.pending_input, PendingInput::DiredGoto) {
+            self.pending_input = PendingInput::None;
+            self.dired_goto_from_leader_key(key);
+            return;
+        }
+        if matches!(self.pending_input, PendingInput::Leader) {
+            self.pending_input = PendingInput::None;
             self.handle_leader_key(key);
             return;
         }
@@ -86,7 +109,7 @@ impl App {
             && key.modifiers.contains(KeyModifiers::CONTROL)
             && key.modifiers.contains(KeyModifiers::ALT)
         {
-            self.leader_pending = true;
+            self.pending_input = PendingInput::Leader;
             self.status =
                 "Leader active: Ctrl+Alt+C buffer, c find, r ripgrep, s regex-cursors, S line-cursors, l goto-line, h split-h, v split-v"
                     .to_string();
@@ -109,132 +132,31 @@ impl App {
                 return;
             }
         }
+        if let Some(action) = self.classify_universal_editor_action(key) {
+            self.execute_editor_action(action);
+            return;
+        }
         let selecting = key.modifiers.contains(KeyModifiers::SHIFT);
-        if let Some(action) = self.classify_editor_action(key, selecting) {
+        let action = if matches!(self.editor.current().major_mode, MajorMode::Text) {
+            self.classify_editor_action(key, selecting)
+        } else {
+            self.classify_dired_action(key)
+        };
+        if let Some(action) = action {
             self.execute_editor_action(action);
         }
     }
 
+    fn classify_universal_editor_action(&self, key: KeyEvent) -> Option<EditorAction> {
+        universal_mode::classify(key)
+    }
+
     fn classify_editor_action(&self, key: KeyEvent, selecting: bool) -> Option<EditorAction> {
-        let action = match (key.code, key.modifiers) {
-            (KeyCode::Char('q'), KeyModifiers::CONTROL) => EditorAction::RequestQuit,
-            (KeyCode::F(1), _) => EditorAction::OpenJumpLinePrompt,
-            (KeyCode::F(2), _) => EditorAction::OpenJumpCharPrompt,
-            (KeyCode::F(3), _) => EditorAction::CenterCursor,
-            (KeyCode::Char('x'), m)
-                if m.contains(KeyModifiers::ALT) && !m.contains(KeyModifiers::CONTROL) =>
-            {
-                EditorAction::OpenCommandPromptAltX
-            }
-            (KeyCode::Char('s'), KeyModifiers::CONTROL) => EditorAction::SaveBuffer,
-            (KeyCode::Char('x'), KeyModifiers::CONTROL) => EditorAction::Cut,
-            (KeyCode::Char('c'), KeyModifiers::CONTROL) => EditorAction::Copy,
-            (KeyCode::Char('v'), KeyModifiers::CONTROL) => EditorAction::Paste,
-            (KeyCode::Char(ch), m)
-                if m.contains(KeyModifiers::CONTROL)
-                    && m.contains(KeyModifiers::SHIFT)
-                    && ch.eq_ignore_ascii_case(&'z') =>
-            {
-                EditorAction::Redo
-            }
-            (KeyCode::Char('z'), KeyModifiers::CONTROL) => EditorAction::Undo,
-            (KeyCode::F(4), _) => EditorAction::OpenCommandPromptF4,
-            (KeyCode::F(5), _) => EditorAction::CloseSplit,
-            (KeyCode::F(8), _) => EditorAction::OpenBufferClosePicker,
-            (KeyCode::Char('.'), m) if m.contains(KeyModifiers::ALT) => {
-                EditorAction::LspGotoDefinition
-            }
-            (KeyCode::Char('/'), m) if m.contains(KeyModifiers::ALT) => EditorAction::LspComplete,
-            (KeyCode::Char('k'), m) if m.contains(KeyModifiers::ALT) => EditorAction::LspHover,
-            (KeyCode::Char('n'), m)
-                if m.contains(KeyModifiers::CONTROL) && m.contains(KeyModifiers::ALT) =>
-            {
-                EditorAction::ExpandRegion
-            }
-            (KeyCode::Char('n'), m) if m.contains(KeyModifiers::ALT) => EditorAction::LspDiagNext,
-            (KeyCode::Char('p'), m) if m.contains(KeyModifiers::ALT) => EditorAction::LspDiagPrev,
-            (KeyCode::Char(';'), m) if m.contains(KeyModifiers::ALT) => {
-                EditorAction::OpenJumpCharPrompt
-            }
-            (KeyCode::Char('\\'), m)
-                if m.contains(KeyModifiers::ALT) && !m.contains(KeyModifiers::CONTROL) =>
-            {
-                EditorAction::OpenJumpLinePrompt
-            }
-            (KeyCode::Char('f'), KeyModifiers::CONTROL) => EditorAction::OpenGotoLinePrompt,
-            (KeyCode::Left, m)
-                if m.contains(KeyModifiers::ALT) && !m.contains(KeyModifiers::CONTROL) =>
-            {
-                EditorAction::OpenMoveToCharBackwardPrompt
-            }
-            (KeyCode::Right, m)
-                if m.contains(KeyModifiers::ALT) && !m.contains(KeyModifiers::CONTROL) =>
-            {
-                EditorAction::OpenMoveToCharForwardPrompt
-            }
-            (KeyCode::Char('d'), m)
-                if m.contains(KeyModifiers::CONTROL) && m.contains(KeyModifiers::ALT) =>
-            {
-                EditorAction::OpenMarkPicker
-            }
-            (KeyCode::Char(' '), KeyModifiers::CONTROL) => EditorAction::PushMark,
-            (KeyCode::Char('l'), m)
-                if m.contains(KeyModifiers::CONTROL) && m.contains(KeyModifiers::ALT) =>
-            {
-                EditorAction::ClearSecondaryCursors
-            }
-            (KeyCode::Up, m)
-                if m.contains(KeyModifiers::ALT) && !m.contains(KeyModifiers::CONTROL) =>
-            {
-                EditorAction::AddCursorAbove
-            }
-            (KeyCode::Down, m)
-                if m.contains(KeyModifiers::ALT) && !m.contains(KeyModifiers::CONTROL) =>
-            {
-                EditorAction::AddCursorBelow
-            }
-            (KeyCode::Left, m) if m.contains(KeyModifiers::CONTROL) => {
-                EditorAction::MoveWordLeft { selecting }
-            }
-            (KeyCode::Right, m) if m.contains(KeyModifiers::CONTROL) => {
-                EditorAction::MoveWordRight { selecting }
-            }
-            (KeyCode::Left, _) => EditorAction::MoveLeft { selecting },
-            (KeyCode::Right, _) => EditorAction::MoveRight { selecting },
-            (KeyCode::Up, _) => EditorAction::MoveVertical {
-                direction: -1,
-                selecting,
-            },
-            (KeyCode::Down, _) => EditorAction::MoveVertical {
-                direction: 1,
-                selecting,
-            },
-            (KeyCode::PageUp, _) => EditorAction::MoveVertical {
-                direction: -((self.viewport_rows / 2).max(1) as isize),
-                selecting,
-            },
-            (KeyCode::PageDown, _) => EditorAction::MoveVertical {
-                direction: (self.viewport_rows / 2).max(1) as isize,
-                selecting,
-            },
-            (KeyCode::Home, _) => EditorAction::MoveLineStart { selecting },
-            (KeyCode::End, _) => EditorAction::MoveLineEnd { selecting },
-            (KeyCode::Backspace, _) => EditorAction::Backspace,
-            (KeyCode::Delete, _) => EditorAction::DeleteForward,
-            (KeyCode::Enter, _) => EditorAction::InsertNewline,
-            (KeyCode::Char(ch), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
-                if let Some(closing) = paired_closing_delimiter(ch) {
-                    EditorAction::InsertPairedDelimiter {
-                        opening: ch,
-                        closing,
-                    }
-                } else {
-                    EditorAction::InsertChar(ch)
-                }
-            }
-            _ => return None,
-        };
-        Some(action)
+        text_mode::classify(key, selecting, self.viewport_rows)
+    }
+
+    fn classify_dired_action(&self, key: KeyEvent) -> Option<EditorAction> {
+        dired_mode::classify(key, self.viewport_rows)
     }
 
     fn execute_editor_action(&mut self, action: EditorAction) {
@@ -307,6 +229,9 @@ impl App {
             EditorAction::OpenMarkPicker => {
                 self.clear_selection();
                 self.open_mark_picker();
+            }
+            EditorAction::OpenDired => {
+                self.run_command(CommandId::Dired);
             }
             EditorAction::PushMark => {
                 self.push_mark_current();
@@ -386,6 +311,18 @@ impl App {
                 self.on_current_buffer_changed();
                 self.ensure_cursor_visible();
             }
+            EditorAction::DiredMoveParent => self.dired_move_to_parent(),
+            EditorAction::DiredOpenEntry => self.dired_open_current_entry(),
+            EditorAction::DiredToggleMark => self.dired_toggle_mark(),
+            EditorAction::DiredToggleDotfiles => self.dired_toggle_dotfiles(),
+            EditorAction::DiredToggleDetails => self.dired_toggle_details(),
+            EditorAction::DiredCopyNames => self.dired_copy_names_to_clipboard(false),
+            EditorAction::DiredCopyPaths => self.dired_copy_names_to_clipboard(true),
+            EditorAction::DiredGotoLeader => self.start_dired_goto_leader(),
+            EditorAction::DiredCopyEntries => self.dired_copy_entries(),
+            EditorAction::DiredCutEntries => self.dired_cut_entries(),
+            EditorAction::DiredPasteEntries => self.dired_paste_entries(),
+            EditorAction::DiredDeleteEntries => self.dired_delete_entries(),
         }
     }
 
@@ -468,32 +405,7 @@ impl App {
         key: KeyEvent,
         mode: MinibufferMode,
     ) -> Option<MinibufferAction> {
-        let action = match key.code {
-            KeyCode::Esc if matches!(mode, MinibufferMode::ConfirmQuitSave) => {
-                MinibufferAction::EscQuitCancel
-            }
-            KeyCode::Esc if matches!(mode, MinibufferMode::ConfirmKillBufferSave) => {
-                MinibufferAction::EscKillCancel
-            }
-            KeyCode::Esc if matches!(mode, MinibufferMode::ConfirmForceCloseBuffers) => {
-                MinibufferAction::EscForceCloseCancel
-            }
-            KeyCode::Esc => MinibufferAction::Cancel,
-            KeyCode::Enter => MinibufferAction::Accept,
-            KeyCode::Backspace => MinibufferAction::Backspace,
-            KeyCode::Up if self.minibuffer_has_completions() => MinibufferAction::MoveUp,
-            KeyCode::Down if self.minibuffer_has_completions() => MinibufferAction::MoveDown,
-            KeyCode::Tab if self.minibuffer_has_completions() => MinibufferAction::TabComplete,
-            KeyCode::Char(' ') if matches!(mode, MinibufferMode::BufferClosePicker) => {
-                MinibufferAction::ToggleBufferCloseTag
-            }
-            KeyCode::Char('!') if matches!(mode, MinibufferMode::BufferClosePicker) => {
-                MinibufferAction::RequestForceClose
-            }
-            KeyCode::Char(ch) => MinibufferAction::Char(ch),
-            _ => return None,
-        };
-        Some(action)
+        minibuffer_mode::classify(key, mode, self.minibuffer_has_completions())
     }
 
     fn execute_minibuffer_action(&mut self, action: MinibufferAction, mode: MinibufferMode) {
