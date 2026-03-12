@@ -37,18 +37,22 @@
 - `Ctrl+C`: Stage marked entries (or current entry) for copy
 - `Ctrl+X`: Stage marked entries (or current entry) for move
 - `Ctrl+V`: Paste staged entries into current dired directory
-- `Shift+D`: Delete marked entries (or current entry) recursively
+- `Shift+D`: Delete marked entries (or current entry) recursively, with confirmation
+- `r`: Rename current entry (prompts for new filename)
+- `a`: Add entry (creates file; trailing `/` creates directory)
+- `z`: Archive marked entries (or current entry) into a `.zip` file with confirmation
+- `Shift+Z`: Archive marked entries (or current entry) into a `.tar.gz` file with confirmation
 - `g`: Dired goto leader popup
   - `g .`: `~/.dotfiles`
   - `g p`: `~/Projects`
   - `g d`: `~/Documents`
-  - `g o`: `~/Obsidian`
+  - `g o`: `~/Documents/Obsidian`
   - `g h`: `~`
   - `g s`: `/mnt/ssd1`
   - `g n`: `/mnt/data`
   - `g Shift+D`: `~/Downloads`
   - `g c`: `~/Projects/cigar`
-  - `g t`: `/Projects/project`
+  - `g t`: `~/Projects/project`
 - Only one dired buffer is kept open at a time (opening another reuses it)
 - `consult-ripgrep` / `consult-find` run relative to the current dired directory
 

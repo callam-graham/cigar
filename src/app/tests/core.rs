@@ -178,6 +178,31 @@ fn force_close_confirmation_closes_dirty_tagged_buffers() {
 }
 
 #[test]
+fn buffer_close_picker_lists_current_buffer_first() {
+    let mut app = App::new().expect("app");
+    let id1 = app.editor.alloc_id();
+    let idx1 = app
+        .editor
+        .add_buffer(Buffer::empty_for_path(id1, PathBuf::from("one.rs")));
+    let id2 = app.editor.alloc_id();
+    let idx2 = app
+        .editor
+        .add_buffer(Buffer::empty_for_path(id2, PathBuf::from("two.rs")));
+    app.switch_current_buffer(idx2, true);
+
+    app.open_buffer_close_picker();
+    let Some(first) = app.minibuffer.candidates.first() else {
+        panic!("expected at least one candidate");
+    };
+    assert!(matches!(first.action, CandidateAction::Buffer(idx) if idx == idx2));
+    assert!(
+        app.minibuffer.candidates
+            .iter()
+            .any(|candidate| matches!(candidate.action, CandidateAction::Buffer(idx) if idx == idx1))
+    );
+}
+
+#[test]
 fn split_focus_switches_current_buffer() {
     let mut app = App::new().expect("app");
     let id = app.editor.alloc_id();

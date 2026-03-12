@@ -39,6 +39,14 @@ pub(super) fn classify(key: KeyEvent, viewport_rows: usize) -> Option<EditorActi
         (KeyCode::Char('c'), KeyModifiers::CONTROL) => EditorAction::DiredCopyEntries,
         (KeyCode::Char('x'), KeyModifiers::CONTROL) => EditorAction::DiredCutEntries,
         (KeyCode::Char('v'), KeyModifiers::CONTROL) => EditorAction::DiredPasteEntries,
+        (KeyCode::Char('r'), KeyModifiers::NONE) => EditorAction::DiredRenameEntry,
+        (KeyCode::Char('a'), KeyModifiers::NONE) => EditorAction::DiredAddEntry,
+        (KeyCode::Char('z'), KeyModifiers::NONE) => EditorAction::DiredArchiveZip,
+        (KeyCode::Char(ch), m)
+            if m.contains(KeyModifiers::SHIFT) && ch.eq_ignore_ascii_case(&'z') =>
+        {
+            EditorAction::DiredArchiveTarGz
+        }
         (KeyCode::Char(ch), m)
             if m.contains(KeyModifiers::SHIFT) && ch.eq_ignore_ascii_case(&'d') =>
         {

@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::Command as ProcessCommand;
 use std::time::UNIX_EPOCH;
 
 use anyhow::Result;
@@ -44,6 +45,8 @@ pub trait FileSystem {
     fn copy_path_recursive(&self, source: &Path, destination: &Path) -> io::Result<()>;
     fn remove_path_recursive(&self, path: &Path) -> io::Result<()>;
     fn move_path(&self, source: &Path, destination: &Path) -> io::Result<()>;
+    fn create_file(&self, path: &Path) -> io::Result<()>;
+    fn create_dir_all(&self, path: &Path) -> io::Result<()>;
     fn path_exists(&self, path: &Path) -> bool;
 }
 
@@ -129,6 +132,21 @@ impl FileSystem for RealFileSystem {
                 self.remove_path_recursive(source)
             }
         }
+    }
+
+    fn create_file(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        Ok(())
+    }
+
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        fs::create_dir_all(path)
     }
 
     fn path_exists(&self, path: &Path) -> bool {
@@ -219,17 +237,17 @@ pub fn goto_destination_from_key(key: KeyEvent) -> Option<Option<PathBuf>> {
         (KeyCode::Char('.'), _) => Some(home.map(|p| p.join(".dotfiles"))),
         (KeyCode::Char('p'), _) => Some(home.map(|p| p.join("Projects"))),
         (KeyCode::Char('d'), _) => Some(home.map(|p| p.join("Documents"))),
-        (KeyCode::Char('o'), _) => Some(home.map(|p| p.join("Obsidian"))),
+        (KeyCode::Char('o'), _) => Some(home.map(|p| p.join("Documents/Obsidian"))),
         (KeyCode::Char('h'), _) => Some(home),
         (KeyCode::Char('s'), _) => Some(Some(PathBuf::from("/mnt/ssd1"))),
-        (KeyCode::Char('n'), _) => Some(Some(PathBuf::from("/mnt/data"))),
+        (KeyCode::Char('n'), _) => Some(Some(PathBuf::from("/mnt/data1"))),
         (KeyCode::Char(ch), m)
             if m.contains(KeyModifiers::SHIFT) && ch.eq_ignore_ascii_case(&'d') =>
         {
             Some(home.map(|p| p.join("Downloads")))
         }
         (KeyCode::Char('c'), _) => Some(home.map(|p| p.join("Projects/cigar"))),
-        (KeyCode::Char('t'), _) => Some(Some(PathBuf::from("/Projects/project"))),
+        (KeyCode::Char('t'), _) => Some(home.map(|p| p.join("Projects/project"))),
         _ => None,
     }
 }
@@ -262,6 +280,15 @@ pub fn format_unix_date(secs: u64) -> String {
     let m = mp + if mp < 10 { 3 } else { -9 };
     let year = y + if m <= 2 { 1 } else { 0 };
     format!("{year:04}-{m:02}-{d:02}")
+}
+
+fn archive_output_name(format: DiredArchiveFormat, index: usize) -> String {
+    match format {
+        DiredArchiveFormat::Zip if index == 0 => "archive.zip".to_string(),
+        DiredArchiveFormat::Zip => format!("archive-{index}.zip"),
+        DiredArchiveFormat::TarGz if index == 0 => "archive.tar.gz".to_string(),
+        DiredArchiveFormat::TarGz => format!("archive-{index}.tar.gz"),
+    }
 }
 
 impl App {
@@ -447,6 +474,16 @@ impl App {
             self.status = "No dired entry selected".to_string();
             return;
         };
+        let target_index = self
+            .current_dired_state()
+            .map(|state| {
+                if index + 1 < state.entries.len() {
+                    index + 1
+                } else {
+                    index
+                }
+            })
+            .unwrap_or(index);
         let marked = if let Some(state) = self.current_dired_state_mut() {
             if let Some(entry) = state.entries.get_mut(index) {
                 entry.marked = !entry.marked;
@@ -462,6 +499,11 @@ impl App {
             self.status = "Failed to refresh dired buffer".to_string();
             return;
         }
+        let row = Self::dired_entry_row_for_index(target_index);
+        let buffer = self.editor.current_mut();
+        let row = row.min(buffer.text.len_lines().saturating_sub(1));
+        buffer.cursor = buffer.text.line_to_char(row);
+        self.ensure_cursor_visible();
         self.status = if marked {
             "Marked entry".to_string()
         } else {
@@ -648,10 +690,8 @@ impl App {
                 skipped += 1;
             }
         }
-        if matches!(mode, FileClipboardMode::Cut) {
-            self.clipboard.files.paths.clear();
-            self.clipboard.files.mode = None;
-        }
+        self.clipboard.files.paths.clear();
+        self.clipboard.files.mode = None;
         let _ = self.refresh_current_dired_buffer();
         self.status = match mode {
             FileClipboardMode::Copy => format!("Copied {ok} entries ({skipped} skipped)"),
@@ -665,6 +705,30 @@ impl App {
             self.status = "No entries selected to delete".to_string();
             return;
         }
+        let count = paths.len();
+        self.pending_dired_rename_source = None;
+        self.pending_dired_add_dir = None;
+        self.pending_dired_archive = None;
+        self.pending_dired_delete_paths = Some(paths);
+        self.focus = Focus::Minibuffer(MinibufferMode::ConfirmDiredDelete);
+        self.minibuffer.prompt = format!("Delete {count} entries? (y/n) ");
+        self.minibuffer.input.clear();
+        self.minibuffer.candidates.clear();
+        self.minibuffer.selected = 0;
+        self.status = "Type y to delete or n to cancel".to_string();
+    }
+
+    pub(super) fn resolve_dired_delete_confirmation(&mut self, confirm: bool) {
+        let Some(paths) = self.pending_dired_delete_paths.take() else {
+            self.status = "No pending dired delete".to_string();
+            self.focus = Focus::Editor;
+            return;
+        };
+        if !confirm {
+            self.focus = Focus::Editor;
+            self.status = "Delete cancelled".to_string();
+            return;
+        }
         let mut deleted = 0usize;
         let mut failed = 0usize;
         for path in paths {
@@ -674,8 +738,251 @@ impl App {
                 failed += 1;
             }
         }
+        self.focus = Focus::Editor;
         let _ = self.refresh_current_dired_buffer();
         self.status = format!("Deleted {deleted} entries ({failed} failed)");
+    }
+
+    pub(super) fn dired_prompt_rename(&mut self) {
+        let Some(index) = self.current_dired_entry_index() else {
+            self.status = "No dired entry selected".to_string();
+            return;
+        };
+        let Some((entry_path, entry_name)) = self.current_dired_state().and_then(|state| {
+            state
+                .entries
+                .get(index)
+                .map(|entry| (entry.path.clone(), entry.name.clone()))
+        }) else {
+            self.status = "No dired entry selected".to_string();
+            return;
+        };
+
+        self.pending_dired_rename_source = Some(entry_path);
+        self.pending_dired_add_dir = None;
+        self.pending_dired_delete_paths = None;
+        self.pending_dired_archive = None;
+        self.focus = Focus::Minibuffer(MinibufferMode::DiredRename);
+        self.minibuffer.prompt = format!("Rename {} to: ", entry_name);
+        self.minibuffer.input = entry_name;
+        self.minibuffer.candidates.clear();
+        self.minibuffer.selected = 0;
+        self.status = "Type new file name and press Enter".to_string();
+    }
+
+    pub(super) fn resolve_dired_rename_submit(&mut self) {
+        let Some(source) = self.pending_dired_rename_source.take() else {
+            self.status = "No pending dired rename".to_string();
+            self.focus = Focus::Editor;
+            return;
+        };
+        let Some(cwd) = self.current_dired_state().map(|state| state.cwd.clone()) else {
+            self.status = "Rename failed: not in dired".to_string();
+            self.focus = Focus::Editor;
+            return;
+        };
+        let input = self.minibuffer.input.trim();
+        if input.is_empty() {
+            self.pending_dired_rename_source = Some(source);
+            self.status = "Expected new file name".to_string();
+            return;
+        }
+
+        let destination = normalize_path(Path::new(input), &cwd);
+        if destination == source {
+            self.focus = Focus::Editor;
+            self.status = "Rename skipped: name unchanged".to_string();
+            return;
+        }
+        if self.fs.path_exists(&destination) {
+            self.pending_dired_rename_source = Some(source);
+            self.status = format!("Rename failed: {} already exists", destination.display());
+            return;
+        }
+
+        match self.fs.move_path(&source, &destination) {
+            Ok(()) => {
+                let _ = self.refresh_current_dired_buffer();
+                self.focus = Focus::Editor;
+                self.status = format!("Renamed to {}", destination.display());
+            }
+            Err(err) => {
+                self.pending_dired_rename_source = Some(source);
+                self.status = format!("Rename failed: {err}");
+            }
+        }
+    }
+
+    pub(super) fn dired_prompt_add(&mut self) {
+        let Some(cwd) = self.current_dired_state().map(|state| state.cwd.clone()) else {
+            return;
+        };
+        self.pending_dired_rename_source = None;
+        self.pending_dired_delete_paths = None;
+        self.pending_dired_archive = None;
+        self.pending_dired_add_dir = Some(cwd);
+        self.focus = Focus::Minibuffer(MinibufferMode::DiredAdd);
+        self.minibuffer.prompt = "Add file (or dir ending with /): ".to_string();
+        self.minibuffer.input.clear();
+        self.minibuffer.candidates.clear();
+        self.minibuffer.selected = 0;
+        self.status = "Type path and press Enter".to_string();
+    }
+
+    pub(super) fn resolve_dired_add_submit(&mut self) {
+        let Some(cwd) = self.pending_dired_add_dir.clone() else {
+            self.status = "No pending dired add".to_string();
+            self.focus = Focus::Editor;
+            return;
+        };
+        let raw_input = self.minibuffer.input.trim();
+        if raw_input.is_empty() {
+            self.status = "Expected file or directory name".to_string();
+            return;
+        }
+
+        let create_dir = raw_input.ends_with('/');
+        let normalized_input = if create_dir {
+            raw_input.trim_end_matches('/')
+        } else {
+            raw_input
+        };
+        if normalized_input.is_empty() {
+            self.status = "Expected file or directory name".to_string();
+            return;
+        }
+        let target = normalize_path(Path::new(normalized_input), &cwd);
+        if self.fs.path_exists(&target) {
+            self.status = format!("Path already exists: {}", target.display());
+            return;
+        }
+
+        let result = if create_dir {
+            self.fs.create_dir_all(&target)
+        } else {
+            self.fs.create_file(&target)
+        };
+        match result {
+            Ok(()) => {
+                self.pending_dired_add_dir = None;
+                self.focus = Focus::Editor;
+                let _ = self.refresh_current_dired_buffer();
+                self.status = if create_dir {
+                    format!("Created directory {}", target.display())
+                } else {
+                    format!("Created file {}", target.display())
+                };
+            }
+            Err(err) => {
+                self.status = format!("Create failed: {err}");
+            }
+        }
+    }
+
+    pub(super) fn dired_prompt_archive_confirmation(&mut self, format: DiredArchiveFormat) {
+        let Some(cwd) = self.current_dired_state().map(|state| state.cwd.clone()) else {
+            return;
+        };
+        let paths = self.dired_selected_paths();
+        if paths.is_empty() {
+            self.status = "No entries selected to archive".to_string();
+            return;
+        }
+
+        let output_path = (0usize..)
+            .map(|idx| cwd.join(archive_output_name(format, idx)))
+            .find(|path| !self.fs.path_exists(path))
+            .unwrap_or_else(|| cwd.join(archive_output_name(format, 0)));
+        let entry_count = paths.len();
+        let display_name = output_path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| output_path.display().to_string());
+
+        self.pending_dired_rename_source = None;
+        self.pending_dired_add_dir = None;
+        self.pending_dired_delete_paths = None;
+        self.pending_dired_archive = Some(PendingDiredArchive {
+            paths,
+            output_path,
+            format,
+        });
+        self.focus = Focus::Minibuffer(MinibufferMode::ConfirmDiredArchive);
+        self.minibuffer.prompt = format!("Create {display_name} from {entry_count} entries? (y/n) ");
+        self.minibuffer.input.clear();
+        self.minibuffer.candidates.clear();
+        self.minibuffer.selected = 0;
+        self.status = "Type y to archive or n to cancel".to_string();
+    }
+
+    pub(super) fn resolve_dired_archive_confirmation(&mut self, confirm: bool) {
+        let Some(pending) = self.pending_dired_archive.take() else {
+            self.status = "No pending dired archive".to_string();
+            self.focus = Focus::Editor;
+            return;
+        };
+        if !confirm {
+            self.focus = Focus::Editor;
+            self.status = "Archive cancelled".to_string();
+            return;
+        }
+        let Some(cwd) = self.current_dired_state().map(|state| state.cwd.clone()) else {
+            self.status = "Archive failed: not in dired".to_string();
+            self.focus = Focus::Editor;
+            return;
+        };
+        let output_name = pending
+            .output_path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| pending.output_path.display().to_string());
+        let mut args = pending
+            .paths
+            .iter()
+            .map(|path| {
+                path.strip_prefix(&cwd)
+                    .map(|rel| rel.to_path_buf())
+                    .unwrap_or_else(|_| {
+                        path.file_name()
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| path.to_path_buf())
+                    })
+            })
+            .collect::<Vec<_>>();
+        args.dedup();
+        if args.is_empty() {
+            self.status = "Archive failed: no valid entries".to_string();
+            self.focus = Focus::Editor;
+            return;
+        }
+
+        let command_result = match pending.format {
+            DiredArchiveFormat::Zip => ProcessCommand::new("zip")
+                .current_dir(&cwd)
+                .arg("-r")
+                .arg(&output_name)
+                .args(&args)
+                .output(),
+            DiredArchiveFormat::TarGz => ProcessCommand::new("tar")
+                .current_dir(&cwd)
+                .arg("-czf")
+                .arg(&output_name)
+                .args(&args)
+                .output(),
+        };
+        self.focus = Focus::Editor;
+        match command_result {
+            Ok(output) if output.status.success() => {
+                let _ = self.refresh_current_dired_buffer();
+                self.status = format!("Created {}", pending.output_path.display());
+            }
+            Ok(output) => {
+                self.status = format!("Archive failed with exit status {}", output.status);
+            }
+            Err(err) => {
+                self.status = format!("Archive failed: {err}");
+            }
+        }
     }
 }
 

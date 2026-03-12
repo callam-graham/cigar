@@ -96,9 +96,10 @@ Ratatui rendering layer.
 - Uses dired-specific row rendering for dired buffers (icons, extension-based colors, optional details columns).
 - Suppresses line-number gutter for dired buffers.
 - Renders dired rows without a heading row; entries start at the first line.
-- Uses a `>` line cursor marker in dired rows for stronger visibility.
+- Highlights the active dired row instead of rendering a terminal cursor/marker in dired.
 - Uses theme-driven editor background and status/minibuffer styling.
 - Shows `REC` in the status line while macro recording is active.
+- In dired buffers, status line can show staged file clipboard state (`Copy: ...` / `Cut: ...`).
 
 ### `src/lsp.rs`
 LSP manager and JSON-RPC transport.
@@ -158,3 +159,19 @@ Syntax highlighting engine.
 - Keep dired rendering-only concerns in `src/ui.rs`; avoid moving file operation semantics into UI.
 - LSP protocol handling changes belong in `src/lsp.rs`; keep app layer on domain-level operations.
 - Keep pane/split invariants in `src/app/panes.rs` (avoid duplicating pane-selection logic in UI/input modules).
+
+## Dired Behavior Invariants
+- Dired uses one shared buffer instance across directories (single-dired-buffer invariant).
+- Dired navigation wraps on single-step arrows:
+  - `Up` on first row goes to last row.
+  - `Down` on last row goes to first row.
+- Marking via `Space` toggles mark and advances to next row when possible.
+- File operations requiring confirmation are confirmation-gated in minibuffer (`y/n`), including delete and archive.
+- `Ctrl+V` clears staged dired file clipboard for both copy and cut flows after paste.
+- Dired goto leader paths that depend on home should be derived from `$HOME` (e.g. `g t` -> `~/Projects/project`).
+
+## AI Contributor Checklist
+- If you change keybindings, update `KEYBINDINGS.md` in the same patch.
+- Prefer adding behavior in app/domain modules first (`src/app/dired.rs`, `src/app/mod.rs`) and keep `src/ui.rs` display-only.
+- Add or update tests in `src/app/tests/dired.rs` or `src/app/tests/core.rs` for any behavior change; avoid untested dired input changes.
+- Run `cargo test` before finishing, and keep AGENTS.md behavior notes in sync with actual implementation.

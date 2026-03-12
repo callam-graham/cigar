@@ -221,11 +221,16 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         active_cursor_line + 1,
         active_cursor_col + 1
     );
+    let dired_clipboard = active_buffer_index
+        .and_then(|idx| app.editor.buffers.get(idx))
+        .filter(|buffer| matches!(buffer.major_mode, MajorMode::Dired(_)))
+        .and_then(|_| app.dired_file_clipboard_indicator());
     let status_left = status_left_text(
         &active_buffer_name,
         app.git_branch(),
         &app.lsp.status_brief(),
         app.is_macro_recording(),
+        dired_clipboard.as_deref(),
     );
     let status_style = Style::default().fg(app.theme.ui.gutter_current);
     let status_block = Block::default()
@@ -389,6 +394,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     match app.focus {
         Focus::Editor => {
+            let active_is_dired = active_buffer_index
+                .and_then(|idx| app.editor.buffers.get(idx))
+                .map(|buffer| matches!(buffer.major_mode, MajorMode::Dired(_)))
+                .unwrap_or(false);
+            if active_is_dired {
+                return;
+            }
             let clamped_line = active_cursor_line.saturating_sub(active_viewport_top) as u16;
             let col = active_buffer_index
                 .and_then(|idx| app.editor.buffers.get(idx))
@@ -429,32 +441,31 @@ fn dired_text(app: &App, entries: &[DiredEntry], cursor_line: usize) -> Text<'st
         .into_iter()
         .enumerate()
         .map(|(idx, row)| {
-            let name_style = dired_name_style(app, row.style_key);
-            let cursor_marker = if idx == cursor_line { ">" } else { " " };
-            let cursor_style = if idx == cursor_line {
-                Style::default().fg(app.theme.ui.gutter_current)
+            let row_style = if idx == cursor_line {
+                Style::default().bg(app.theme.ui.minibuffer_selected_bg)
             } else {
-                Style::default().fg(app.theme.ui.gutter_other)
+                Style::default()
             };
+            let name_style = dired_name_style(app, row.style_key);
             let mut spans = vec![
-                Span::styled(cursor_marker.to_string(), cursor_style),
-                Span::raw(" "),
                 Span::styled(
                     row.mark.to_string(),
-                    Style::default().fg(app.theme.ui.gutter_other),
+                    Style::default().fg(app.theme.ui.gutter_other).patch(row_style),
                 ),
                 Span::raw(" "),
-                Span::styled(row.icon.to_string(), name_style),
+                Span::styled(row.icon.to_string(), name_style.patch(row_style)),
                 Span::raw(" "),
-                Span::styled(row.name, name_style),
+                Span::styled(row.name, name_style.patch(row_style)),
             ];
             if let Some(details) = row.details {
                 spans.push(Span::styled(
                     details,
-                    Style::default().fg(app.theme.ui.minibuffer_annotation),
+                    Style::default()
+                        .fg(app.theme.ui.minibuffer_annotation)
+                        .patch(row_style),
                 ));
             }
-            Line::from(spans)
+            Line::from(spans).style(row_style)
         })
         .collect::<Vec<_>>();
 
@@ -550,10 +561,10 @@ fn draw_dired_goto_popup(frame: &mut Frame, app: &App) {
         ".   ~/.dotfiles",
         "p   ~/Projects",
         "d   ~/Documents",
-        "o   ~/Obsidian",
+        "o   ~/Documents/Obsidian",
         "h   ~",
         "s   /mnt/ssd1",
-        "n   /mnt/data",
+        "n   /mnt/data1:",
         "D   ~/Downloads",
         "c   ~/Projects/cigar",
         "t   /Projects/project",
@@ -783,6 +794,7 @@ fn status_left_text(
     git_branch: Option<&str>,
     lsp_brief: &str,
     macro_recording: bool,
+    dired_clipboard: Option<&str>,
 ) -> String {
     let mut status = match git_branch {
         Some(branch) => format!(" {} | {} | {}", buffer_name, branch, lsp_brief),
@@ -790,6 +802,10 @@ fn status_left_text(
     };
     if macro_recording {
         status.push_str(" | REC");
+    }
+    if let Some(indicator) = dired_clipboard {
+        status.push_str(" | ");
+        status.push_str(indicator);
     }
     status
 }
@@ -820,8 +836,9 @@ fn display_width(ch: char, current_col: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{char_col_to_screen_col, status_left_text};
-    use crate::editor::Buffer;
+    use super::{char_col_to_screen_col, dired_text, status_left_text};
+    use crate::app::App;
+    use crate::editor::{Buffer, DiredEntry};
     use ropey::Rope;
     use std::path::PathBuf;
 
@@ -842,7 +859,45 @@ mod tests {
 
     #[test]
     fn status_text_includes_macro_recording_indicator() {
-        let status = status_left_text("file.rs", Some("main"), "lsp:ready", true);
+        let status = status_left_text("file.rs", Some("main"), "lsp:ready", true, None);
         assert!(status.contains("| REC"));
+    }
+
+    #[test]
+    fn status_text_includes_dired_clipboard_indicator() {
+        let status = status_left_text(
+            "*dired:/tmp*",
+            Some("main"),
+            "lsp:ready",
+            false,
+            Some("Copy: file.txt"),
+        );
+        assert!(status.contains("| Copy: file.txt"));
+    }
+
+    #[test]
+    fn dired_row_rendering_uses_mark_column_not_cursor_marker() {
+        let app = App::new().expect("app");
+        let text = dired_text(
+            &app,
+            &[DiredEntry {
+                path: PathBuf::from("/tmp/a.txt"),
+                name: "a.txt".to_string(),
+                is_dir: false,
+                marked: false,
+                extension: Some("txt".to_string()),
+                size_bytes: 1,
+                modified_unix_secs: None,
+            }],
+            0,
+        );
+        let line = text.lines.first().expect("line");
+        let rendered = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        assert!(!rendered.starts_with("> "));
+        assert!(rendered.starts_with(" "));
     }
 }

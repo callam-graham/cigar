@@ -61,6 +61,10 @@ enum EditorAction {
     DiredCutEntries,
     DiredPasteEntries,
     DiredDeleteEntries,
+    DiredRenameEntry,
+    DiredAddEntry,
+    DiredArchiveZip,
+    DiredArchiveTarGz,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -323,6 +327,14 @@ impl App {
             EditorAction::DiredCutEntries => self.dired_cut_entries(),
             EditorAction::DiredPasteEntries => self.dired_paste_entries(),
             EditorAction::DiredDeleteEntries => self.dired_delete_entries(),
+            EditorAction::DiredRenameEntry => self.dired_prompt_rename(),
+            EditorAction::DiredAddEntry => self.dired_prompt_add(),
+            EditorAction::DiredArchiveZip => {
+                self.dired_prompt_archive_confirmation(DiredArchiveFormat::Zip)
+            }
+            EditorAction::DiredArchiveTarGz => {
+                self.dired_prompt_archive_confirmation(DiredArchiveFormat::TarGz)
+            }
         }
     }
 
@@ -515,6 +527,22 @@ impl App {
             }
             return;
         }
+        if matches!(mode, MinibufferMode::ConfirmDiredArchive) {
+            match ch.to_ascii_lowercase() {
+                'y' => self.resolve_dired_archive_confirmation(true),
+                'n' => self.resolve_dired_archive_confirmation(false),
+                _ => self.status = "Type y or n".to_string(),
+            }
+            return;
+        }
+        if matches!(mode, MinibufferMode::ConfirmDiredDelete) {
+            match ch.to_ascii_lowercase() {
+                'y' => self.resolve_dired_delete_confirmation(true),
+                'n' => self.resolve_dired_delete_confirmation(false),
+                _ => self.status = "Type y or n".to_string(),
+            }
+            return;
+        }
         if matches!(mode, MinibufferMode::MoveToCharForward) {
             self.move_to_char_forward(ch);
             self.focus = Focus::Editor;
@@ -547,6 +575,25 @@ impl App {
     }
 
     fn move_vertical(&mut self, direction: isize, selecting: bool) {
+        if matches!(self.editor.current().major_mode, MajorMode::Dired(_))
+            && !selecting
+            && (direction == -1 || direction == 1)
+        {
+            let total_lines = self.editor.current().line_count();
+            if total_lines > 0 {
+                let (line, _) = self.editor.current().line_col();
+                let target = if direction < 0 {
+                    if line == 0 { total_lines - 1 } else { line - 1 }
+                } else if line + 1 >= total_lines {
+                    0
+                } else {
+                    line + 1
+                };
+                self.editor.current_mut().set_cursor_line_col(target, 0);
+                self.ensure_cursor_visible();
+                return;
+            }
+        }
         self.editor
             .current_mut()
             .move_vertical(direction, selecting);

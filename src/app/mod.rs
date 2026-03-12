@@ -62,6 +62,10 @@ pub enum MinibufferMode {
     ConfirmQuitSave,
     ConfirmKillBufferSave,
     ConfirmForceCloseBuffers,
+    DiredRename,
+    DiredAdd,
+    ConfirmDiredDelete,
+    ConfirmDiredArchive,
     Ripgrep,
     LspCompletion,
     JumpCharTarget,
@@ -338,6 +342,19 @@ enum FileClipboardMode {
     Cut,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiredArchiveFormat {
+    Zip,
+    TarGz,
+}
+
+#[derive(Clone, Debug)]
+struct PendingDiredArchive {
+    paths: Vec<PathBuf>,
+    output_path: PathBuf,
+    format: DiredArchiveFormat,
+}
+
 #[derive(Clone, Debug, Default)]
 struct FileClipboardState {
     paths: Vec<PathBuf>,
@@ -391,6 +408,10 @@ pub struct App {
     theme_preview_origin: Option<&'static str>,
     find_preview_buffer_id: Option<usize>,
     pending_create_path: Option<PathBuf>,
+    pending_dired_rename_source: Option<PathBuf>,
+    pending_dired_add_dir: Option<PathBuf>,
+    pending_dired_delete_paths: Option<Vec<PathBuf>>,
+    pending_dired_archive: Option<PendingDiredArchive>,
     previous_buffer_id: Option<usize>,
     pending_quit_save_buffer_id: Option<usize>,
     quit_unsaved_queue: VecDeque<usize>,
@@ -451,6 +472,10 @@ impl App {
             theme_preview_origin: None,
             find_preview_buffer_id: None,
             pending_create_path: None,
+            pending_dired_rename_source: None,
+            pending_dired_add_dir: None,
+            pending_dired_delete_paths: None,
+            pending_dired_archive: None,
             previous_buffer_id: None,
             pending_quit_save_buffer_id: None,
             quit_unsaved_queue: VecDeque::new(),
@@ -934,6 +959,10 @@ impl App {
         self.focus = Focus::Editor;
         self.jump = None;
         self.pending_create_path = None;
+        self.pending_dired_rename_source = None;
+        self.pending_dired_add_dir = None;
+        self.pending_dired_delete_paths = None;
+        self.pending_dired_archive = None;
         self.pending_quit_save_buffer_id = None;
         self.quit_unsaved_queue.clear();
         self.pending_kill_save_buffer_id = None;
@@ -1004,6 +1033,18 @@ impl App {
                 } else {
                     let _ = self.open_path(input);
                 }
+            }
+            MinibufferMode::DiredRename => {
+                self.resolve_dired_rename_submit();
+            }
+            MinibufferMode::DiredAdd => {
+                self.resolve_dired_add_submit();
+            }
+            MinibufferMode::ConfirmDiredDelete => {
+                self.status = "Type y or n".to_string();
+            }
+            MinibufferMode::ConfirmDiredArchive => {
+                self.status = "Type y or n".to_string();
             }
             MinibufferMode::LspStart => {
                 let cmd = self.minibuffer.input.trim().to_string();
@@ -1247,28 +1288,38 @@ impl App {
                     action: CandidateAction::Buffer(idx),
                 })
                 .collect(),
-            MinibufferMode::BufferClosePicker => self
-                .editor
-                .buffers
-                .iter()
-                .enumerate()
-                .map(|(idx, buffer)| {
-                    let marker = if self.buffer_close_tagged.contains(&buffer.id) {
-                        "[x]"
-                    } else {
-                        "[ ]"
-                    };
-                    Candidate {
-                        label: format!("{marker} {}", buffer.display_name()),
-                        annotation: buffer
-                            .path
-                            .as_ref()
-                            .map(|p| format!("#{} {}", buffer.id, p.display()))
-                            .unwrap_or_else(|| format!("#{} scratch", buffer.id)),
-                        action: CandidateAction::Buffer(idx),
-                    }
-                })
-                .collect(),
+            MinibufferMode::BufferClosePicker => {
+                let current_idx = self.editor.current_buffer;
+                let len = self.editor.buffers.len();
+                (0..len)
+                    .map(|offset| {
+                        if offset == 0 {
+                            current_idx
+                        } else if offset <= current_idx {
+                            offset - 1
+                        } else {
+                            offset
+                        }
+                    })
+                    .map(|idx| {
+                        let buffer = &self.editor.buffers[idx];
+                        let marker = if self.buffer_close_tagged.contains(&buffer.id) {
+                            "[x]"
+                        } else {
+                            "[ ]"
+                        };
+                        Candidate {
+                            label: format!("{marker} {}", buffer.display_name()),
+                            annotation: buffer
+                                .path
+                                .as_ref()
+                                .map(|p| format!("#{} {}", buffer.id, p.display()))
+                                .unwrap_or_else(|| format!("#{} scratch", buffer.id)),
+                            action: CandidateAction::Buffer(idx),
+                        }
+                    })
+                    .collect()
+            }
             MinibufferMode::MarkPicker => self
                 .editor
                 .current()
@@ -1304,6 +1355,10 @@ impl App {
             | MinibufferMode::ConfirmQuitSave
             | MinibufferMode::ConfirmKillBufferSave
             | MinibufferMode::ConfirmForceCloseBuffers
+            | MinibufferMode::DiredRename
+            | MinibufferMode::DiredAdd
+            | MinibufferMode::ConfirmDiredDelete
+            | MinibufferMode::ConfirmDiredArchive
             | MinibufferMode::LspStart
             | MinibufferMode::RegexMultiCursor
             | MinibufferMode::MoveToCharForward
@@ -1623,6 +1678,28 @@ impl App {
 
     pub fn git_branch(&self) -> Option<&str> {
         self.git_branch.as_deref()
+    }
+
+    pub fn dired_file_clipboard_indicator(&self) -> Option<String> {
+        let mode = self.clipboard.files.mode?;
+        let paths = &self.clipboard.files.paths;
+        if paths.is_empty() {
+            return None;
+        }
+        let action = match mode {
+            FileClipboardMode::Copy => "Copy",
+            FileClipboardMode::Cut => "Cut",
+        };
+        if paths.len() == 1 {
+            let path = &paths[0];
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.display().to_string());
+            Some(format!("{action}: {name}"))
+        } else {
+            Some(format!("{action}: {} files", paths.len()))
+        }
     }
 
     fn status_info(&mut self, msg: impl Into<String>) {
