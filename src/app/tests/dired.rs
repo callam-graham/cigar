@@ -18,15 +18,15 @@ fn opening_directory_creates_dired_buffer() {
 }
 
 #[test]
-fn ctrl_alt_d_opens_dired_mode() {
+fn ctrl_alt_shift_d_opens_dired_mode() {
     let tmp = unique_tmp_dir();
     fs::write(tmp.join("a.txt"), "x\n").expect("write");
 
     let mut app = App::new().expect("app");
     app.root_dir = tmp.clone();
     app.handle_key(key(
-        KeyCode::Char('d'),
-        KeyModifiers::CONTROL | KeyModifiers::ALT,
+        KeyCode::Char('D'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT,
     ));
 
     assert!(matches!(
@@ -37,7 +37,7 @@ fn ctrl_alt_d_opens_dired_mode() {
 }
 
 #[test]
-fn ctrl_alt_d_from_file_opens_parent_directory() {
+fn ctrl_alt_shift_d_from_file_opens_parent_directory() {
     let tmp = unique_tmp_dir();
     let nested = tmp.join("workspace/src");
     fs::create_dir_all(&nested).expect("mkdir");
@@ -48,8 +48,8 @@ fn ctrl_alt_d_from_file_opens_parent_directory() {
     assert!(matches!(app.editor.current().major_mode, MajorMode::Text));
 
     app.handle_key(key(
-        KeyCode::Char('d'),
-        KeyModifiers::CONTROL | KeyModifiers::ALT,
+        KeyCode::Char('D'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT,
     ));
 
     assert!(matches!(

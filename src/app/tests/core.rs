@@ -491,3 +491,16 @@ fn ctrl_alt_n_triggers_expand_region() {
 
     assert!(app.editor.current().primary_selection_range().is_some());
 }
+
+#[test]
+fn ctrl_alt_d_opens_consult_mark() {
+    let mut app = App::new().expect("app");
+
+    app.handle_key(key(
+        KeyCode::Char('d'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ));
+
+    assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::MarkPicker));
+    assert_eq!(app.minibuffer.prompt, "consult-mark ");
+}

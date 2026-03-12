@@ -18,14 +18,19 @@ pub(super) fn classify(key: KeyEvent) -> Option<EditorAction> {
         (KeyCode::F(8), _) => EditorAction::OpenBufferClosePicker,
         (KeyCode::Char('f'), KeyModifiers::CONTROL) => EditorAction::OpenGotoLinePrompt,
         (KeyCode::Char('d'), m)
-            if m.contains(KeyModifiers::CONTROL) && m.contains(KeyModifiers::ALT) =>
-        {
-            EditorAction::OpenDired
-        }
-        (KeyCode::Char('m'), m)
-            if m.contains(KeyModifiers::CONTROL) && m.contains(KeyModifiers::ALT) =>
+            if m.contains(KeyModifiers::CONTROL)
+                && m.contains(KeyModifiers::ALT)
+                && !m.contains(KeyModifiers::SHIFT) =>
         {
             EditorAction::OpenMarkPicker
+        }
+        (KeyCode::Char(ch), m)
+            if ch.eq_ignore_ascii_case(&'d')
+                && m.contains(KeyModifiers::CONTROL)
+                && m.contains(KeyModifiers::ALT)
+                && m.contains(KeyModifiers::SHIFT) =>
+        {
+            EditorAction::OpenDired
         }
         _ => return None,
     };

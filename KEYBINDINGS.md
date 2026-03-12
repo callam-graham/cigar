@@ -7,10 +7,10 @@
 - `Ctrl+Z`: Undo
 - `Ctrl+Shift+Z`: Redo
 - `Alt+X` or `F4`: Open command minibuffer
-- `Ctrl+Alt+D`: Open dired in the current working directory
+- `Ctrl+Alt+Shift+D`: Open dired in the current working directory
 - `F5`: Close split and keep the focused pane
 - `F8`: Kill-buffer picker (tag buffers, then close with save prompts for unsaved)
-- `M-x dired`: Open dired command (same behavior as `Ctrl+Alt+D`)
+- `M-x dired`: Open dired command (same behavior as `Ctrl+Alt+Shift+D`)
 
 ## Major Modes
 - `Text` mode: Existing editing keybindings and text operations
@@ -69,7 +69,7 @@
 
 ## Marks and Multi-cursor
 - `Ctrl+Space`: Push mark
-- `Ctrl+Alt+M`: Mark picker
+- `Ctrl+Alt+D`: Mark picker
 - `Alt+Up` / `Alt+Down`: Add cursor above / below (repeat to keep extending)
 - `Ctrl+Alt+L`: Clear secondary cursors
 - `Ctrl+Alt+N`: Expand region
