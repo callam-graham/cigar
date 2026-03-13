@@ -66,6 +66,7 @@ pub enum MinibufferMode {
     DiredAdd,
     ConfirmDiredDelete,
     ConfirmDiredArchive,
+    ConfirmDiredExtract,
     Ripgrep,
     LspCompletion,
     JumpCharTarget,
@@ -363,6 +364,19 @@ struct PendingDiredArchive {
     format: DiredArchiveFormat,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiredExtractFormat {
+    Zip,
+    TarGz,
+}
+
+#[derive(Clone, Debug)]
+struct PendingDiredExtract {
+    archive_path: PathBuf,
+    output_dir: PathBuf,
+    format: DiredExtractFormat,
+}
+
 #[derive(Clone, Debug, Default)]
 struct FileClipboardState {
     paths: Vec<PathBuf>,
@@ -421,6 +435,7 @@ pub struct App {
     pending_dired_add_dir: Option<PathBuf>,
     pending_dired_delete_paths: Option<Vec<PathBuf>>,
     pending_dired_archive: Option<PendingDiredArchive>,
+    pending_dired_extract: Option<PendingDiredExtract>,
     dired_filter_query: Option<String>,
     dired_filter_preview_origin: Option<Option<String>>,
     previous_buffer_id: Option<usize>,
@@ -488,6 +503,7 @@ impl App {
             pending_dired_add_dir: None,
             pending_dired_delete_paths: None,
             pending_dired_archive: None,
+            pending_dired_extract: None,
             dired_filter_query: None,
             dired_filter_preview_origin: None,
             previous_buffer_id: None,
@@ -532,6 +548,9 @@ impl App {
     }
 
     fn jump_to_target(&mut self, target: &JumpTarget) {
+        if self.jump.as_ref().map(|jump| jump.line_mode).unwrap_or(false) {
+            self.push_mark_current();
+        }
         self.editor.current_mut().cursor = target.char_idx;
         self.clear_selection();
         self.ensure_cursor_visible();
@@ -1005,6 +1024,7 @@ impl App {
         self.pending_dired_add_dir = None;
         self.pending_dired_delete_paths = None;
         self.pending_dired_archive = None;
+        self.pending_dired_extract = None;
         self.dired_filter_preview_origin = None;
         self.pending_quit_save_buffer_id = None;
         self.quit_unsaved_queue.clear();
@@ -1090,6 +1110,9 @@ impl App {
                 self.status = "Type y or n".to_string();
             }
             MinibufferMode::ConfirmDiredArchive => {
+                self.status = "Type y or n".to_string();
+            }
+            MinibufferMode::ConfirmDiredExtract => {
                 self.status = "Type y or n".to_string();
             }
             MinibufferMode::LspStart => {
@@ -1196,6 +1219,7 @@ impl App {
                 self.focus = Focus::Editor;
             }
             CandidateAction::Mark(pos) => {
+                self.push_mark_current();
                 self.editor.current_mut().cursor = pos;
                 self.clear_selection();
                 self.center_cursor_in_view();
@@ -1214,6 +1238,7 @@ impl App {
                 let _ = self.open_path(path);
             }
             CandidateAction::Ripgrep { path, line, col } => {
+                self.push_mark_current();
                 let _ = self.open_path(path.clone());
                 self.editor
                     .current_mut()
@@ -1406,6 +1431,7 @@ impl App {
             | MinibufferMode::DiredFilter
             | MinibufferMode::ConfirmDiredDelete
             | MinibufferMode::ConfirmDiredArchive
+            | MinibufferMode::ConfirmDiredExtract
             | MinibufferMode::LspStart
             | MinibufferMode::RegexMultiCursor
             | MinibufferMode::MoveToCharForward
@@ -1953,6 +1979,7 @@ impl App {
         }
 
         if let Some(diag) = target {
+            self.push_mark_current();
             self.editor
                 .current_mut()
                 .set_cursor_line_col(diag.line, diag.col);
@@ -1988,6 +2015,7 @@ impl App {
         let utf16_col = char_col_to_utf16_col(&self.editor.current().text, line, col);
         match self.lsp.goto_definition(&path, line, utf16_col) {
             Ok(Some(location)) => {
+                self.push_mark_current();
                 let _ = self.open_path(location.path.clone());
                 let char_col =
                     utf16_col_to_char_col(&self.editor.current().text, location.line, location.col);

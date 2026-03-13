@@ -20,6 +20,8 @@ pub struct LspManager {
     notification_backlog: VecDeque<Value>,
     diagnostics: HashMap<String, Vec<DiagnosticItem>>,
     #[cfg(test)]
+    mock_goto_definition: Option<Result<Option<GotoLocation>, String>>,
+    #[cfg(test)]
     last_did_change: Option<(PathBuf, i32, String)>,
     #[cfg(test)]
     last_did_close: Option<PathBuf>,
@@ -336,6 +338,10 @@ impl LspManager {
         line: usize,
         col: usize,
     ) -> Result<Option<GotoLocation>, String> {
+        #[cfg(test)]
+        if let Some(result) = self.mock_goto_definition.clone() {
+            return result;
+        }
         let Some(session) = self.session.as_mut() else {
             return Err("LSP is not running".to_string());
         };
@@ -507,6 +513,18 @@ pub fn health_report() -> String {
 
 #[cfg(test)]
 impl LspManager {
+    pub(crate) fn set_mock_goto_definition(
+        &mut self,
+        result: Result<Option<GotoLocation>, String>,
+    ) {
+        self.mock_goto_definition = Some(result);
+    }
+
+    pub(crate) fn set_test_diagnostics(&mut self, path: &Path, diagnostics: Vec<DiagnosticItem>) {
+        let uri = path_to_uri(path);
+        self.diagnostics.insert(uri, diagnostics);
+    }
+
     pub(crate) fn last_did_change(&self) -> Option<(PathBuf, i32, String)> {
         self.last_did_change.clone()
     }

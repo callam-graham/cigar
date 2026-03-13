@@ -6,12 +6,14 @@ use std::time::UNIX_EPOCH;
 
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use flate2::read::GzDecoder;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use ropey::Rope;
-use tar::Builder as TarBuilder;
+use tar::{Archive as TarArchive, Builder as TarBuilder};
 use zip::CompressionMethod;
 use zip::write::{ExtendedFileOptions, FileOptions, ZipWriter};
+use zip::ZipArchive;
 
 use super::*;
 use crate::editor::{Buffer, DiredEntry, DiredState, MajorMode};
@@ -393,6 +395,81 @@ fn archive_output_name(format: DiredArchiveFormat, index: usize) -> String {
     }
 }
 
+fn dired_extractable_format(path: &Path) -> Option<DiredExtractFormat> {
+    let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+    if name.ends_with(".tar.gz") {
+        Some(DiredExtractFormat::TarGz)
+    } else if name.ends_with(".zip") {
+        Some(DiredExtractFormat::Zip)
+    } else {
+        None
+    }
+}
+
+fn archive_extract_dir_name(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "archive".to_string());
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".tar.gz") {
+        return name[..name.len().saturating_sub(7)].to_string();
+    }
+    path.file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or(name)
+}
+
+fn next_extract_output_dir(fs: &dyn FileSystem, cwd: &Path, archive_path: &Path) -> PathBuf {
+    let base = archive_extract_dir_name(archive_path);
+    (0usize..)
+        .map(|idx| {
+            if idx == 0 {
+                cwd.join(&base)
+            } else {
+                cwd.join(format!("{base}-{idx}"))
+            }
+        })
+        .find(|path| !fs.path_exists(path))
+        .unwrap_or_else(|| cwd.join(base))
+}
+
+fn extract_zip_archive(archive_path: &Path, output_dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(output_dir)?;
+    let file = File::open(archive_path)?;
+    let mut archive = ZipArchive::new(file)?;
+    for idx in 0..archive.len() {
+        let mut entry = archive.by_index(idx)?;
+        let Some(relative) = entry.enclosed_name().map(|path| path.to_path_buf()) else {
+            continue;
+        };
+        let output_path = output_dir.join(relative);
+        if entry.is_dir() {
+            fs::create_dir_all(&output_path)?;
+            continue;
+        }
+        if let Some(parent) = output_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut output = File::create(&output_path)?;
+        io::copy(&mut entry, &mut output)?;
+    }
+    Ok(())
+}
+
+fn extract_tar_gz_archive(archive_path: &Path, output_dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(output_dir)?;
+    let file = File::open(archive_path)?;
+    let decoder = GzDecoder::new(file);
+    let mut archive = TarArchive::new(decoder);
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        entry.unpack_in(output_dir)?;
+    }
+    Ok(())
+}
+
 impl App {
     pub fn dired_show_details(&self) -> bool {
         self.dired_show_details
@@ -661,14 +738,19 @@ impl App {
             self.status = "No dired entry selected".to_string();
             return;
         };
-        let Some(state) = self.current_dired_state() else {
+        let Some((path, is_dir)) = self.current_dired_state().and_then(|state| {
+            state
+                .entries
+                .get(index)
+                .map(|entry| (entry.path.clone(), entry.is_dir))
+        }) else {
             return;
         };
-        let Some(entry) = state.entries.get(index) else {
-            self.status = "No dired entry selected".to_string();
+        if !is_dir && let Some(format) = dired_extractable_format(&path) {
+            self.dired_prompt_extract_confirmation(path, format);
             return;
-        };
-        let _ = self.open_path(entry.path.clone());
+        }
+        let _ = self.open_path(path);
     }
 
     fn dired_selected_paths(&self) -> Vec<PathBuf> {
@@ -871,6 +953,7 @@ impl App {
         self.pending_dired_rename_source = None;
         self.pending_dired_add_dir = None;
         self.pending_dired_archive = None;
+        self.pending_dired_extract = None;
         self.pending_dired_delete_paths = Some(paths);
         self.focus = Focus::Minibuffer(MinibufferMode::ConfirmDiredDelete);
         self.minibuffer.prompt = format!("Delete {count} entries? (y/n) ");
@@ -925,6 +1008,7 @@ impl App {
         self.pending_dired_add_dir = None;
         self.pending_dired_delete_paths = None;
         self.pending_dired_archive = None;
+        self.pending_dired_extract = None;
         self.focus = Focus::Minibuffer(MinibufferMode::DiredRename);
         self.minibuffer.prompt = format!("Rename {} to: ", entry_name);
         self.minibuffer.input = entry_name;
@@ -984,6 +1068,7 @@ impl App {
         self.pending_dired_rename_source = None;
         self.pending_dired_delete_paths = None;
         self.pending_dired_archive = None;
+        self.pending_dired_extract = None;
         self.pending_dired_add_dir = Some(cwd);
         self.focus = Focus::Minibuffer(MinibufferMode::DiredAdd);
         self.minibuffer.prompt = "Add file (or dir ending with /): ".to_string();
@@ -1067,6 +1152,7 @@ impl App {
         self.pending_dired_rename_source = None;
         self.pending_dired_add_dir = None;
         self.pending_dired_delete_paths = None;
+        self.pending_dired_extract = None;
         self.pending_dired_archive = Some(PendingDiredArchive {
             paths,
             output_path,
@@ -1120,6 +1206,74 @@ impl App {
             }
             Err(err) => {
                 self.status = format!("Archive failed: {err}");
+            }
+        }
+    }
+
+    pub(super) fn dired_prompt_extract_confirmation(
+        &mut self,
+        archive_path: PathBuf,
+        format: DiredExtractFormat,
+    ) {
+        let Some(cwd) = self.current_dired_state().map(|state| state.cwd.clone()) else {
+            return;
+        };
+        let output_dir = next_extract_output_dir(self.fs.as_ref(), &cwd, &archive_path);
+        let archive_name = archive_path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| archive_path.display().to_string());
+        let output_name = output_dir
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| output_dir.display().to_string());
+
+        self.pending_dired_rename_source = None;
+        self.pending_dired_add_dir = None;
+        self.pending_dired_delete_paths = None;
+        self.pending_dired_archive = None;
+        self.pending_dired_extract = Some(PendingDiredExtract {
+            archive_path,
+            output_dir,
+            format,
+        });
+        self.focus = Focus::Minibuffer(MinibufferMode::ConfirmDiredExtract);
+        self.minibuffer.prompt = format!("Extract {archive_name} to {output_name}/? (y/n) ");
+        self.minibuffer.input.clear();
+        self.minibuffer.candidates.clear();
+        self.minibuffer.selected = 0;
+        self.status = "Type y to extract or n to cancel".to_string();
+    }
+
+    pub(super) fn resolve_dired_extract_confirmation(&mut self, confirm: bool) {
+        let Some(pending) = self.pending_dired_extract.take() else {
+            self.status = "No pending dired extract".to_string();
+            self.focus = Focus::Editor;
+            return;
+        };
+        if !confirm {
+            self.focus = Focus::Editor;
+            self.status = "Extract cancelled".to_string();
+            return;
+        }
+
+        let result = match pending.format {
+            DiredExtractFormat::Zip => {
+                extract_zip_archive(&pending.archive_path, &pending.output_dir)
+            }
+            DiredExtractFormat::TarGz => {
+                extract_tar_gz_archive(&pending.archive_path, &pending.output_dir)
+            }
+        };
+        self.focus = Focus::Editor;
+        match result {
+            Ok(()) => {
+                self.invalidate_project_search_cache();
+                let _ = self.refresh_current_dired_buffer();
+                self.status = format!("Extracted to {}", pending.output_dir.display());
+            }
+            Err(err) => {
+                self.status = format!("Extract failed: {err}");
             }
         }
     }

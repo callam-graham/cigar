@@ -1,6 +1,6 @@
 use super::*;
 use crate::editor::DiredEntry;
-use crate::lsp::{CompletionEdit, CompletionItemData};
+use crate::lsp::{CompletionEdit, CompletionItemData, DiagnosticItem, GotoLocation};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::time::{SystemTime, UNIX_EPOCH};
 

@@ -11,6 +11,7 @@ use crate::app::{App, Focus, LineNumberMode, MinibufferMode, SplitOrientation};
 use crate::editor::{Buffer, DiredEntry, MajorMode};
 
 const TAB_WIDTH: usize = 4;
+const EDITOR_HORIZONTAL_PADDING: u16 = 1;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     frame.render_widget(
@@ -89,6 +90,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         } else {
             pane_area
         };
+        let content_area = inset_rect(content_area, EDITOR_HORIZONTAL_PADDING, 0);
         if content_area.width == 0 || content_area.height == 0 {
             continue;
         }
@@ -272,12 +274,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         let mini_area = layout[1];
         if minibuffer_has_completions {
             let mini_block = Block::default().borders(Borders::ALL).title("Minibuffer");
+            let mini_inner = mini_block.inner(mini_area);
             frame.render_widget(mini_block, mini_area);
 
             let inner_mini = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([Constraint::Length(1), Constraint::Min(1)])
-                .split(mini_area);
+                .split(mini_inner);
             mini_input_area = Some(inner_mini[0]);
 
             let input =
@@ -798,6 +801,20 @@ fn centered_rect(area: Rect, width_pct: u16, height: u16) -> Rect {
         y: area.y + (area.height.saturating_sub(h)) / 2,
         width: w,
         height: h,
+    }
+}
+
+fn inset_rect(area: Rect, horizontal: u16, vertical: u16) -> Rect {
+    let twice_horizontal = horizontal.saturating_mul(2);
+    let twice_vertical = vertical.saturating_mul(2);
+    if area.width <= twice_horizontal || area.height <= twice_vertical {
+        return area;
+    }
+    Rect {
+        x: area.x.saturating_add(horizontal),
+        y: area.y.saturating_add(vertical),
+        width: area.width.saturating_sub(twice_horizontal),
+        height: area.height.saturating_sub(twice_vertical),
     }
 }
 

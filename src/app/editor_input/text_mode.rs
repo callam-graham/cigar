@@ -86,6 +86,7 @@ pub(super) fn classify(
         (KeyCode::Backspace, _) => EditorAction::Backspace,
         (KeyCode::Delete, _) => EditorAction::DeleteForward,
         (KeyCode::Enter, _) => EditorAction::InsertNewline,
+        (KeyCode::Tab, _) => EditorAction::InsertChar('\t'),
         (KeyCode::Char(ch), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
             if let Some(closing) = super::paired_closing_delimiter(ch) {
                 EditorAction::InsertPairedDelimiter {

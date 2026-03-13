@@ -417,9 +417,27 @@ mod tests {
     }
 
     #[test]
+    fn javascript_highlight_produces_styled_spans() {
+        let mut syntax = SyntaxEngine::new(default_theme());
+        let mut buffer = Buffer::empty_for_path(44, PathBuf::from("sample.js"));
+        buffer.text = Rope::from_str("function greet(name) { return `hi ${name}`; }\n");
+        let highlighted = syntax.highlight_buffer(&buffer, Some("js"));
+        assert!(has_non_default_style(&highlighted));
+    }
+
+    #[test]
+    fn xml_highlight_produces_styled_spans() {
+        let mut syntax = SyntaxEngine::new(default_theme());
+        let mut buffer = Buffer::empty_for_path(45, PathBuf::from("sample.xml"));
+        buffer.text = Rope::from_str("<note><to>User</to></note>\n");
+        let highlighted = syntax.highlight_buffer(&buffer, Some("xml"));
+        assert!(has_non_default_style(&highlighted));
+    }
+
+    #[test]
     fn markdown_highlight_produces_styled_spans() {
         let mut syntax = SyntaxEngine::new(default_theme());
-        let mut buffer = Buffer::empty_for_path(44, PathBuf::from("sample.md"));
+        let mut buffer = Buffer::empty_for_path(46, PathBuf::from("sample.md"));
         buffer.text = Rope::from_str("# Heading\n- item\n");
         let highlighted = syntax.highlight_buffer(&buffer, Some("md"));
         assert!(has_non_default_style(&highlighted));

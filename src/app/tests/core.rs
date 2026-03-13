@@ -579,3 +579,147 @@ fn ctrl_alt_d_opens_consult_mark() {
     assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::MarkPicker));
     assert_eq!(app.minibuffer.prompt, "consult-mark ");
 }
+
+#[test]
+fn consult_mark_pushes_current_position_before_jump() {
+    let mut app = App::new().expect("app");
+    app.editor.current_mut().text = Rope::from_str("one\ntwo\nthree\n");
+    app.editor.current_mut().cursor = 8;
+    app.editor.current_mut().mark_ring = vec![1];
+
+    app.execute_candidate(CandidateAction::Mark(1));
+
+    assert_eq!(app.editor.current().cursor, 1);
+    assert_eq!(app.editor.current().mark_ring, vec![1, 8]);
+}
+
+#[test]
+fn tab_inserts_literal_tab_character() {
+    let mut app = App::new().expect("app");
+    app.editor.current_mut().text = Rope::from_str("ab");
+    app.editor.current_mut().cursor = 1;
+
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+
+    assert_eq!(app.editor.current().text.to_string(), "a\tb");
+    assert_eq!(app.editor.current().cursor, 2);
+}
+
+#[test]
+fn jump_line_pushes_current_position_before_jump() {
+    let mut app = App::new().expect("app");
+    app.editor.current_mut().text = Rope::from_str("one\ntwo\nthree\n");
+    app.editor.current_mut().set_cursor_line_col(0, 1);
+    app.update_viewport_rows(10);
+    let origin = app.editor.current().cursor;
+
+    app.open_jump_line_prompt();
+    let current_line = app.editor.current().line_col().0;
+    let target = app
+        .filtered_jump_targets()
+        .into_iter()
+        .find(|target| target.line != current_line)
+        .expect("non-current line jump target");
+    let target_line = target.line;
+    app.jump_to_target(&target);
+
+    assert_eq!(app.editor.current().line_col().0, target_line);
+    assert_eq!(app.editor.current().mark_ring, vec![origin]);
+}
+
+#[test]
+fn jump_char_does_not_push_mark() {
+    let mut app = App::new().expect("app");
+    app.editor.current_mut().text = Rope::from_str("alpha beta gamma\n");
+    app.editor.current_mut().cursor = 0;
+
+    app.open_jump_hint_prompt('g');
+    let target = app
+        .filtered_jump_targets()
+        .into_iter()
+        .next()
+        .expect("char jump target");
+    app.jump_to_target(&target);
+
+    assert!(app.editor.current().mark_ring.is_empty());
+}
+
+#[test]
+fn consult_ripgrep_pushes_mark_on_origin_buffer() {
+    let tmp = unique_tmp_dir();
+    let origin = tmp.join("origin.rs");
+    let dest = tmp.join("dest.rs");
+    fs::write(&origin, "alpha\nbeta\n").expect("write origin");
+    fs::write(&dest, "one\ntwo\n").expect("write dest");
+
+    let mut app = App::new().expect("app");
+    app.open_path(&origin).expect("open origin");
+    let origin_idx = app.editor.current_buffer;
+    app.editor.current_mut().cursor = 4;
+
+    app.execute_candidate(CandidateAction::Ripgrep {
+        path: dest.clone(),
+        line: 2,
+        col: 1,
+    });
+
+    assert_eq!(app.editor.buffers[origin_idx].mark_ring, vec![4]);
+    assert_eq!(app.editor.current().path.as_deref(), Some(dest.as_path()));
+    assert_eq!(app.editor.current().line_col(), (1, 0));
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn lsp_goto_definition_pushes_mark_on_origin_buffer() {
+    let tmp = unique_tmp_dir();
+    let origin = tmp.join("origin.rs");
+    let dest = tmp.join("dest.rs");
+    fs::write(&origin, "fn main() {\n    target();\n}\n").expect("write origin");
+    fs::write(&dest, "fn target() {}\n").expect("write dest");
+
+    let mut app = App::new().expect("app");
+    app.open_path(&origin).expect("open origin");
+    let origin_idx = app.editor.current_buffer;
+    app.editor.current_mut().set_cursor_line_col(1, 4);
+    let origin_cursor = app.editor.current().cursor;
+
+    app.lsp.set_mock_goto_definition(Ok(Some(GotoLocation {
+        path: dest.clone(),
+        line: 0,
+        col: 3,
+    })));
+
+    app.lsp_goto_definition();
+
+    assert_eq!(app.editor.buffers[origin_idx].mark_ring, vec![origin_cursor]);
+    assert_eq!(app.editor.current().path.as_deref(), Some(dest.as_path()));
+    assert_eq!(app.editor.current().line_col(), (0, 3));
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn lsp_diagnostic_jump_pushes_mark_before_move() {
+    let tmp = unique_tmp_dir();
+    let path = tmp.join("diag.rs");
+    fs::write(&path, "first\nsecond\nthird\n").expect("write file");
+
+    let mut app = App::new().expect("app");
+    app.open_path(&path).expect("open file");
+    app.editor.current_mut().set_cursor_line_col(0, 0);
+    let origin_cursor = app.editor.current().cursor;
+    app.lsp.set_test_diagnostics(
+        &path,
+        vec![DiagnosticItem {
+            line: 2,
+            col: 1,
+            severity: 1,
+            message: "problem".to_string(),
+        }],
+    );
+
+    app.lsp_diag_jump(true);
+
+    assert_eq!(app.editor.current().mark_ring, vec![origin_cursor]);
+    assert_eq!(app.editor.current().line_col(), (2, 1));
+    let _ = fs::remove_dir_all(tmp);
+}

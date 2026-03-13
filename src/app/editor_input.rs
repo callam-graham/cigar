@@ -549,6 +549,14 @@ impl App {
             }
             return;
         }
+        if matches!(mode, MinibufferMode::ConfirmDiredExtract) {
+            match ch.to_ascii_lowercase() {
+                'y' => self.resolve_dired_extract_confirmation(true),
+                'n' => self.resolve_dired_extract_confirmation(false),
+                _ => self.status = "Type y or n".to_string(),
+            }
+            return;
+        }
         if matches!(mode, MinibufferMode::ConfirmDiredDelete) {
             match ch.to_ascii_lowercase() {
                 'y' => self.resolve_dired_delete_confirmation(true),

@@ -1,7 +1,12 @@
 use super::*;
+use std::io::Write;
 use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
 use tar::Archive as TarArchive;
+use tar::Builder as TarBuilder;
 use zip::ZipArchive;
+use zip::write::{ExtendedFileOptions, FileOptions, ZipWriter};
+use zip::CompressionMethod;
 
 fn test_home_dir() -> PathBuf {
     #[cfg(windows)]
@@ -270,6 +275,69 @@ fn dired_add_file_and_directory_via_minibuffer_prompt() {
     app.minibuffer.input = "new_dir/".to_string();
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
     assert!(dir.join("new_dir").is_dir());
+    assert_eq!(app.focus, Focus::Editor);
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn enter_on_zip_archive_prompts_and_extracts() {
+    let tmp = unique_tmp_dir();
+    let dir = tmp.join("dir");
+    fs::create_dir_all(&dir).expect("mkdir");
+    let archive_path = dir.join("bundle.zip");
+    let file = fs::File::create(&archive_path).expect("create zip");
+    let mut zip = ZipWriter::new(file);
+    let options = FileOptions::<ExtendedFileOptions>::default()
+        .compression_method(CompressionMethod::Stored);
+    zip.start_file("nested/hello.txt", options)
+        .expect("start zip entry");
+    zip.write_all(b"hello\n").expect("write zip entry");
+    zip.finish().expect("finish zip");
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    move_cursor_to_dired_path(&mut app, &archive_path);
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::ConfirmDiredExtract));
+    assert!(app.minibuffer.prompt.contains("bundle.zip"));
+
+    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+
+    let extracted = dir.join("bundle").join("nested").join("hello.txt");
+    assert_eq!(fs::read_to_string(&extracted).expect("read extracted"), "hello\n");
+    assert_eq!(app.focus, Focus::Editor);
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn enter_on_tar_gz_archive_prompts_and_extracts() {
+    let tmp = unique_tmp_dir();
+    let dir = tmp.join("dir");
+    fs::create_dir_all(&dir).expect("mkdir");
+    let archive_path = dir.join("bundle.tar.gz");
+    let file = fs::File::create(&archive_path).expect("create tar.gz");
+    let encoder = GzEncoder::new(file, flate2::Compression::default());
+    let mut builder = TarBuilder::new(encoder);
+    let mut header = tar::Header::new_gnu();
+    let body = b"hello tar\n";
+    header.set_size(body.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    builder
+        .append_data(&mut header, "nested/hello.txt", &body[..])
+        .expect("append tar entry");
+    let encoder = builder.into_inner().expect("finish tar builder");
+    encoder.finish().expect("finish gzip stream");
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    move_cursor_to_dired_path(&mut app, &archive_path);
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::ConfirmDiredExtract));
+    assert!(app.minibuffer.prompt.contains("bundle.tar.gz"));
+
+    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+
+    let extracted = dir.join("bundle").join("nested").join("hello.txt");
+    assert_eq!(fs::read_to_string(&extracted).expect("read extracted"), "hello tar\n");
     assert_eq!(app.focus, Focus::Editor);
     let _ = fs::remove_dir_all(tmp);
 }
