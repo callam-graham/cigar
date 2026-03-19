@@ -4,7 +4,7 @@
 `cigar` is a terminal text editor implemented in Rust. The architecture is split into:
 - app orchestration and command/minibuffer flows
 - editor core state and editing semantics (including multi-cursor)
-- buffer major modes (text and dired)
+- buffer major modes (text, dired, agenda, terminal)
 - rendering/UI
 - LSP process and protocol integration
 - syntax highlighting
@@ -75,6 +75,8 @@ Editor data model and editing semantics.
 - Defines major-mode data model:
   - `MajorMode::Text`
   - `MajorMode::Dired(DiredState)`
+  - `MajorMode::Agenda(AgendaState)`
+  - `MajorMode::Terminal(TerminalState)`
   - dired entry metadata used by UI/details rendering.
 - Tracks `text_revision` to signal text mutations to rendering/highlighting caches.
 - Implements multi-cursor behavior:
@@ -94,6 +96,7 @@ Ratatui rendering layer.
   - leader help popup
   - dired goto popup
   - diagnostics panel and hover popup.
+- Renders terminal buffers as terminal screen text without syntax highlighting.
 - Uses dired-specific row rendering for dired buffers (icons, extension-based colors, optional details columns).
 - Suppresses line-number gutter for dired buffers.
 - Text buffers can render line numbers in three modes: `none` (default), `relative`, or `absolute`.
@@ -146,7 +149,7 @@ Syntax highlighting engine.
 1. `main` creates `App` and enters app run loop.
 2. Run loop polls LSP, draws UI, reads key events.
 3. Input handlers in `app/editor_input.rs` route by major mode and call app actions.
-4. Text/cursor/selection mutations happen in `editor::Buffer`; dired operations happen in app-level dired flows.
+4. Text/cursor/selection mutations happen in `editor::Buffer`; dired operations happen in app-level dired flows; terminal buffers stream PTY output through app-managed terminal sessions.
 5. App syncs text-buffer changes to LSP (`did_open/did_change/did_save`).
 6. Pane state in `app/panes.rs` decides which buffer(s) and viewport(s) are active/visible.
 7. UI asks syntax engine for highlighted `Text` per visible text buffer and uses dired renderer for dired buffers.
@@ -160,6 +163,7 @@ Syntax highlighting engine.
 - When changing keybindings, update `KEYBINDINGS.md` in the repository root in the same change.
 - Editing semantics that vary by file type but still operate on text buffers should live in `src/editor.rs`; path-based/mode selection can stay in `src/app/`.
 - Dired filesystem behaviors (navigation, refresh, copy/move/delete, goto destinations) belong in `src/app/dired.rs`.
+- Terminal PTY lifecycle, shell spawning, and terminal-mode input forwarding belong in app-level orchestration, not `src/ui.rs`.
 - Keep dired rendering-only concerns in `src/ui.rs`; avoid moving file operation semantics into UI.
 - LSP protocol handling changes belong in `src/lsp.rs`; keep app layer on domain-level operations.
 - Keep pane/split invariants in `src/app/panes.rs` (avoid duplicating pane-selection logic in UI/input modules).

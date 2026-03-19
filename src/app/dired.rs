@@ -483,7 +483,7 @@ impl App {
             .editor
             .buffers
             .iter()
-            .filter(|buffer| matches!(buffer.major_mode, MajorMode::Dired(_)))
+            .filter(|buffer| buffer.is_dired_mode())
             .map(|buffer| buffer.id)
             .collect::<Vec<_>>();
 
@@ -597,7 +597,7 @@ impl App {
         }
 
         let buffer = self.editor.current();
-        if matches!(buffer.major_mode, MajorMode::Text)
+        if buffer.is_text_mode()
             && let Some(path) = buffer.path.as_ref()
             && let Some(parent) = path.parent()
         {
@@ -952,11 +952,7 @@ impl App {
             return;
         }
         let count = paths.len();
-        self.pending_dired_rename_source = None;
-        self.pending_dired_add_dir = None;
-        self.pending_dired_archive = None;
-        self.pending_dired_extract = None;
-        self.pending_dired_delete_paths = Some(paths);
+        self.pending_dired = Some(PendingDiredAction::Delete { paths });
         self.focus = Focus::Minibuffer(MinibufferMode::ConfirmDiredDelete);
         self.minibuffer.prompt = format!("Delete {count} entries? (y/n) ");
         self.minibuffer.input.clear();
@@ -966,7 +962,7 @@ impl App {
     }
 
     pub(super) fn resolve_dired_delete_confirmation(&mut self, confirm: bool) {
-        let Some(paths) = self.pending_dired_delete_paths.take() else {
+        let Some(PendingDiredAction::Delete { paths }) = self.pending_dired.take() else {
             self.status = "No pending dired delete".to_string();
             self.focus = Focus::Editor;
             return;
@@ -1006,11 +1002,7 @@ impl App {
             return;
         };
 
-        self.pending_dired_rename_source = Some(entry_path);
-        self.pending_dired_add_dir = None;
-        self.pending_dired_delete_paths = None;
-        self.pending_dired_archive = None;
-        self.pending_dired_extract = None;
+        self.pending_dired = Some(PendingDiredAction::Rename { source: entry_path });
         self.focus = Focus::Minibuffer(MinibufferMode::DiredRename);
         self.minibuffer.prompt = format!("Rename {} to: ", entry_name);
         self.minibuffer.input = entry_name;
@@ -1020,7 +1012,7 @@ impl App {
     }
 
     pub(super) fn resolve_dired_rename_submit(&mut self) {
-        let Some(source) = self.pending_dired_rename_source.take() else {
+        let Some(PendingDiredAction::Rename { source }) = self.pending_dired.take() else {
             self.status = "No pending dired rename".to_string();
             self.focus = Focus::Editor;
             return;
@@ -1032,7 +1024,7 @@ impl App {
         };
         let input = self.minibuffer.input.trim();
         if input.is_empty() {
-            self.pending_dired_rename_source = Some(source);
+            self.pending_dired = Some(PendingDiredAction::Rename { source });
             self.status = "Expected new file name".to_string();
             return;
         }
@@ -1044,7 +1036,7 @@ impl App {
             return;
         }
         if self.fs.path_exists(&destination) {
-            self.pending_dired_rename_source = Some(source);
+            self.pending_dired = Some(PendingDiredAction::Rename { source });
             self.status = format!("Rename failed: {} already exists", destination.display());
             return;
         }
@@ -1057,7 +1049,7 @@ impl App {
                 self.status = format!("Renamed to {}", destination.display());
             }
             Err(err) => {
-                self.pending_dired_rename_source = Some(source);
+                self.pending_dired = Some(PendingDiredAction::Rename { source });
                 self.status = format!("Rename failed: {err}");
             }
         }
@@ -1067,11 +1059,7 @@ impl App {
         let Some(cwd) = self.current_dired_state().map(|state| state.cwd.clone()) else {
             return;
         };
-        self.pending_dired_rename_source = None;
-        self.pending_dired_delete_paths = None;
-        self.pending_dired_archive = None;
-        self.pending_dired_extract = None;
-        self.pending_dired_add_dir = Some(cwd);
+        self.pending_dired = Some(PendingDiredAction::Add { cwd });
         self.focus = Focus::Minibuffer(MinibufferMode::DiredAdd);
         self.minibuffer.prompt = "Add file (or dir ending with /): ".to_string();
         self.minibuffer.input.clear();
@@ -1081,7 +1069,7 @@ impl App {
     }
 
     pub(super) fn resolve_dired_add_submit(&mut self) {
-        let Some(cwd) = self.pending_dired_add_dir.clone() else {
+        let Some(PendingDiredAction::Add { cwd }) = self.pending_dired.clone() else {
             self.status = "No pending dired add".to_string();
             self.focus = Focus::Editor;
             return;
@@ -1115,7 +1103,7 @@ impl App {
         };
         match result {
             Ok(()) => {
-                self.pending_dired_add_dir = None;
+                self.pending_dired = None;
                 self.focus = Focus::Editor;
                 self.invalidate_project_search_cache();
                 let _ = self.refresh_current_dired_buffer();
@@ -1151,15 +1139,11 @@ impl App {
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_else(|| output_path.display().to_string());
 
-        self.pending_dired_rename_source = None;
-        self.pending_dired_add_dir = None;
-        self.pending_dired_delete_paths = None;
-        self.pending_dired_extract = None;
-        self.pending_dired_archive = Some(PendingDiredArchive {
+        self.pending_dired = Some(PendingDiredAction::Archive(PendingDiredArchive {
             paths,
             output_path,
             format,
-        });
+        }));
         self.focus = Focus::Minibuffer(MinibufferMode::ConfirmDiredArchive);
         self.minibuffer.prompt =
             format!("Create {display_name} from {entry_count} entries? (y/n) ");
@@ -1170,7 +1154,7 @@ impl App {
     }
 
     pub(super) fn resolve_dired_archive_confirmation(&mut self, confirm: bool) {
-        let Some(pending) = self.pending_dired_archive.take() else {
+        let Some(PendingDiredAction::Archive(pending)) = self.pending_dired.take() else {
             self.status = "No pending dired archive".to_string();
             self.focus = Focus::Editor;
             return;
@@ -1231,15 +1215,11 @@ impl App {
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_else(|| output_dir.display().to_string());
 
-        self.pending_dired_rename_source = None;
-        self.pending_dired_add_dir = None;
-        self.pending_dired_delete_paths = None;
-        self.pending_dired_archive = None;
-        self.pending_dired_extract = Some(PendingDiredExtract {
+        self.pending_dired = Some(PendingDiredAction::Extract(PendingDiredExtract {
             archive_path,
             output_dir,
             format,
-        });
+        }));
         self.focus = Focus::Minibuffer(MinibufferMode::ConfirmDiredExtract);
         self.minibuffer.prompt = format!("Extract {archive_name} to {output_name}/? (y/n) ");
         self.minibuffer.input.clear();
@@ -1249,7 +1229,7 @@ impl App {
     }
 
     pub(super) fn resolve_dired_extract_confirmation(&mut self, confirm: bool) {
-        let Some(pending) = self.pending_dired_extract.take() else {
+        let Some(PendingDiredAction::Extract(pending)) = self.pending_dired.take() else {
             self.status = "No pending dired extract".to_string();
             self.focus = Focus::Editor;
             return;

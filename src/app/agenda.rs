@@ -443,7 +443,7 @@ fn replace_line(text: &str, source_line: usize, replacement: &str) -> Result<Str
 impl App {
     fn read_agenda_text(&self, path: &PathBuf) -> Result<String> {
         if let Some(idx) = self.editor.find_buffer_by_path(path)
-            && matches!(self.editor.buffers[idx].major_mode, MajorMode::Text)
+            && self.editor.buffers[idx].is_text_mode()
         {
             return Ok(self.editor.buffers[idx].text.to_string());
         }
@@ -453,7 +453,7 @@ impl App {
     fn write_agenda_text(&mut self, path: &PathBuf, text: String) -> Result<()> {
         fs::write(path, &text)?;
         if let Some(idx) = self.editor.find_buffer_by_path(path)
-            && matches!(self.editor.buffers[idx].major_mode, MajorMode::Text)
+            && self.editor.buffers[idx].is_text_mode()
         {
             self.editor.buffers[idx].replace_text(&text, false);
         }
@@ -482,7 +482,7 @@ impl App {
         self.editor
             .buffers
             .iter()
-            .position(|buffer| matches!(buffer.major_mode, MajorMode::Agenda(_)))
+            .position(|buffer| buffer.is_agenda_mode())
     }
 
     pub(super) fn agenda_categories_candidates(&self) -> Vec<Candidate> {
@@ -531,7 +531,7 @@ impl App {
             }
             return;
         }
-        self.pending_agenda_action = Some(action);
+        self.pending_agenda = Some(PendingAgendaState::Create(action));
         self.focus = Focus::Minibuffer(MinibufferMode::ConfirmCreateAgenda);
         self.minibuffer.prompt = format!("Create {}? (y/n) ", path.display());
         self.minibuffer.input.clear();
@@ -541,7 +541,10 @@ impl App {
     }
 
     pub(super) fn resolve_create_agenda_confirmation(&mut self, create: bool) {
-        let action = self.pending_agenda_action.take();
+        let action = match self.pending_agenda.take() {
+            Some(PendingAgendaState::Create(action)) => Some(action),
+            _ => None,
+        };
         let Some(path) = agenda_file_path() else {
             self.status = "Home directory is not available".to_string();
             self.focus = Focus::Editor;
@@ -783,8 +786,7 @@ impl App {
 
     pub(super) fn cancel_calendar(&mut self) {
         self.calendar_popup = None;
-        self.pending_agenda_capture = None;
-        self.pending_agenda_edit = None;
+        self.pending_agenda = None;
         self.focus = Focus::Editor;
         self.status = "Cancelled".to_string();
     }
@@ -806,7 +808,7 @@ impl App {
     fn apply_calendar_date(&mut self, mode: MinibufferMode, value: Option<String>) {
         match mode {
             MinibufferMode::AgendaCaptureDueDate => {
-                let Some(capture) = &mut self.pending_agenda_capture else {
+                let Some(PendingAgendaState::Capture(capture)) = &mut self.pending_agenda else {
                     self.status = "No agenda capture in progress".to_string();
                     self.focus = Focus::Editor;
                     return;
@@ -826,7 +828,7 @@ impl App {
                 self.status = "Choose a category".to_string();
             }
             MinibufferMode::AgendaEditDueDate => {
-                let Some(edit) = self.pending_agenda_edit.clone() else {
+                let Some(PendingAgendaState::Edit(edit)) = self.pending_agenda.clone() else {
                     self.status = "No agenda edit in progress".to_string();
                     self.focus = Focus::Editor;
                     return;
@@ -859,7 +861,7 @@ impl App {
                     self.focus = Focus::Editor;
                     return;
                 }
-                self.pending_agenda_edit = None;
+                self.pending_agenda = None;
                 if let Err(err) = self.open_agenda_summary(Some(edit.source_line), true) {
                     self.status = format!("Failed to refresh agenda: {err}");
                     return;
@@ -873,13 +875,13 @@ impl App {
     }
 
     fn start_agenda_capture(&mut self) {
-        self.pending_agenda_capture = Some(PendingAgendaCapture {
+        self.pending_agenda = Some(PendingAgendaState::Capture(PendingAgendaCapture {
             description: String::new(),
             due_date: None,
             category: "General".to_string(),
             priority: AgendaPriority::Neutral,
             link: self.selection_link_for_capture(),
-        });
+        }));
         self.focus = Focus::Minibuffer(MinibufferMode::AgendaCaptureDescription);
         self.minibuffer.prompt = "agenda task ".to_string();
         self.minibuffer.input.clear();
@@ -894,7 +896,7 @@ impl App {
             self.status = "Task description is required".to_string();
             return;
         }
-        let Some(capture) = &mut self.pending_agenda_capture else {
+        let Some(PendingAgendaState::Capture(capture)) = &mut self.pending_agenda else {
             self.status = "No agenda capture in progress".to_string();
             return;
         };
@@ -928,7 +930,7 @@ impl App {
             self.status = "Choose a valid agenda category".to_string();
             return;
         };
-        let Some(capture) = &mut self.pending_agenda_capture else {
+        let Some(PendingAgendaState::Capture(capture)) = &mut self.pending_agenda else {
             self.status = "No agenda capture in progress".to_string();
             return;
         };
@@ -960,7 +962,7 @@ impl App {
             self.status = "Choose a valid agenda priority".to_string();
             return;
         };
-        let Some(capture) = self.pending_agenda_capture.take() else {
+        let Some(PendingAgendaState::Capture(capture)) = self.pending_agenda.take() else {
             self.status = "No agenda capture in progress".to_string();
             return;
         };
@@ -1012,10 +1014,10 @@ impl App {
             self.status = "No agenda task selected".to_string();
             return;
         };
-        self.pending_agenda_edit = Some(PendingAgendaEdit {
+        self.pending_agenda = Some(PendingAgendaState::Edit(PendingAgendaEdit {
             source_line: task.source_line,
             kind: AgendaEditKind::Description,
-        });
+        }));
         self.focus = Focus::Minibuffer(MinibufferMode::AgendaEditDescription);
         self.minibuffer.prompt = "agenda edit ".to_string();
         self.minibuffer.input = task.description;
@@ -1029,10 +1031,10 @@ impl App {
             self.status = "No agenda task selected".to_string();
             return;
         };
-        self.pending_agenda_edit = Some(PendingAgendaEdit {
+        self.pending_agenda = Some(PendingAgendaState::Edit(PendingAgendaEdit {
             source_line: task.source_line,
             kind: AgendaEditKind::DueDate,
-        });
+        }));
         let initial = task
             .due_date
             .as_deref()
@@ -1046,10 +1048,10 @@ impl App {
             self.status = "No agenda task selected".to_string();
             return;
         };
-        self.pending_agenda_edit = Some(PendingAgendaEdit {
+        self.pending_agenda = Some(PendingAgendaState::Edit(PendingAgendaEdit {
             source_line: task.source_line,
             kind: AgendaEditKind::Category,
-        });
+        }));
         self.focus = Focus::Minibuffer(MinibufferMode::AgendaEditCategory);
         self.minibuffer.prompt = "agenda category ".to_string();
         self.minibuffer.input = task.category;
@@ -1064,7 +1066,7 @@ impl App {
     }
 
     pub(super) fn resolve_agenda_edit_submit(&mut self) {
-        let Some(edit) = self.pending_agenda_edit.clone() else {
+        let Some(PendingAgendaState::Edit(edit)) = self.pending_agenda.clone() else {
             self.status = "No agenda edit in progress".to_string();
             return;
         };
@@ -1130,7 +1132,7 @@ impl App {
             self.status = format!("Failed to write {}: {err}", path.display());
             return;
         }
-        self.pending_agenda_edit = None;
+        self.pending_agenda = None;
         self.minibuffer.input.clear();
         self.minibuffer.candidates.clear();
         self.minibuffer.selected = 0;

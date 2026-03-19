@@ -381,13 +381,16 @@ fn cancelling_agenda_capture_calendar_clears_pending_state() {
 
     assert_eq!(app.focus, Focus::Calendar(MinibufferMode::AgendaCaptureDueDate));
     assert!(app.calendar_popup.is_some());
-    assert!(app.pending_agenda_capture.is_some());
+    assert!(matches!(
+        app.pending_agenda,
+        Some(PendingAgendaState::Capture(_))
+    ));
 
     app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
 
     assert_eq!(app.focus, Focus::Editor);
     assert!(app.calendar_popup.is_none());
-    assert!(app.pending_agenda_capture.is_none());
+    assert!(app.pending_agenda.is_none());
     assert_eq!(app.status, "Cancelled");
     assert_eq!(fs::read_to_string(&agenda_path).expect("read agenda"), "");
 
@@ -413,13 +416,13 @@ fn cancelling_agenda_edit_calendar_clears_pending_state() {
 
     assert_eq!(app.focus, Focus::Calendar(MinibufferMode::AgendaEditDueDate));
     assert!(app.calendar_popup.is_some());
-    assert!(app.pending_agenda_edit.is_some());
+    assert!(matches!(app.pending_agenda, Some(PendingAgendaState::Edit(_))));
 
     app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
 
     assert_eq!(app.focus, Focus::Editor);
     assert!(app.calendar_popup.is_none());
-    assert!(app.pending_agenda_edit.is_none());
+    assert!(app.pending_agenda.is_none());
     assert_eq!(app.status, "Cancelled");
     assert!(matches!(app.editor.current().major_mode, MajorMode::Agenda(_)));
 

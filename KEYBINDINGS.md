@@ -7,6 +7,7 @@
 - `Ctrl+Z`: Undo
 - `Ctrl+Shift+Z`: Redo
 - `Alt+X` or `F4`: Open command minibuffer
+- `F7`: Open a terminal buffer
 - `Ctrl+Alt+Shift+D`: Open dired in the current working directory
 - `Ctrl+Alt+Z`: Comment the current line using a file-type-aware comment token (fallback `#`)
 - `F5`: Close split and keep the focused pane
@@ -19,6 +20,7 @@
 - In markdown files, pressing `Enter` on a `-` list item continues the list; pressing `Enter` on an empty `-` item exits the list
 - `Dired` mode: Directory browser as a normal text buffer
 - `Agenda` mode: Markdown-backed task summary sourced from `~/Notes/agenda.md`
+- `Terminal` mode: Built-in shell buffer backed by a PTY on Linux and ConPTY on Windows
 - Universal bindings in all major modes: `F2`, `F3`, `F4`, `F5`, plus consult flows (`consult-buffer`, `consult-find`, `consult-ripgrep`, `consult-line`, `consult-mark`)
 - `M-x new-note`: Create and open a timestamped markdown note in `~/Notes`
 
@@ -81,6 +83,14 @@
 - `g`: Refresh the agenda summary
 - `a`: Start task capture from agenda mode
 
+## Terminal Mode
+- `M-x terminal`: Open a shell in the current working directory
+- On Linux, `M-x terminal` prefers `nu` when the `nu` command is available; otherwise it falls back to the normal default shell
+- Most keys are sent directly to the terminal process instead of editing the buffer
+- Reserved editor keys in terminal buffers: `Alt+X`, `F4`, `F5`, `F7`, `F8`, `Ctrl+Q`
+- `Ctrl+Shift+V`: Paste the editor clipboard into the terminal
+- Terminal buffers are not file-backed and cannot be saved
+
 ## Jump / Avy-style
 - `F2` or `Alt+;`: Jump-to-char flow
 - `Ctrl+Alt+'`: Jump-to-line flow
@@ -129,6 +139,7 @@ Press `Ctrl+Alt+C`, then one of:
 - `M-x agenda`: Open agenda summary
 - `M-x agenda-capture`: Capture a task into `~/Notes/agenda.md`
 - `M-x new-note`: Create and open a timestamped markdown note in `~/Notes`
+- `M-x terminal`: Open a terminal buffer using the default shell
 
 ## Minibuffer
 - `Enter`: Accept current input/selection
