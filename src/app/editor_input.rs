@@ -1,6 +1,7 @@
 use super::*;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+mod agenda_mode;
 mod dired_mode;
 mod minibuffer_mode;
 mod text_mode;
@@ -67,6 +68,14 @@ enum EditorAction {
     DiredFilter,
     DiredArchiveZip,
     DiredArchiveTarGz,
+    AgendaOpenSource,
+    AgendaToggleDone,
+    AgendaEditDueDate,
+    AgendaEditCategory,
+    AgendaEditDescription,
+    AgendaFollowLink,
+    AgendaRefresh,
+    AgendaCapture,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -96,6 +105,7 @@ impl App {
         match self.focus {
             Focus::Editor => self.handle_editor_key(key),
             Focus::Minibuffer(mode) => self.handle_minibuffer_key(key, mode),
+            Focus::Calendar(mode) => self.handle_calendar_key(key, mode),
         }
     }
 
@@ -117,7 +127,7 @@ impl App {
         {
             self.pending_input = PendingInput::Leader;
             self.status =
-                "Leader active: Ctrl+Alt+C buffer, c find, r ripgrep, s regex-cursors, S line-cursors, l goto-line, n line-numbers, Home text-start, h split-h, v split-v"
+                "Leader active: a agenda, k capture-task, n new-note, N line-numbers, Ctrl+Alt+C buffer, c find, r ripgrep, s regex-cursors, S line-cursors, l goto-line, Home text-start, h split-h, v split-v"
                     .to_string();
             return;
         }
@@ -145,6 +155,8 @@ impl App {
         let selecting = key.modifiers.contains(KeyModifiers::SHIFT);
         let action = if matches!(self.editor.current().major_mode, MajorMode::Text) {
             self.classify_editor_action(key, selecting)
+        } else if matches!(self.editor.current().major_mode, MajorMode::Agenda(_)) {
+            self.classify_agenda_action(key, self.viewport_rows)
         } else {
             self.classify_dired_action(key)
         };
@@ -163,6 +175,10 @@ impl App {
 
     fn classify_dired_action(&self, key: KeyEvent) -> Option<EditorAction> {
         dired_mode::classify(key, self.viewport_rows)
+    }
+
+    fn classify_agenda_action(&self, key: KeyEvent, viewport_rows: usize) -> Option<EditorAction> {
+        agenda_mode::classify(key, viewport_rows)
     }
 
     fn execute_editor_action(&mut self, action: EditorAction) {
@@ -348,6 +364,14 @@ impl App {
             EditorAction::DiredArchiveTarGz => {
                 self.dired_prompt_archive_confirmation(DiredArchiveFormat::TarGz)
             }
+            EditorAction::AgendaOpenSource => self.agenda_open_selected_source(),
+            EditorAction::AgendaToggleDone => self.agenda_toggle_done(),
+            EditorAction::AgendaEditDueDate => self.prompt_agenda_edit_due_date(),
+            EditorAction::AgendaEditCategory => self.prompt_agenda_edit_category(),
+            EditorAction::AgendaEditDescription => self.prompt_agenda_edit_description(),
+            EditorAction::AgendaFollowLink => self.agenda_follow_link(),
+            EditorAction::AgendaRefresh => self.refresh_agenda_buffer(),
+            EditorAction::AgendaCapture => self.capture_agenda_command(),
         }
     }
 
@@ -362,6 +386,21 @@ impl App {
             (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'c') => {
                 self.clear_selection();
                 self.open_find_file_picker();
+            }
+            (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'k') => {
+                self.capture_agenda_command();
+            }
+            (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'a') => {
+                self.clear_selection();
+                self.open_agenda_command();
+            }
+            (KeyCode::Char(ch), m)
+                if m.contains(KeyModifiers::SHIFT) && ch.eq_ignore_ascii_case(&'n') =>
+            {
+                self.toggle_line_number_mode();
+            }
+            (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'n') => {
+                self.new_note_command();
             }
             (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'r') => {
                 self.clear_selection();
@@ -378,9 +417,6 @@ impl App {
             (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'l') => {
                 self.clear_selection();
                 self.open_goto_line_number_prompt();
-            }
-            (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'n') => {
-                self.toggle_line_number_mode();
             }
             (KeyCode::Home, _) => {
                 self.clear_selection();
@@ -431,6 +467,22 @@ impl App {
     fn handle_minibuffer_key(&mut self, key: KeyEvent, mode: MinibufferMode) {
         if let Some(action) = self.classify_minibuffer_action(key, mode) {
             self.execute_minibuffer_action(action, mode);
+        }
+    }
+
+    fn handle_calendar_key(&mut self, key: KeyEvent, mode: MinibufferMode) {
+        match key.code {
+            KeyCode::Esc => self.cancel_calendar(),
+            KeyCode::Enter => self.accept_calendar(mode),
+            KeyCode::Left => self.move_calendar_selection(-1),
+            KeyCode::Right => self.move_calendar_selection(1),
+            KeyCode::Up => self.move_calendar_selection(-7),
+            KeyCode::Down => self.move_calendar_selection(7),
+            KeyCode::PageUp => self.move_calendar_by_month(-1),
+            KeyCode::PageDown => self.move_calendar_by_month(1),
+            KeyCode::Home => self.reset_calendar_to_today(),
+            KeyCode::Backspace | KeyCode::Delete => self.clear_calendar_selection(mode),
+            _ => {}
         }
     }
 
@@ -520,6 +572,22 @@ impl App {
             match ch.to_ascii_lowercase() {
                 'y' => self.resolve_create_file_confirmation(true),
                 'n' => self.resolve_create_file_confirmation(false),
+                _ => self.status = "Type y or n".to_string(),
+            }
+            return;
+        }
+        if matches!(mode, MinibufferMode::ConfirmCreateAgenda) {
+            match ch.to_ascii_lowercase() {
+                'y' => self.resolve_create_agenda_confirmation(true),
+                'n' => self.resolve_create_agenda_confirmation(false),
+                _ => self.status = "Type y or n".to_string(),
+            }
+            return;
+        }
+        if matches!(mode, MinibufferMode::ConfirmCreateNote) {
+            match ch.to_ascii_lowercase() {
+                'y' => self.resolve_create_note_confirmation(true),
+                'n' => self.resolve_create_note_confirmation(false),
                 _ => self.status = "Type y or n".to_string(),
             }
             return;

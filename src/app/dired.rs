@@ -572,14 +572,14 @@ impl App {
     pub(super) fn current_dired_state(&self) -> Option<&DiredState> {
         match &self.editor.current().major_mode {
             MajorMode::Dired(state) => Some(state),
-            MajorMode::Text => None,
+            _ => None,
         }
     }
 
     fn current_dired_state_mut(&mut self) -> Option<&mut DiredState> {
         match &mut self.editor.current_mut().major_mode {
             MajorMode::Dired(state) => Some(state),
-            MajorMode::Text => None,
+            _ => None,
         }
     }
 

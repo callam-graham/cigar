@@ -21,10 +21,49 @@ pub struct DiredState {
     pub entries: Vec<DiredEntry>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgendaPriority {
+    Low,
+    Neutral,
+    High,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgendaLink {
+    pub path: PathBuf,
+    pub line_start: Option<usize>,
+    pub line_end: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgendaTask {
+    pub source_line: usize,
+    pub description: String,
+    pub created_at: String,
+    pub due_date: Option<String>,
+    pub category: String,
+    pub priority: AgendaPriority,
+    pub link: Option<AgendaLink>,
+    pub done: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgendaRow {
+    Header(String),
+    Task(AgendaTask),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgendaState {
+    pub agenda_path: PathBuf,
+    pub rows: Vec<AgendaRow>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MajorMode {
     Text,
     Dired(DiredState),
+    Agenda(AgendaState),
 }
 
 #[derive(Clone, Debug)]
@@ -153,6 +192,27 @@ impl Buffer {
         }
     }
 
+    pub fn agenda(id: usize, agenda_path: PathBuf, rows: Vec<AgendaRow>, text: String) -> Self {
+        let rope = Rope::from_str(&text);
+        Self {
+            id,
+            name: "*agenda*".to_string(),
+            path: None,
+            major_mode: MajorMode::Agenda(AgendaState { agenda_path, rows }),
+            text: rope,
+            cursor: 0,
+            secondary_cursors: Vec::new(),
+            selection_anchor: None,
+            secondary_selection_anchors: Vec::new(),
+            mark_ring: Vec::new(),
+            dirty: false,
+            lsp_version: 1,
+            text_revision: 0,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        }
+    }
+
     pub fn display_name(&self) -> String {
         if self.dirty {
             format!("{}*", self.name)
@@ -167,6 +227,17 @@ impl Buffer {
 
     pub fn line_count(&self) -> usize {
         self.text.len_lines().max(1)
+    }
+
+    pub fn replace_text(&mut self, text: &str, dirty: bool) {
+        self.text = Rope::from_str(text);
+        self.cursor = self.cursor.min(self.text.len_chars());
+        self.clear_selection();
+        self.clear_secondary_cursors();
+        self.dirty = dirty;
+        self.text_revision = self.text_revision.saturating_add(1);
+        self.undo_stack.clear();
+        self.redo_stack.clear();
     }
 
     pub fn secondary_cursors(&self) -> &[usize] {

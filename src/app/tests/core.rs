@@ -91,7 +91,7 @@ fn ctrl_alt_quote_opens_jump_line_prompt() {
 }
 
 #[test]
-fn leader_n_cycles_line_number_modes() {
+fn leader_shift_n_cycles_line_number_modes() {
     let mut app = App::new().expect("app");
     assert_eq!(app.line_number_mode(), LineNumberMode::None);
 
@@ -99,21 +99,21 @@ fn leader_n_cycles_line_number_modes() {
         KeyCode::Char('c'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
-    app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('n'), KeyModifiers::SHIFT));
     assert_eq!(app.line_number_mode(), LineNumberMode::Relative);
 
     app.handle_key(key(
         KeyCode::Char('c'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
-    app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('n'), KeyModifiers::SHIFT));
     assert_eq!(app.line_number_mode(), LineNumberMode::Absolute);
 
     app.handle_key(key(
         KeyCode::Char('c'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
-    app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('n'), KeyModifiers::SHIFT));
     assert_eq!(app.line_number_mode(), LineNumberMode::None);
 }
 
@@ -420,6 +420,35 @@ fn split_kill_buffer_remaps_panes_to_valid_buffers() {
     let p1_idx = app.pane_buffer_index(1).expect("pane 1");
     assert_ne!(app.editor.buffers[p0_idx].id, killed_id);
     assert_ne!(app.editor.buffers[p1_idx].id, killed_id);
+}
+
+#[test]
+fn saving_from_split_persists_current_buffer_and_reopen_sees_saved_text() {
+    let tmp = unique_tmp_dir();
+    let path = tmp.join("note.md");
+    fs::write(&path, "one\n").expect("write");
+
+    let mut app = App::new_with_initial_path(Some(path.clone())).expect("app");
+    let other_id = app.editor.alloc_id();
+    let other_idx = app
+        .editor
+        .add_buffer(Buffer::empty_for_path(other_id, PathBuf::from("other.rs")));
+    let current_id = app.editor.current().id;
+    app.previous_buffer_id = Some(app.editor.buffers[other_idx].id);
+
+    app.open_split(SplitOrientation::Vertical);
+    assert_eq!(app.pane_count(), 2);
+    assert_eq!(app.editor.current().id, current_id);
+
+    app.editor.current_mut().replace_text("one\ntwo\n", true);
+    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    assert_eq!(fs::read_to_string(&path).expect("read"), "one\ntwo\n");
+    assert!(!app.editor.current().dirty);
+
+    let reopened = App::new_with_initial_path(Some(path.clone())).expect("reopen");
+    assert_eq!(reopened.editor.current().text.to_string(), "one\ntwo\n");
+
+    let _ = fs::remove_dir_all(tmp);
 }
 
 #[test]

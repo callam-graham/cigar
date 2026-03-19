@@ -813,6 +813,49 @@ fn single_dired_buffer_invariant_holds_with_splits() {
 }
 
 #[test]
+fn dired_refresh_after_mutation_keeps_split_panes_on_shared_buffer() {
+    let tmp = unique_tmp_dir();
+    let dir = tmp.join("dir");
+    fs::create_dir_all(&dir).expect("mkdir");
+    let file = dir.join("file.txt");
+    fs::write(&file, "x\n").expect("write");
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    let dired_id = app.editor.current().id;
+    let text = tmp.join("other.txt");
+    fs::write(&text, "other\n").expect("write other");
+    app.open_path(&text).expect("open text");
+    app.previous_buffer_id = Some(dired_id);
+    app.open_split(SplitOrientation::Vertical);
+
+    let pane0 = app.pane_buffer_index(0).expect("pane 0");
+    let pane1 = app.pane_buffer_index(1).expect("pane 1");
+    assert!(
+        app.editor.buffers[pane0].id == dired_id || app.editor.buffers[pane1].id == dired_id,
+        "expected one pane to keep the shared dired buffer"
+    );
+
+    app.open_dired(dir.clone(), true).expect("back to dired");
+    app.handle_key(key(KeyCode::Char('D'), KeyModifiers::SHIFT));
+    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+
+    assert!(!file.exists());
+    for pane in 0..app.pane_count() {
+        let idx = app.pane_buffer_index(pane).expect("pane index");
+        assert!(app.editor.buffers[idx].id != 0);
+    }
+    let dired_count = app
+        .editor
+        .buffers
+        .iter()
+        .filter(|buffer| matches!(buffer.major_mode, MajorMode::Dired(_)))
+        .count();
+    assert_eq!(dired_count, 1);
+
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
 fn dired_and_text_modes_use_expected_consult_search_roots() {
     let tmp = unique_tmp_dir();
     let cwd = tmp.join("cwd");

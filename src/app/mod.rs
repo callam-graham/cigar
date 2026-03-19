@@ -27,10 +27,14 @@ use crate::syntax::SyntaxEngine;
 use crate::theme::{THEMES, Theme, default_theme, find_theme};
 
 pub(crate) mod dired;
+pub(crate) mod agenda;
 mod editor_input;
 mod helpers;
 mod panes;
 
+use self::agenda::{
+    CalendarPopupState, PendingAgendaAction, PendingAgendaCapture, PendingAgendaEdit,
+};
 use self::dired::{FileSystem, PendingInput, RealFileSystem};
 use self::helpers::{
     char_col_to_utf16_col, command_candidates, detect_git_branch, fuzzy_match_score,
@@ -50,6 +54,7 @@ const LSP_CHANGE_DEBOUNCE_MS: u64 = 200;
 pub enum Focus {
     Editor,
     Minibuffer(MinibufferMode),
+    Calendar(MinibufferMode),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +66,7 @@ pub enum MinibufferMode {
     ThemePicker,
     FindFile,
     ConfirmCreateFile,
+    ConfirmCreateNote,
     ConfirmQuitSave,
     ConfirmKillBufferSave,
     ConfirmForceCloseBuffers,
@@ -81,6 +87,14 @@ pub enum MinibufferMode {
     BufferClosePicker,
     LspStart,
     DiredFilter,
+    ConfirmCreateAgenda,
+    AgendaCaptureDescription,
+    AgendaCaptureDueDate,
+    AgendaCaptureCategory,
+    AgendaCapturePriority,
+    AgendaEditDescription,
+    AgendaEditDueDate,
+    AgendaEditCategory,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +108,9 @@ pub enum LineNumberMode {
 pub enum CommandId {
     ExecuteExtendedCommand,
     Dired,
+    Agenda,
+    AgendaCapture,
+    NewNote,
     ConsultBuffer,
     ConsultBufferClose,
     ConsultGotoLine,
@@ -142,6 +159,21 @@ const COMMANDS: &[CommandSpec] = &[
         id: CommandId::Dired,
         name: "dired",
         annotation: "Open directory browser in current directory",
+    },
+    CommandSpec {
+        id: CommandId::Agenda,
+        name: "agenda",
+        annotation: "Open markdown agenda summary",
+    },
+    CommandSpec {
+        id: CommandId::AgendaCapture,
+        name: "agenda-capture",
+        annotation: "Capture a task into ~/Notes/agenda.md",
+    },
+    CommandSpec {
+        id: CommandId::NewNote,
+        name: "new-note",
+        annotation: "Create and open a timestamped markdown note in ~/Notes",
     },
     CommandSpec {
         id: CommandId::ConsultBuffer,
@@ -440,11 +472,16 @@ pub struct App {
     theme_preview_origin: Option<&'static str>,
     find_preview_buffer_id: Option<usize>,
     pending_create_path: Option<PathBuf>,
+    pending_note_path: Option<PathBuf>,
     pending_dired_rename_source: Option<PathBuf>,
     pending_dired_add_dir: Option<PathBuf>,
     pending_dired_delete_paths: Option<Vec<PathBuf>>,
     pending_dired_archive: Option<PendingDiredArchive>,
     pending_dired_extract: Option<PendingDiredExtract>,
+    pending_agenda_action: Option<PendingAgendaAction>,
+    pending_agenda_capture: Option<PendingAgendaCapture>,
+    pending_agenda_edit: Option<PendingAgendaEdit>,
+    pub calendar_popup: Option<CalendarPopupState>,
     dired_filter_query: Option<String>,
     dired_filter_preview_origin: Option<Option<String>>,
     previous_buffer_id: Option<usize>,
@@ -511,11 +548,16 @@ impl App {
             theme_preview_origin: None,
             find_preview_buffer_id: None,
             pending_create_path: None,
+            pending_note_path: None,
             pending_dired_rename_source: None,
             pending_dired_add_dir: None,
             pending_dired_delete_paths: None,
             pending_dired_archive: None,
             pending_dired_extract: None,
+            pending_agenda_action: None,
+            pending_agenda_capture: None,
+            pending_agenda_edit: None,
+            calendar_popup: None,
             dired_filter_query: None,
             dired_filter_preview_origin: None,
             previous_buffer_id: None,
@@ -719,6 +761,9 @@ impl App {
                     | MinibufferMode::Ripgrep
                     | MinibufferMode::LspCompletion
                     | MinibufferMode::DiredFilter
+                    | MinibufferMode::AgendaCaptureCategory
+                    | MinibufferMode::AgendaCapturePriority
+                    | MinibufferMode::AgendaEditCategory
             )
         )
     }
@@ -1057,11 +1102,15 @@ impl App {
         self.focus = Focus::Editor;
         self.jump = None;
         self.pending_create_path = None;
+        self.pending_note_path = None;
         self.pending_dired_rename_source = None;
         self.pending_dired_add_dir = None;
         self.pending_dired_delete_paths = None;
         self.pending_dired_archive = None;
         self.pending_dired_extract = None;
+        self.pending_agenda_action = None;
+        self.pending_agenda_capture = None;
+        self.pending_agenda_edit = None;
         self.dired_filter_preview_origin = None;
         self.pending_quit_save_buffer_id = None;
         self.quit_unsaved_queue.clear();
@@ -1143,6 +1192,12 @@ impl App {
             MinibufferMode::DiredFilter => {
                 self.resolve_dired_filter_submit();
             }
+            MinibufferMode::ConfirmCreateAgenda => {
+                self.status = "Type y or n".to_string();
+            }
+            MinibufferMode::ConfirmCreateNote => {
+                self.status = "Type y or n".to_string();
+            }
             MinibufferMode::ConfirmDiredDelete => {
                 self.status = "Type y or n".to_string();
             }
@@ -1204,6 +1259,23 @@ impl App {
                     }
                 }
                 self.focus = Focus::Editor;
+            }
+            MinibufferMode::AgendaCaptureDescription => {
+                self.resolve_agenda_capture_description();
+            }
+            MinibufferMode::AgendaCaptureDueDate => {
+                self.resolve_agenda_capture_due_date();
+            }
+            MinibufferMode::AgendaCaptureCategory => {
+                self.resolve_agenda_capture_category();
+            }
+            MinibufferMode::AgendaCapturePriority => {
+                self.resolve_agenda_capture_priority();
+            }
+            MinibufferMode::AgendaEditDescription
+            | MinibufferMode::AgendaEditDueDate
+            | MinibufferMode::AgendaEditCategory => {
+                self.resolve_agenda_edit_submit();
             }
             MinibufferMode::JumpCharTarget => {
                 if let Some(ch) = self.minibuffer.input.chars().next() {
@@ -1309,6 +1381,9 @@ impl App {
                 let dir = self.dired_command_dir();
                 let _ = self.open_dired(dir, true);
             }
+            CommandId::Agenda => self.open_agenda_command(),
+            CommandId::AgendaCapture => self.capture_agenda_command(),
+            CommandId::NewNote => self.new_note_command(),
             CommandId::ConsultBuffer => self.open_buffer_picker(),
             CommandId::ConsultBufferClose => self.open_buffer_close_picker(),
             CommandId::ConsultGotoLine => self.open_goto_line_prompt(),
@@ -1458,8 +1533,14 @@ impl App {
             MinibufferMode::FindFile => self.find_file_candidates(),
             MinibufferMode::Ripgrep => self.ripgrep_candidates(),
             MinibufferMode::LspCompletion => self.lsp_completion_candidates(),
+            MinibufferMode::AgendaCaptureCategory | MinibufferMode::AgendaEditCategory => {
+                self.agenda_categories_candidates()
+            }
+            MinibufferMode::AgendaCapturePriority => self.agenda_priority_candidates(),
             MinibufferMode::OpenFile
             | MinibufferMode::ConfirmCreateFile
+            | MinibufferMode::ConfirmCreateNote
+            | MinibufferMode::ConfirmCreateAgenda
             | MinibufferMode::ConfirmQuitSave
             | MinibufferMode::ConfirmKillBufferSave
             | MinibufferMode::ConfirmForceCloseBuffers
@@ -1474,6 +1555,10 @@ impl App {
             | MinibufferMode::MoveToCharForward
             | MinibufferMode::MoveToCharBackward
             | MinibufferMode::GotoLineDirect
+            | MinibufferMode::AgendaCaptureDescription
+            | MinibufferMode::AgendaCaptureDueDate
+            | MinibufferMode::AgendaEditDescription
+            | MinibufferMode::AgendaEditDueDate
             | MinibufferMode::JumpCharTarget
             | MinibufferMode::JumpCharHint => Vec::new(),
         };
@@ -2596,6 +2681,49 @@ impl App {
         self.finish_minibuffer_preview(false);
         self.status = "File creation cancelled".to_string();
         self.focus = Focus::Editor;
+    }
+
+    fn new_note_command(&mut self) {
+        let Some(notes_dir) = crate::app::agenda::notes_directory() else {
+            self.status = "Home directory is not available".to_string();
+            return;
+        };
+        let path = notes_dir.join(crate::app::agenda::current_note_filename());
+        self.pending_note_path = Some(path.clone());
+        self.focus = Focus::Minibuffer(MinibufferMode::ConfirmCreateNote);
+        self.minibuffer.prompt = format!("Create new note {}? (y/n) ", path.display());
+        self.minibuffer.input.clear();
+        self.minibuffer.candidates.clear();
+        self.minibuffer.selected = 0;
+        self.status = "Type y to create or n to cancel".to_string();
+    }
+
+    fn resolve_create_note_confirmation(&mut self, create: bool) {
+        let Some(path) = self.pending_note_path.take() else {
+            self.status = "No pending note path".to_string();
+            self.focus = Focus::Editor;
+            return;
+        };
+        if !create {
+            self.status = "Note creation cancelled".to_string();
+            self.focus = Focus::Editor;
+            return;
+        }
+        if let Some(parent) = path.parent()
+            && let Err(err) = self.fs.create_dir_all(parent)
+        {
+            self.status = format!("Failed to create {}: {err}", parent.display());
+            self.focus = Focus::Editor;
+            return;
+        }
+        if !path.exists()
+            && let Err(err) = self.fs.create_file(&path)
+        {
+            self.status = format!("Failed to create {}: {err}", path.display());
+            self.focus = Focus::Editor;
+            return;
+        }
+        let _ = self.open_path(path);
     }
 
     fn copy_selection(&mut self) {

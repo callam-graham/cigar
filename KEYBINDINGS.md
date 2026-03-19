@@ -18,7 +18,9 @@
 - Markdown files do not auto-pair single quotes
 - In markdown files, pressing `Enter` on a `-` list item continues the list; pressing `Enter` on an empty `-` item exits the list
 - `Dired` mode: Directory browser as a normal text buffer
+- `Agenda` mode: Markdown-backed task summary sourced from `~/Notes/agenda.md`
 - Universal bindings in all major modes: `F2`, `F3`, `F4`, `F5`, plus consult flows (`consult-buffer`, `consult-find`, `consult-ripgrep`, `consult-line`, `consult-mark`)
+- `M-x new-note`: Create and open a timestamped markdown note in `~/Notes`
 
 ## Navigation and Selection
 - `Left` / `Right` / `Up` / `Down`: Move cursor
@@ -63,6 +65,22 @@
 - Only one dired buffer is kept open at a time (opening another reuses it)
 - `consult-ripgrep` / `consult-find` run relative to the current dired directory
 
+## Agenda Mode
+- Tasks are read from `~/Notes/agenda.md`
+- If the agenda file does not exist, opening/capturing prompts to create it
+- The agenda summary is grouped by category with a header for each category
+- Refreshing agenda (`g`) rebuilds the summary from pending tasks in `agenda.md`
+- Toggling a task done keeps it visible in the current summary until refresh/reopen
+- `Up` / `Down` / `PageUp` / `PageDown`: Move between agenda rows
+- `Enter`: Open `agenda.md` at the selected task
+- `t`: Toggle selected task between done and pending
+- `d`: Edit due date via calendar popup (`Backspace` clears it)
+- `c`: Edit category
+- `e`: Edit description
+- `l`: Follow the task link, if present
+- `g`: Refresh the agenda summary
+- `a`: Start task capture from agenda mode
+
 ## Jump / Avy-style
 - `F2` or `Alt+;`: Jump-to-char flow
 - `Ctrl+Alt+'`: Jump-to-line flow
@@ -87,13 +105,16 @@
 
 ## Leader Chord
 Press `Ctrl+Alt+C`, then one of:
+- `a`: Open agenda summary
+- `k`: Capture agenda task
+- `n`: Create a new timestamped markdown note in `~/Notes`
 - `Ctrl+Alt+C`: Buffer picker (`consult-buffer`)
 - `c`: Find file (`consult-find`)
 - `r`: Ripgrep picker (`consult-ripgrep`)
 - `s`: Regex multi-cursor prompt
 - `Shift+S`: Add cursors on each line in current selection
 - `l`: Goto-line number prompt
-- `n`: Toggle line numbers (`off` -> `relative` -> `absolute`)
+- `Shift+N`: Toggle line numbers (`off` -> `relative` -> `absolute`)
 - `Home`: Move to first non-whitespace column on the current line
 - `h`: Horizontal split
 - `v`: Vertical split
@@ -104,6 +125,11 @@ Press `Ctrl+Alt+C`, then one of:
 - `PageDown`: Jump to end of file
 - `Esc`: Cancel leader
 
+## Commands
+- `M-x agenda`: Open agenda summary
+- `M-x agenda-capture`: Capture a task into `~/Notes/agenda.md`
+- `M-x new-note`: Create and open a timestamped markdown note in `~/Notes`
+
 ## Minibuffer
 - `Enter`: Accept current input/selection
 - `Esc`: Cancel minibuffer (or cancel confirmation)
@@ -113,3 +139,13 @@ Press `Ctrl+Alt+C`, then one of:
 - Buffer-close picker: `Space` toggles close-tag, `Enter` closes tagged buffers, `!` starts force-close flow
 - Buffer-close save prompt: `y` save+close, `n` close without saving, `c` cancel remaining closes
 - Confirm prompts use typed answers: `y/n`, `y/n/c`, or `y/n/a/c` depending on prompt
+
+## Calendar Minibuffer
+- Used for agenda due-date capture/edit flows inside the minibuffer area
+- `Left` / `Right`: Move one day
+- `Up` / `Down`: Move one week
+- `PageUp` / `PageDown`: Move one month
+- `Home`: Jump to today
+- `Enter`: Accept selected date
+- `Backspace` / `Delete`: Clear the due date
+- `Esc`: Cancel the popup

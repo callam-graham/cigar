@@ -43,3 +43,4 @@ fn mark_dired_path(app: &mut App, target: &Path) {
 
 mod core;
 mod dired;
+mod agenda;

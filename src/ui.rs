@@ -3,12 +3,14 @@ use ratatui::layout::Alignment;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::calendar::{CalendarEventStore, Monthly};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph};
+use time::Date;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::dired::{self, DiredStyleKey};
 use crate::app::{App, Focus, LineNumberMode, MinibufferMode, SplitOrientation};
-use crate::editor::{Buffer, DiredEntry, MajorMode};
+use crate::editor::{AgendaRow, Buffer, DiredEntry, MajorMode};
 
 const TAB_WIDTH: usize = 4;
 const EDITOR_HORIZONTAL_PADDING: u16 = 1;
@@ -19,11 +21,21 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         frame.area(),
     );
 
-    let show_minibuffer = matches!(app.focus, Focus::Minibuffer(_));
+    let show_minibuffer = matches!(app.focus, Focus::Minibuffer(_) | Focus::Calendar(_));
     let minibuffer_has_completions = app.minibuffer_has_completions();
     let status_height = 3;
     let layout = if show_minibuffer {
-        if minibuffer_has_completions {
+        if matches!(app.focus, Focus::Calendar(_)) {
+            let minibuffer_height = 13u16.min(frame.area().height.saturating_sub(4)).max(8);
+            Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Min(1),
+                    Constraint::Length(minibuffer_height),
+                    Constraint::Length(status_height),
+                ])
+                .split(frame.area())
+        } else if minibuffer_has_completions {
             let minibuffer_height = (frame.area().height / 4).max(6);
             Layout::default()
                 .direction(Direction::Vertical)
@@ -111,7 +123,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                     .and_then(|path| path.extension())
                     .and_then(|ext| ext.to_str())
                     .map(ToString::to_string),
-                matches!(buffer.major_mode, MajorMode::Dired(_)),
+                matches!(buffer.major_mode, MajorMode::Dired(_) | MajorMode::Agenda(_)),
             )
         };
         let show_line_numbers = !is_dired && app.line_number_mode() != LineNumberMode::None;
@@ -137,6 +149,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             let buffer = &app.editor.buffers[buffer_idx];
             match &buffer.major_mode {
                 MajorMode::Dired(state) => dired_text(app, &state.entries, cursor_line),
+                MajorMode::Agenda(state) => agenda_text(app, &state.rows, cursor_line),
                 MajorMode::Text => app.syntax.highlight_buffer(buffer, extension.as_deref()),
             }
         };
@@ -295,7 +308,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let mut mini_input_area = None;
     if show_minibuffer {
         let mini_area = layout[1];
-        if minibuffer_has_completions {
+        if matches!(app.focus, Focus::Calendar(_)) {
+            let mini_block = Block::default().borders(Borders::ALL).title("Agenda Date");
+            let mini_inner = mini_block.inner(mini_area);
+            frame.render_widget(mini_block, mini_area);
+            if let Some(calendar) = &app.calendar_popup {
+                draw_calendar_panel(frame, app, mini_inner, calendar.selected, calendar.today);
+            }
+        } else if minibuffer_has_completions {
             let mini_block = Block::default().borders(Borders::ALL).title("Minibuffer");
             let mini_inner = mini_block.inner(mini_area);
             frame.render_widget(mini_block, mini_area);
@@ -426,12 +446,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if app.is_dired_goto_pending() {
         draw_dired_goto_popup(frame, app);
     }
-
     match app.focus {
         Focus::Editor => {
             let active_is_dired = active_buffer_index
                 .and_then(|idx| app.editor.buffers.get(idx))
-                .map(|buffer| matches!(buffer.major_mode, MajorMode::Dired(_)))
+                .map(|buffer| matches!(buffer.major_mode, MajorMode::Dired(_) | MajorMode::Agenda(_)))
                 .unwrap_or(false);
             if active_is_dired {
                 return;
@@ -463,6 +482,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 frame.set_cursor_position((x, area.y));
             }
         }
+        Focus::Calendar(_) => {}
     }
 }
 
@@ -480,7 +500,9 @@ fn dired_text(app: &App, entries: &[DiredEntry], cursor_line: usize) -> Text<'st
         .enumerate()
         .map(|(idx, row)| {
             let row_style = if idx == cursor_line {
-                Style::default().bg(app.theme.ui.minibuffer_selected_bg)
+                Style::default()
+                    .fg(app.theme.ui.minibuffer_selected_fg)
+                    .bg(app.theme.ui.minibuffer_selected_bg)
             } else {
                 Style::default()
             };
@@ -512,6 +534,97 @@ fn dired_text(app: &App, entries: &[DiredEntry], cursor_line: usize) -> Text<'st
     Text::from(lines)
 }
 
+fn agenda_text(app: &App, rows: &[AgendaRow], cursor_line: usize) -> Text<'static> {
+    if rows.is_empty() {
+        return Text::from(Line::from(Span::styled(
+            "(no pending tasks)",
+            Style::default().fg(app.theme.ui.gutter_other),
+        )));
+    }
+
+    let lines = rows
+        .iter()
+        .enumerate()
+        .map(|(idx, row)| {
+            let row_style = if idx == cursor_line {
+                Style::default()
+                    .fg(app.theme.ui.minibuffer_selected_fg)
+                    .bg(app.theme.ui.minibuffer_selected_bg)
+            } else {
+                Style::default()
+            };
+            match row {
+                AgendaRow::Header(category) => Line::from(Span::styled(
+                    category.clone(),
+                    Style::default()
+                        .fg(app.theme.syntax.markup)
+                        .add_modifier(Modifier::BOLD)
+                        .patch(row_style),
+                ))
+                .style(row_style),
+                AgendaRow::Task(task) => {
+                    let due = task.due_date.as_deref().unwrap_or("-");
+                    let link = task
+                        .link
+                        .as_ref()
+                        .map(crate::app::agenda::render_agenda_link_label)
+                        .unwrap_or_else(|| "-".to_string());
+                    let done_style = if task.done {
+                        Style::default().add_modifier(Modifier::DIM)
+                    } else {
+                        Style::default()
+                    };
+                    Line::from(vec![
+                        Span::styled(
+                            if task.done { "[x] " } else { "[ ] " },
+                            Style::default().patch(done_style).patch(row_style),
+                        ),
+                        Span::styled(
+                            format!("{due:<10} "),
+                            Style::default()
+                                .fg(app.theme.syntax.constant)
+                                .patch(done_style)
+                                .patch(row_style),
+                        ),
+                        Span::styled(
+                            format!(
+                                "{:<7} ",
+                                crate::app::agenda::agenda_priority_label(task.priority)
+                            ),
+                            Style::default()
+                                .fg(app.theme.syntax.keyword)
+                                .patch(done_style)
+                                .patch(row_style),
+                        ),
+                        Span::styled(
+                            format!("{:<13} ", task.category),
+                            Style::default()
+                                .fg(app.theme.syntax.ty)
+                                .patch(done_style)
+                                .patch(row_style),
+                        ),
+                        Span::styled(
+                            task.description.clone(),
+                            Style::default().patch(done_style).patch(row_style),
+                        ),
+                        Span::raw(" "),
+                        Span::styled(
+                            format!("[{link}]"),
+                            Style::default()
+                                .fg(app.theme.ui.minibuffer_annotation)
+                                .patch(done_style)
+                                .patch(row_style),
+                        ),
+                    ])
+                    .style(row_style)
+                }
+            }
+        })
+        .collect::<Vec<_>>();
+
+    Text::from(lines)
+}
+
 fn dired_name_style(app: &App, style_key: DiredStyleKey) -> Style {
     let color = match style_key {
         DiredStyleKey::Directory => app.theme.syntax.tag,
@@ -527,8 +640,8 @@ fn dired_name_style(app: &App, style_key: DiredStyleKey) -> Style {
 }
 
 fn draw_leader_popup(frame: &mut Frame, app: &App) {
-    let width = 38u16.min(frame.area().width.saturating_sub(2));
-    let height = 12u16.min(frame.area().height.saturating_sub(2));
+    let width = 42u16.min(frame.area().width.saturating_sub(2));
+    let height = 13u16.min(frame.area().height.saturating_sub(2));
     let area = Rect {
         x: frame
             .area()
@@ -550,6 +663,8 @@ fn draw_leader_popup(frame: &mut Frame, app: &App) {
     frame.render_widget(block, area);
 
     let entries = [
+        "a / k        agenda / capture",
+        "n / N        new-note / lines",
         "c / C-c      buffers",
         "r            ripgrep",
         "s            regex-cursor",
@@ -624,6 +739,46 @@ fn draw_dired_goto_popup(frame: &mut Frame, app: &App) {
         })
         .collect::<Vec<_>>();
     frame.render_widget(List::new(items), inner);
+}
+
+fn draw_calendar_panel(frame: &mut Frame, app: &App, area: Rect, selected: Date, today: Date) {
+    let mut events = CalendarEventStore::default();
+    events.add(
+        today,
+        Style::default()
+            .fg(app.theme.syntax.constant)
+            .add_modifier(Modifier::BOLD),
+    );
+    events.add(
+        selected,
+        Style::default()
+            .fg(app.theme.ui.minibuffer_selected_fg)
+            .bg(app.theme.ui.minibuffer_selected_bg)
+            .add_modifier(Modifier::BOLD),
+    );
+
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(1), Constraint::Length(2)])
+        .split(area);
+    let title = Paragraph::new(format!(
+        "Selected {}",
+        crate::app::agenda::format_agenda_date(selected)
+    ))
+    .alignment(Alignment::Center);
+    frame.render_widget(title, sections[0]);
+    let monthly = Monthly::new(selected, events)
+        .show_surrounding(Style::default().fg(app.theme.ui.gutter_other))
+        .show_month_header(Style::default().add_modifier(Modifier::BOLD))
+        .show_weekdays_header(Style::default().fg(app.theme.ui.minibuffer_annotation))
+        .default_style(Style::default().fg(app.theme.syntax.variable));
+    frame.render_widget(monthly, sections[1]);
+    frame.render_widget(
+        Paragraph::new("Arrows move  Enter accept  Backspace clear  Esc cancel")
+            .alignment(Alignment::Center)
+            .style(Style::default().fg(app.theme.ui.minibuffer_annotation)),
+        sections[2],
+    );
 }
 
 fn draw_secondary_cursors(
@@ -905,9 +1060,9 @@ fn display_width(ch: char, current_col: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{char_col_to_screen_col, dired_text, status_left_text};
+    use super::{agenda_text, char_col_to_screen_col, dired_text, status_left_text};
     use crate::app::App;
-    use crate::editor::{Buffer, DiredEntry};
+    use crate::editor::{AgendaPriority, AgendaRow, AgendaTask, Buffer, DiredEntry};
     use ropey::Rope;
     use std::path::PathBuf;
 
@@ -968,5 +1123,44 @@ mod tests {
             .collect::<String>();
         assert!(!rendered.starts_with("> "));
         assert!(rendered.starts_with(" "));
+    }
+
+    #[test]
+    fn agenda_row_rendering_shows_header_and_done_marker() {
+        let app = App::new().expect("app");
+        let text = agenda_text(
+            &app,
+            &[
+                AgendaRow::Header("Work".to_string()),
+                AgendaRow::Task(AgendaTask {
+                    source_line: 0,
+                    description: "Ship release".to_string(),
+                    created_at: "2026-03-19".to_string(),
+                    due_date: Some("2026-03-20".to_string()),
+                    category: "Work".to_string(),
+                    priority: AgendaPriority::High,
+                    link: None,
+                    done: true,
+                }),
+            ],
+            1,
+        );
+        let header = text.lines.first().expect("header");
+        let task = text.lines.get(1).expect("task");
+        let header_text = header
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        let task_text = task
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+
+        assert_eq!(header_text, "Work");
+        assert!(task_text.contains("[x]"));
+        assert!(task_text.contains("Ship release"));
+        assert!(task_text.contains("high"));
     }
 }
