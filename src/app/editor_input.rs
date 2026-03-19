@@ -44,6 +44,7 @@ enum EditorAction {
     MoveVertical { direction: isize, selecting: bool },
     MoveLineStart { selecting: bool },
     MoveLineEnd { selecting: bool },
+    CommentCurrentLine,
     Backspace,
     DeleteForward,
     InsertNewline,
@@ -116,7 +117,7 @@ impl App {
         {
             self.pending_input = PendingInput::Leader;
             self.status =
-                "Leader active: Ctrl+Alt+C buffer, c find, r ripgrep, s regex-cursors, S line-cursors, l goto-line, n line-numbers, h split-h, v split-v"
+                "Leader active: Ctrl+Alt+C buffer, c find, r ripgrep, s regex-cursors, S line-cursors, l goto-line, n line-numbers, Home text-start, h split-h, v split-v"
                     .to_string();
             return;
         }
@@ -288,6 +289,9 @@ impl App {
                 self.editor.current_mut().move_line_end(selecting);
                 self.ensure_cursor_visible();
             }
+            EditorAction::CommentCurrentLine => {
+                self.comment_current_line();
+            }
             EditorAction::Backspace => {
                 if !self.delete_selection_if_any() {
                     self.editor.current_mut().backspace();
@@ -377,6 +381,12 @@ impl App {
             }
             (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'n') => {
                 self.toggle_line_number_mode();
+            }
+            (KeyCode::Home, _) => {
+                self.clear_selection();
+                self.editor.current_mut().move_line_text_start(false);
+                self.ensure_cursor_visible();
+                self.status = "Moved to first non-whitespace column".to_string();
             }
             (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'h') => {
                 self.open_split(SplitOrientation::Horizontal);

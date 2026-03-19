@@ -72,6 +72,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let mut active_buffer_name = String::new();
     let mut active_text_area = pane_areas[active_pane];
     let mut active_viewport_top = 0usize;
+    let mut active_viewport_left = 0usize;
     let mut active_buffer_index = None;
 
     for (pane_idx, pane_area) in pane_areas.iter().copied().enumerate() {
@@ -113,10 +114,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 matches!(buffer.major_mode, MajorMode::Dired(_)),
             )
         };
-        let viewport_top = app.pane_viewport_top(pane_idx);
-        if pane_idx == active_pane {
-            app.update_viewport_rows(content_area.height as usize);
-        }
         let show_line_numbers = !is_dired && app.line_number_mode() != LineNumberMode::None;
         let cols = if is_dired || !show_line_numbers {
             vec![content_area]
@@ -128,6 +125,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 .split(content_area)
                 .to_vec()
         };
+        let text_area = if show_line_numbers { cols[1] } else { cols[0] };
+        app.update_pane_viewport_size(
+            pane_idx,
+            content_area.height as usize,
+            text_area.width as usize,
+        );
+        let viewport_top = app.pane_viewport_top(pane_idx);
+        let viewport_left = app.pane_viewport_left(pane_idx);
         let highlighted = {
             let buffer = &app.editor.buffers[buffer_idx];
             match &buffer.major_mode {
@@ -186,14 +191,18 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             }
             frame.render_widget(Paragraph::new(Text::from(gutter_lines)), cols[0]);
         }
-        let text_area = if show_line_numbers { cols[1] } else { cols[0] };
-        frame.render_widget(Paragraph::new(Text::from(text_lines)), text_area);
+        frame.render_widget(
+            Paragraph::new(Text::from(text_lines))
+                .scroll((0, viewport_left.min(u16::MAX as usize) as u16)),
+            text_area,
+        );
         {
             let buffer = &app.editor.buffers[buffer_idx];
             draw_selection_overlay(
                 frame,
                 buffer,
                 viewport_top,
+                viewport_left,
                 text_area,
                 app.theme.ui.selection_bg,
             );
@@ -201,14 +210,27 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 frame,
                 buffer,
                 viewport_top,
+                viewport_left,
                 text_area,
                 buffer.secondary_cursors(),
                 app.theme.ui.secondary_cursor_bg,
                 app.theme.ui.secondary_cursor_fg,
             );
             if app.jump.is_some() && pane_idx == active_pane {
-                let gutter_area = if show_line_numbers { cols[0] } else { text_area };
-                draw_jump_labels(frame, app, buffer, viewport_top, gutter_area, text_area);
+                let gutter_area = if show_line_numbers {
+                    cols[0]
+                } else {
+                    text_area
+                };
+                draw_jump_labels(
+                    frame,
+                    app,
+                    buffer,
+                    viewport_top,
+                    viewport_left,
+                    gutter_area,
+                    text_area,
+                );
             }
         }
 
@@ -218,6 +240,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             active_buffer_name = app.editor.buffers[buffer_idx].display_name();
             active_text_area = text_area;
             active_viewport_top = viewport_top;
+            active_viewport_left = viewport_left;
             active_buffer_index = Some(buffer_idx);
         }
     }
@@ -416,7 +439,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             let clamped_line = active_cursor_line.saturating_sub(active_viewport_top) as u16;
             let col = active_buffer_index
                 .and_then(|idx| app.editor.buffers.get(idx))
-                .map(|buffer| char_col_to_screen_col(buffer, active_cursor_line, active_cursor_col))
+                .map(|buffer| {
+                    char_col_to_screen_col(buffer, active_cursor_line, active_cursor_col)
+                        .saturating_sub(active_viewport_left)
+                })
                 .unwrap_or(0) as u16;
             let x = active_text_area
                 .x
@@ -462,7 +488,9 @@ fn dired_text(app: &App, entries: &[DiredEntry], cursor_line: usize) -> Text<'st
             let mut spans = vec![
                 Span::styled(
                     row.mark.to_string(),
-                    Style::default().fg(app.theme.ui.gutter_other).patch(row_style),
+                    Style::default()
+                        .fg(app.theme.ui.gutter_other)
+                        .patch(row_style),
                 ),
                 Span::raw(" "),
                 Span::styled(row.icon.to_string(), name_style.patch(row_style)),
@@ -602,6 +630,7 @@ fn draw_secondary_cursors(
     frame: &mut Frame,
     buffer: &Buffer,
     viewport_top: usize,
+    viewport_left: usize,
     text_area: Rect,
     cursors: &[usize],
     cursor_bg: ratatui::style::Color,
@@ -619,6 +648,10 @@ fn draw_secondary_cursors(
         }
         let y_off = line - viewport_top;
         let col = char_col_to_screen_col(buffer, line, col);
+        if col < viewport_left {
+            continue;
+        }
+        let col = col - viewport_left;
         if y_off as u16 >= text_area.height || col as u16 >= text_area.width {
             continue;
         }
@@ -635,6 +668,7 @@ fn draw_selection_overlay(
     frame: &mut Frame,
     buffer: &Buffer,
     viewport_top: usize,
+    viewport_left: usize,
     text_area: Rect,
     highlight: ratatui::style::Color,
 ) {
@@ -678,11 +712,12 @@ fn draw_selection_overlay(
             let col_end = sel_end.saturating_sub(line_start);
             let visual_start = char_col_to_screen_col(buffer, line_idx, col_start);
             let visual_end = char_col_to_screen_col(buffer, line_idx, col_end);
-            for col in visual_start..visual_end {
-                if col as u16 >= text_area.width {
+            for col in visual_start.max(viewport_left)..visual_end {
+                let visible_col = col - viewport_left;
+                if visible_col as u16 >= text_area.width {
                     break;
                 }
-                let x = text_area.x + col as u16;
+                let x = text_area.x + visible_col as u16;
                 let y = text_area.y + y_off as u16;
                 if let Some(cell) = buf.cell_mut((x, y)) {
                     cell.set_bg(highlight);
@@ -696,6 +731,7 @@ fn draw_jump_labels(
     app: &App,
     buffer: &Buffer,
     viewport_top: usize,
+    viewport_left: usize,
     gutter_area: Rect,
     text_area: Rect,
 ) {
@@ -729,7 +765,11 @@ fn draw_jump_labels(
             continue;
         }
         let screen_col = char_col_to_screen_col(buffer, target.line, target.col);
-        let x = text_area.x + screen_col as u16;
+        if screen_col < viewport_left {
+            continue;
+        }
+        let visible_col = screen_col - viewport_left;
+        let x = text_area.x + visible_col as u16;
         let y = text_area.y + y_off as u16;
         if x >= text_area.x + text_area.width {
             continue;

@@ -6,14 +6,14 @@ use std::time::UNIX_EPOCH;
 
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use flate2::read::GzDecoder;
 use flate2::Compression;
+use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use ropey::Rope;
 use tar::{Archive as TarArchive, Builder as TarBuilder};
 use zip::CompressionMethod;
-use zip::write::{ExtendedFileOptions, FileOptions, ZipWriter};
 use zip::ZipArchive;
+use zip::write::{ExtendedFileOptions, FileOptions, ZipWriter};
 
 use super::*;
 use crate::editor::{Buffer, DiredEntry, DiredState, MajorMode};
@@ -497,6 +497,7 @@ impl App {
             self.normalize_panes_after_buffer_change();
             self.replace_current_with_dired(cwd.clone())?;
             self.set_active_viewport_top(0);
+            self.set_active_viewport_left(0);
             self.clear_selection();
             if focus_editor {
                 self.focus = Focus::Editor;
@@ -510,6 +511,7 @@ impl App {
         let idx = self.editor.add_buffer(buffer);
         self.switch_current_buffer(idx, true);
         self.set_active_viewport_top(0);
+        self.set_active_viewport_left(0);
         self.clear_selection();
         if focus_editor {
             self.focus = Focus::Editor;
@@ -1159,7 +1161,8 @@ impl App {
             format,
         });
         self.focus = Focus::Minibuffer(MinibufferMode::ConfirmDiredArchive);
-        self.minibuffer.prompt = format!("Create {display_name} from {entry_count} entries? (y/n) ");
+        self.minibuffer.prompt =
+            format!("Create {display_name} from {entry_count} entries? (y/n) ");
         self.minibuffer.input.clear();
         self.minibuffer.candidates.clear();
         self.minibuffer.selected = 0;

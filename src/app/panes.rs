@@ -10,6 +10,8 @@ pub enum SplitOrientation {
 pub(super) struct PaneState {
     pub(super) buffer_id: usize,
     pub(super) viewport_top: usize,
+    pub(super) viewport_left: usize,
+    pub(super) viewport_cols: usize,
 }
 
 impl App {
@@ -32,6 +34,10 @@ impl App {
 
     pub fn pane_viewport_top(&self, pane: usize) -> usize {
         self.pane_state(pane).map(|p| p.viewport_top).unwrap_or(0)
+    }
+
+    pub fn pane_viewport_left(&self, pane: usize) -> usize {
+        self.pane_state(pane).map(|p| p.viewport_left).unwrap_or(0)
     }
 
     fn pane_state(&self, pane: usize) -> Option<&PaneState> {
@@ -61,9 +67,39 @@ impl App {
             .unwrap_or(0)
     }
 
+    pub(super) fn active_viewport_left(&self) -> usize {
+        self.pane_state(self.active_pane)
+            .map(|p| p.viewport_left)
+            .unwrap_or(0)
+    }
+
+    pub(super) fn active_viewport_cols(&self) -> usize {
+        self.pane_state(self.active_pane)
+            .map(|p| p.viewport_cols.max(1))
+            .unwrap_or(1)
+    }
+
     pub(super) fn set_active_viewport_top(&mut self, top: usize) {
         if let Some(pane) = self.pane_state_mut(self.active_pane) {
             pane.viewport_top = top;
+        }
+    }
+
+    pub(super) fn set_active_viewport_left(&mut self, left: usize) {
+        if let Some(pane) = self.pane_state_mut(self.active_pane) {
+            pane.viewport_left = left;
+        }
+    }
+
+    pub(crate) fn update_pane_viewport_size(&mut self, pane: usize, rows: usize, cols: usize) {
+        if pane == self.active_pane {
+            self.viewport_rows = rows.max(1);
+        }
+        if let Some(state) = self.pane_state_mut(pane) {
+            state.viewport_cols = cols.max(1);
+        }
+        if pane == self.active_pane {
+            self.ensure_cursor_visible();
         }
     }
 
@@ -161,6 +197,8 @@ impl App {
             self.secondary_pane = Some(PaneState {
                 buffer_id,
                 viewport_top: self.active_viewport_top(),
+                viewport_left: self.active_viewport_left(),
+                viewport_cols: self.active_viewport_cols(),
             });
         }
         self.split_orientation = Some(orientation);

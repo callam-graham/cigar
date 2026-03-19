@@ -45,6 +45,7 @@ fn completion_edit_uses_utf16_columns_for_unicode_lines() {
     };
 
     app.apply_completion(item);
+    app.flush_pending_lsp_changes(true);
     assert_eq!(app.editor.current().text.to_string(), "aXb\n");
     let Some((changed_path, _, changed_text)) = app.lsp.last_did_change() else {
         panic!("expected completion to notify LSP");
@@ -94,17 +95,97 @@ fn leader_n_cycles_line_number_modes() {
     let mut app = App::new().expect("app");
     assert_eq!(app.line_number_mode(), LineNumberMode::None);
 
-    app.handle_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL | KeyModifiers::ALT));
+    app.handle_key(key(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ));
     app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
     assert_eq!(app.line_number_mode(), LineNumberMode::Relative);
 
-    app.handle_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL | KeyModifiers::ALT));
+    app.handle_key(key(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ));
     app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
     assert_eq!(app.line_number_mode(), LineNumberMode::Absolute);
 
-    app.handle_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL | KeyModifiers::ALT));
+    app.handle_key(key(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ));
     app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
     assert_eq!(app.line_number_mode(), LineNumberMode::None);
+}
+
+#[test]
+fn leader_home_moves_to_first_non_whitespace_column() {
+    let mut app = App::new().expect("app");
+    app.editor.current_mut().text = Rope::from_str("    hello\n");
+    app.editor.current_mut().set_cursor_line_col(0, 0);
+
+    app.handle_key(key(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ));
+    app.handle_key(key(KeyCode::Home, KeyModifiers::NONE));
+
+    assert_eq!(app.editor.current().line_col(), (0, 4));
+}
+
+#[test]
+fn ctrl_alt_z_comments_current_python_line_with_hash() {
+    let mut app = App::new().expect("app");
+    app.editor.current_mut().path = Some(PathBuf::from("main.py"));
+    app.editor.current_mut().text = Rope::from_str("    print('x')\n");
+    app.editor.current_mut().set_cursor_line_col(0, 4);
+
+    app.handle_key(key(
+        KeyCode::Char('z'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ));
+
+    assert_eq!(app.editor.current().text.to_string(), "    # print('x')\n");
+    assert_eq!(app.editor.current().line_col(), (0, 6));
+}
+
+#[test]
+fn ctrl_alt_z_comments_unknown_file_type_with_hash_fallback() {
+    let mut app = App::new().expect("app");
+    app.editor.current_mut().path = Some(PathBuf::from("notes.unknown"));
+    app.editor.current_mut().text = Rope::from_str("hello\n");
+    app.editor.current_mut().set_cursor_line_col(0, 0);
+
+    app.handle_key(key(
+        KeyCode::Char('z'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ));
+
+    assert_eq!(app.editor.current().text.to_string(), "# hello\n");
+}
+
+#[test]
+fn debounced_lsp_change_sends_latest_buffer_state_once_flushed() {
+    let mut app = App::new().expect("app");
+    let path = PathBuf::from("notes.md");
+    app.editor.current_mut().path = Some(path.clone());
+    app.editor.current_mut().text = Rope::from_str("a");
+    app.editor.current_mut().cursor = 1;
+
+    app.editor.current_mut().insert_char('b');
+    app.on_current_buffer_changed();
+    app.editor.current_mut().insert_char('c');
+    app.on_current_buffer_changed();
+
+    assert!(app.lsp.last_did_change().is_none());
+
+    app.flush_pending_lsp_changes(true);
+
+    let Some((changed_path, version, changed_text)) = app.lsp.last_did_change() else {
+        panic!("expected debounced change to flush");
+    };
+    assert_eq!(changed_path, path);
+    assert_eq!(version, 3);
+    assert_eq!(changed_text, "abc");
 }
 
 #[test]
@@ -271,9 +352,9 @@ fn buffer_close_picker_lists_current_buffer_first() {
     };
     assert!(matches!(first.action, CandidateAction::Buffer(idx) if idx == idx2));
     assert!(
-        app.minibuffer.candidates
-            .iter()
-            .any(|candidate| matches!(candidate.action, CandidateAction::Buffer(idx) if idx == idx1))
+        app.minibuffer.candidates.iter().any(
+            |candidate| matches!(candidate.action, CandidateAction::Buffer(idx) if idx == idx1)
+        )
     );
 }
 
@@ -691,7 +772,10 @@ fn lsp_goto_definition_pushes_mark_on_origin_buffer() {
 
     app.lsp_goto_definition();
 
-    assert_eq!(app.editor.buffers[origin_idx].mark_ring, vec![origin_cursor]);
+    assert_eq!(
+        app.editor.buffers[origin_idx].mark_ring,
+        vec![origin_cursor]
+    );
     assert_eq!(app.editor.current().path.as_deref(), Some(dest.as_path()));
     assert_eq!(app.editor.current().line_col(), (0, 3));
     let _ = fs::remove_dir_all(tmp);
@@ -722,4 +806,22 @@ fn lsp_diagnostic_jump_pushes_mark_before_move() {
     assert_eq!(app.editor.current().mark_ring, vec![origin_cursor]);
     assert_eq!(app.editor.current().line_col(), (2, 1));
     let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn move_line_end_scrolls_horizontally_to_keep_cursor_visible() {
+    let mut app = App::new().expect("app");
+    app.editor.current_mut().text =
+        Rope::from_str("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\n");
+    app.update_pane_viewport_size(0, 10, 12);
+
+    app.editor.current_mut().move_line_end(false);
+    app.ensure_cursor_visible();
+
+    let (_, cursor_col) = app.editor.current().line_col();
+    let viewport_left = app.active_viewport_left();
+    let viewport_cols = app.active_viewport_cols();
+    assert!(viewport_left > 0);
+    assert!(cursor_col >= viewport_left);
+    assert!(cursor_col < viewport_left + viewport_cols);
 }

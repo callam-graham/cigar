@@ -8,6 +8,7 @@
 - `Ctrl+Shift+Z`: Redo
 - `Alt+X` or `F4`: Open command minibuffer
 - `Ctrl+Alt+Shift+D`: Open dired in the current working directory
+- `Ctrl+Alt+Z`: Comment the current line using a file-type-aware comment token (fallback `#`)
 - `F5`: Close split and keep the focused pane
 - `F8`: Kill-buffer picker (tag buffers, then close with save prompts for unsaved)
 - `M-x dired`: Open dired command (same behavior as `Ctrl+Alt+Shift+D`)
@@ -93,6 +94,7 @@ Press `Ctrl+Alt+C`, then one of:
 - `Shift+S`: Add cursors on each line in current selection
 - `l`: Goto-line number prompt
 - `n`: Toggle line numbers (`off` -> `relative` -> `absolute`)
+- `Home`: Move to first non-whitespace column on the current line
 - `h`: Horizontal split
 - `v`: Vertical split
 - `Left` / `Right`: Move focus between vertical split panes

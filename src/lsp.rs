@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -30,12 +30,19 @@ pub struct LspManager {
 #[derive(Debug)]
 struct LspSession {
     child: Child,
-    stdin: BufWriter<ChildStdin>,
+    tx: Sender<WriterMessage>,
     rx: Receiver<Value>,
+    error_rx: Receiver<String>,
     next_id: i64,
     command: String,
     root: String,
     open_docs: HashSet<String>,
+}
+
+#[derive(Debug)]
+enum WriterMessage {
+    Json(Value),
+    Shutdown,
 }
 
 #[derive(Debug, Clone)]
@@ -122,11 +129,13 @@ impl LspManager {
             .ok_or_else(|| "Could not open LSP stdout".to_string())?;
 
         let rx = spawn_reader(stdout);
+        let (tx, error_rx) = spawn_writer(stdin);
 
         let mut session = LspSession {
             child,
-            stdin: BufWriter::new(stdin),
+            tx,
             rx,
+            error_rx,
             next_id: 1,
             command: command.clone(),
             root: root.display().to_string(),
@@ -163,7 +172,7 @@ impl LspManager {
         };
 
         send_request(
-            &mut session.stdin,
+            &session.tx,
             id,
             "initialize",
             serde_json::to_value(init_params).unwrap_or_else(|_| json!({})),
@@ -175,7 +184,7 @@ impl LspManager {
             id,
             REQUEST_TIMEOUT,
         )?;
-        send_notification(&mut session.stdin, "initialized", json!({}))?;
+        send_notification(&session.tx, "initialized", json!({}))?;
 
         self.last_error = None;
         self.session = Some(session);
@@ -211,6 +220,11 @@ impl LspManager {
     }
 
     pub fn poll(&mut self) {
+        if let Some(session) = &mut self.session {
+            while let Ok(err) = session.error_rx.try_recv() {
+                self.last_error = Some(err);
+            }
+        }
         while let Some(message) = self.notification_backlog.pop_front() {
             self.process_incoming(message);
         }
@@ -234,7 +248,7 @@ impl LspManager {
             return;
         }
         let result = send_notification(
-            &mut session.stdin,
+            &session.tx,
             "textDocument/didOpen",
             json!({
                 "textDocument": {
@@ -265,7 +279,7 @@ impl LspManager {
             return;
         }
         if let Err(err) = send_notification(
-            &mut session.stdin,
+            &session.tx,
             "textDocument/didChange",
             json!({
                 "textDocument": {
@@ -298,7 +312,7 @@ impl LspManager {
             return;
         }
         if let Err(err) = send_notification(
-            &mut session.stdin,
+            &session.tx,
             "textDocument/didClose",
             json!({
                 "textDocument": {
@@ -319,7 +333,7 @@ impl LspManager {
             return;
         }
         if let Err(err) = send_notification(
-            &mut session.stdin,
+            &session.tx,
             "textDocument/didSave",
             json!({
                 "textDocument": {
@@ -354,7 +368,7 @@ impl LspManager {
         session.next_id += 1;
 
         send_request(
-            &mut session.stdin,
+            &session.tx,
             id,
             "textDocument/definition",
             json!({
@@ -393,7 +407,7 @@ impl LspManager {
         let id = session.next_id;
         session.next_id += 1;
         send_request(
-            &mut session.stdin,
+            &session.tx,
             id,
             "textDocument/hover",
             json!({
@@ -431,7 +445,7 @@ impl LspManager {
         let id = session.next_id;
         session.next_id += 1;
         send_request(
-            &mut session.stdin,
+            &session.tx,
             id,
             "textDocument/completion",
             json!({
@@ -486,7 +500,7 @@ impl LspManager {
         if let Some(mut session) = self.session.take() {
             let shutdown_id = session.next_id;
             session.next_id += 1;
-            let _ = send_request(&mut session.stdin, shutdown_id, "shutdown", json!(null));
+            let _ = send_request(&session.tx, shutdown_id, "shutdown", json!(null));
             let _ = wait_for_response(
                 &mut session,
                 &mut self.response_backlog,
@@ -494,7 +508,8 @@ impl LspManager {
                 shutdown_id,
                 Duration::from_secs(1),
             );
-            let _ = send_notification(&mut session.stdin, "exit", json!(null));
+            let _ = send_notification(&session.tx, "exit", json!(null));
+            let _ = session.tx.send(WriterMessage::Shutdown);
             let _ = session.child.kill();
             let _ = session.child.wait();
             self.response_backlog.clear();
@@ -588,14 +603,34 @@ fn spawn_reader(stdout: ChildStdout) -> Receiver<Value> {
     rx
 }
 
+fn spawn_writer(stdin: ChildStdin) -> (Sender<WriterMessage>, Receiver<String>) {
+    let (tx, rx) = mpsc::channel();
+    let (error_tx, error_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut stdin = BufWriter::new(stdin);
+        while let Ok(message) = rx.recv() {
+            match message {
+                WriterMessage::Json(message) => {
+                    if let Err(err) = write_message(&mut stdin, message) {
+                        let _ = error_tx.send(err);
+                        break;
+                    }
+                }
+                WriterMessage::Shutdown => break,
+            }
+        }
+    });
+    (tx, error_rx)
+}
+
 fn send_request(
-    stdin: &mut BufWriter<ChildStdin>,
+    tx: &Sender<WriterMessage>,
     id: i64,
     method: &str,
     params: Value,
 ) -> Result<(), String> {
     send_message(
-        stdin,
+        tx,
         json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -606,12 +641,12 @@ fn send_request(
 }
 
 fn send_notification(
-    stdin: &mut BufWriter<ChildStdin>,
+    tx: &Sender<WriterMessage>,
     method: &str,
     params: Value,
 ) -> Result<(), String> {
     send_message(
-        stdin,
+        tx,
         json!({
             "jsonrpc": "2.0",
             "method": method,
@@ -620,7 +655,12 @@ fn send_notification(
     )
 }
 
-fn send_message(stdin: &mut BufWriter<ChildStdin>, message: Value) -> Result<(), String> {
+fn send_message(tx: &Sender<WriterMessage>, message: Value) -> Result<(), String> {
+    tx.send(WriterMessage::Json(message))
+        .map_err(|err| format!("LSP send queue error: {err}"))
+}
+
+fn write_message(stdin: &mut BufWriter<ChildStdin>, message: Value) -> Result<(), String> {
     let body = serde_json::to_vec(&message).map_err(|err| format!("LSP encode error: {err}"))?;
     write!(stdin, "Content-Length: {}\r\n\r\n", body.len())
         .map_err(|err| format!("LSP write header error: {err}"))?;

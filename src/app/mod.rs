@@ -19,6 +19,7 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use regex::RegexBuilder;
 use ropey::Rope;
+use unicode_width::UnicodeWidthChar;
 
 use crate::editor::{Buffer, EditorState, MajorMode};
 use crate::lsp::{CompletionItemData, DiagnosticItem, LspManager};
@@ -43,6 +44,7 @@ const POLL_MS: u64 = 100;
 const MAX_CANDIDATES: usize = 200;
 const JUMP_ALPHABET: &str = "123456789";
 const RIPGREP_DEBOUNCE_MS: u64 = 120;
+const LSP_CHANGE_DEBOUNCE_MS: u64 = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Focus {
@@ -345,6 +347,13 @@ pub struct JumpState {
     pub line_mode: bool,
 }
 
+#[derive(Clone, Debug)]
+struct PendingLspChange {
+    buffer_id: usize,
+    version: i32,
+    requested_at: Instant,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FileClipboardMode {
     Copy,
@@ -450,6 +459,7 @@ pub struct App {
     ripgrep_cache_query: Option<String>,
     ripgrep_cache_results: Vec<Candidate>,
     ripgrep_last_compute: Option<Instant>,
+    pending_lsp_change: Option<PendingLspChange>,
     fs: Box<dyn FileSystem>,
 }
 
@@ -489,6 +499,8 @@ impl App {
             primary_pane: PaneState {
                 buffer_id: initial_buffer_id,
                 viewport_top: 0,
+                viewport_left: 0,
+                viewport_cols: 1,
             },
             secondary_pane: None,
             active_pane: 0,
@@ -518,6 +530,7 @@ impl App {
             ripgrep_cache_query: None,
             ripgrep_cache_results: Vec::new(),
             ripgrep_last_compute: None,
+            pending_lsp_change: None,
             fs: Box::new(RealFileSystem),
         };
         if let Some(path) = initial_path {
@@ -535,6 +548,7 @@ impl App {
 
     fn run_loop(&mut self, terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
         while self.running {
+            self.flush_pending_lsp_changes(false);
             self.lsp.poll();
             terminal.draw(|frame| crate::ui::draw(frame, self))?;
             if event::poll(Duration::from_millis(POLL_MS))?
@@ -548,7 +562,12 @@ impl App {
     }
 
     fn jump_to_target(&mut self, target: &JumpTarget) {
-        if self.jump.as_ref().map(|jump| jump.line_mode).unwrap_or(false) {
+        if self
+            .jump
+            .as_ref()
+            .map(|jump| jump.line_mode)
+            .unwrap_or(false)
+        {
             self.push_mark_current();
         }
         self.editor.current_mut().cursor = target.char_idx;
@@ -718,15 +737,32 @@ impl App {
     }
 
     fn ensure_cursor_visible(&mut self) {
-        let cursor_line = self.editor.current().line_col().0;
+        let (cursor_line, cursor_col) = self.editor.current().line_col();
         let top = self.active_viewport_top();
         if cursor_line < top {
             self.set_active_viewport_top(cursor_line);
+        } else {
+            let end = top + self.viewport_rows;
+            if cursor_line >= end {
+                self.set_active_viewport_top(cursor_line + 1 - self.viewport_rows);
+            }
+        }
+
+        if matches!(self.editor.current().major_mode, MajorMode::Dired(_)) {
+            self.set_active_viewport_left(0);
             return;
         }
-        let end = top + self.viewport_rows;
-        if cursor_line >= end {
-            self.set_active_viewport_top(cursor_line + 1 - self.viewport_rows);
+
+        let screen_col = screen_col_for_buffer(self.editor.current(), cursor_line, cursor_col);
+        let left = self.active_viewport_left();
+        let cols = self.active_viewport_cols().max(1);
+        if screen_col < left {
+            self.set_active_viewport_left(screen_col);
+            return;
+        }
+        let right = left + cols;
+        if screen_col >= right {
+            self.set_active_viewport_left(screen_col + 1 - cols);
         }
     }
 
@@ -743,6 +779,7 @@ impl App {
             top = max_top;
         }
         self.set_active_viewport_top(top);
+        self.ensure_cursor_visible();
     }
 
     fn start_minibuffer_preview(&mut self) {
@@ -1550,6 +1587,7 @@ impl App {
         self.ensure_lsp_for_current_path();
         self.sync_current_lsp_open();
         self.set_active_viewport_top(0);
+        self.set_active_viewport_left(0);
         self.status = format!("Opened {}", path.display());
         if focus_editor {
             self.focus = Focus::Editor;
@@ -1587,6 +1625,7 @@ impl App {
         self.find_preview_buffer_id = Some(id);
         self.clear_selection();
         self.set_active_viewport_top(0);
+        self.set_active_viewport_left(0);
         self.status = format!("Previewing {}", path.display());
         Ok(())
     }
@@ -1606,6 +1645,7 @@ impl App {
             self.status = "Current buffer is not a file buffer".to_string();
             return Ok(());
         }
+        self.flush_pending_lsp_changes(true);
         let (path, text) = {
             let buffer = self.editor.current_mut();
             let Some(path) = buffer.path.clone() else {
@@ -1799,6 +1839,61 @@ impl App {
         self.invalidate_ripgrep_cache();
     }
 
+    fn comment_current_line(&mut self) {
+        if !matches!(self.editor.current().major_mode, MajorMode::Text) {
+            self.status = "Current buffer is not a text buffer".to_string();
+            return;
+        }
+
+        let path = self.editor.current().path.as_deref();
+        let (prefix, suffix) = comment_tokens_for_path(path);
+        let (line, _) = self.editor.current().line_col();
+        let line_start = self.editor.current().text.line_to_char(line);
+        let line_end = self.editor.current().text.line_to_char(line + 1);
+        let mut insert_at = line_start;
+        while insert_at < line_end {
+            let ch = self.editor.current().text.char(insert_at);
+            if ch == ' ' || ch == '\t' {
+                insert_at += 1;
+                continue;
+            }
+            break;
+        }
+
+        {
+            let buffer = self.editor.current_mut();
+            buffer.record_undo_snapshot();
+            if !suffix.is_empty() {
+                let mut suffix_at = line_end;
+                if suffix_at > line_start {
+                    let ch = buffer.text.char(suffix_at.saturating_sub(1));
+                    if ch == '\n' {
+                        suffix_at = suffix_at.saturating_sub(1);
+                        if suffix_at > line_start
+                            && buffer.text.char(suffix_at.saturating_sub(1)) == '\r'
+                        {
+                            suffix_at = suffix_at.saturating_sub(1);
+                        }
+                    }
+                }
+                buffer.text.insert(suffix_at, suffix);
+            }
+            buffer.text.insert(insert_at, prefix);
+            buffer.cursor = if buffer.cursor >= insert_at {
+                buffer.cursor + prefix.chars().count()
+            } else {
+                buffer.cursor
+            };
+            buffer.dirty = true;
+            buffer.text_revision = buffer.text_revision.saturating_add(1);
+            buffer.clear_selection();
+        }
+
+        self.on_current_buffer_changed();
+        self.ensure_cursor_visible();
+        self.status = "Commented current line".to_string();
+    }
+
     fn working_context(&self) -> WorkingContext {
         WorkingContext {
             search_root: self.active_working_dir(),
@@ -1810,12 +1905,14 @@ impl App {
         if !matches!(self.editor.current().major_mode, MajorMode::Text) {
             return;
         }
-        if let Some(path) = self.editor.current().path.clone() {
-            let text = self.editor.current().text.to_string();
+        if self.editor.current().path.is_some() {
             let buffer = self.editor.current_mut();
             buffer.lsp_version += 1;
-            let version = buffer.lsp_version;
-            self.lsp.did_change(&path, version, text);
+            self.pending_lsp_change = Some(PendingLspChange {
+                buffer_id: buffer.id,
+                version: buffer.lsp_version,
+                requested_at: Instant::now(),
+            });
         }
     }
 
@@ -1829,6 +1926,28 @@ impl App {
         self.ensure_lsp_for_current_path();
         let text = self.editor.current().text.to_string();
         self.lsp.did_open(&path, language_id_for_path(&path), text);
+    }
+
+    fn flush_pending_lsp_changes(&mut self, force: bool) {
+        let Some(pending) = self.pending_lsp_change.clone() else {
+            return;
+        };
+        if !force && pending.requested_at.elapsed() < Duration::from_millis(LSP_CHANGE_DEBOUNCE_MS)
+        {
+            return;
+        }
+
+        let Some(buffer_idx) = self.editor.find_buffer_index_by_id(pending.buffer_id) else {
+            self.pending_lsp_change = None;
+            return;
+        };
+        let Some(path) = self.editor.buffers[buffer_idx].path.clone() else {
+            self.pending_lsp_change = None;
+            return;
+        };
+        let text = self.editor.buffers[buffer_idx].text.to_string();
+        self.lsp.did_change(&path, pending.version, text);
+        self.pending_lsp_change = None;
     }
 
     fn sync_all_lsp_documents(&mut self) {
@@ -1845,6 +1964,7 @@ impl App {
     }
 
     fn lsp_hover(&mut self) {
+        self.flush_pending_lsp_changes(true);
         let Some(path) = self.editor.current().path.clone() else {
             self.status = "Current buffer has no file path".to_string();
             return;
@@ -1881,6 +2001,7 @@ impl App {
     }
 
     fn lsp_complete(&mut self) {
+        self.flush_pending_lsp_changes(true);
         let Some(path) = self.editor.current().path.clone() else {
             self.status = "Current buffer has no file path".to_string();
             return;
@@ -2007,6 +2128,7 @@ impl App {
     }
 
     fn lsp_goto_definition(&mut self) {
+        self.flush_pending_lsp_changes(true);
         let Some(path) = self.editor.current().path.clone() else {
             self.status = "Current buffer has no file path".to_string();
             return;
@@ -2368,6 +2490,14 @@ impl App {
     }
 
     fn remove_buffer_with_cleanup(&mut self, id: usize) -> Option<Buffer> {
+        if self
+            .pending_lsp_change
+            .as_ref()
+            .map(|pending| pending.buffer_id == id)
+            .unwrap_or(false)
+        {
+            self.pending_lsp_change = None;
+        }
         let removed = self.editor.remove_buffer_by_id(id)?;
         if let MajorMode::Text = removed.major_mode
             && let Some(path) = removed.path.as_ref()
@@ -2384,13 +2514,11 @@ impl App {
         let preferred_indent_unit =
             current_path_preferred_indent_unit(self.editor.current().path.as_deref());
         let use_markdown_lists = current_path_is_markdown(self.editor.current().path.as_deref());
-        self.editor
-            .current_mut()
-            .insert_newline_with_smart_indent(
-                use_smart_indent,
-                preferred_indent_unit,
-                use_markdown_lists,
-            );
+        self.editor.current_mut().insert_newline_with_smart_indent(
+            use_smart_indent,
+            preferred_indent_unit,
+            use_markdown_lists,
+        );
         self.on_current_buffer_changed();
         self.ensure_cursor_visible();
     }
@@ -2624,6 +2752,31 @@ impl App {
     }
 }
 
+fn screen_col_for_buffer(buffer: &Buffer, line: usize, char_col: usize) -> usize {
+    let line = line.min(buffer.line_count().saturating_sub(1));
+    let start = buffer.text.line_to_char(line);
+    let end = buffer.text.line_to_char(line + 1);
+    let stop = (start + char_col).min(end);
+    let mut out = 0usize;
+    for idx in start..stop {
+        let ch = buffer.text.char(idx);
+        if ch == '\n' || ch == '\r' {
+            break;
+        }
+        out += display_width(ch, out);
+    }
+    out
+}
+
+fn display_width(ch: char, current_col: usize) -> usize {
+    const TAB_WIDTH: usize = 4;
+    if ch == '\t' {
+        let step = TAB_WIDTH - (current_col % TAB_WIDTH);
+        return step.max(1);
+    }
+    UnicodeWidthChar::width(ch).unwrap_or(0)
+}
+
 fn setup_terminal() -> Result<Terminal<CrosstermBackend<Stdout>>> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -2710,6 +2863,24 @@ fn current_path_preferred_indent_unit(path: Option<&Path>) -> Option<&'static st
     match ext.as_deref() {
         Some("py") => Some("\t"),
         _ => None,
+    }
+}
+
+fn comment_tokens_for_path(path: Option<&Path>) -> (&'static str, &'static str) {
+    let ext = path
+        .and_then(|p| p.extension())
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some(
+            "rs" | "js" | "jsx" | "ts" | "tsx" | "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "java"
+            | "go" | "swift" | "kt" | "kts" | "scala" | "php",
+        ) => ("// ", ""),
+        Some("html" | "htm" | "xhtml" | "xml" | "svg") => ("<!-- ", " -->"),
+        Some("css" | "scss" | "sass") => ("/* ", " */"),
+        Some("sql" | "lua" | "hs") => ("-- ", ""),
+        Some("tex" | "cls" | "sty") => ("% ", ""),
+        _ => ("# ", ""),
     }
 }
 

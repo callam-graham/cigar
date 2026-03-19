@@ -1,12 +1,12 @@
 use super::*;
-use std::io::Write;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
+use std::io::Write;
 use tar::Archive as TarArchive;
 use tar::Builder as TarBuilder;
+use zip::CompressionMethod;
 use zip::ZipArchive;
 use zip::write::{ExtendedFileOptions, FileOptions, ZipWriter};
-use zip::CompressionMethod;
 
 fn test_home_dir() -> PathBuf {
     #[cfg(windows)]
@@ -226,7 +226,10 @@ fn dired_copy_and_delete_file_ops_work() {
     app.open_dired(source_dir.clone(), true)
         .expect("open source");
     app.handle_key(key(KeyCode::Char('D'), KeyModifiers::SHIFT));
-    assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::ConfirmDiredDelete));
+    assert_eq!(
+        app.focus,
+        Focus::Minibuffer(MinibufferMode::ConfirmDiredDelete)
+    );
     app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
     assert!(!source_file.exists());
 
@@ -287,8 +290,8 @@ fn enter_on_zip_archive_prompts_and_extracts() {
     let archive_path = dir.join("bundle.zip");
     let file = fs::File::create(&archive_path).expect("create zip");
     let mut zip = ZipWriter::new(file);
-    let options = FileOptions::<ExtendedFileOptions>::default()
-        .compression_method(CompressionMethod::Stored);
+    let options =
+        FileOptions::<ExtendedFileOptions>::default().compression_method(CompressionMethod::Stored);
     zip.start_file("nested/hello.txt", options)
         .expect("start zip entry");
     zip.write_all(b"hello\n").expect("write zip entry");
@@ -297,13 +300,19 @@ fn enter_on_zip_archive_prompts_and_extracts() {
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
     move_cursor_to_dired_path(&mut app, &archive_path);
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
-    assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::ConfirmDiredExtract));
+    assert_eq!(
+        app.focus,
+        Focus::Minibuffer(MinibufferMode::ConfirmDiredExtract)
+    );
     assert!(app.minibuffer.prompt.contains("bundle.zip"));
 
     app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
 
     let extracted = dir.join("bundle").join("nested").join("hello.txt");
-    assert_eq!(fs::read_to_string(&extracted).expect("read extracted"), "hello\n");
+    assert_eq!(
+        fs::read_to_string(&extracted).expect("read extracted"),
+        "hello\n"
+    );
     assert_eq!(app.focus, Focus::Editor);
     let _ = fs::remove_dir_all(tmp);
 }
@@ -331,13 +340,19 @@ fn enter_on_tar_gz_archive_prompts_and_extracts() {
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
     move_cursor_to_dired_path(&mut app, &archive_path);
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
-    assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::ConfirmDiredExtract));
+    assert_eq!(
+        app.focus,
+        Focus::Minibuffer(MinibufferMode::ConfirmDiredExtract)
+    );
     assert!(app.minibuffer.prompt.contains("bundle.tar.gz"));
 
     app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
 
     let extracted = dir.join("bundle").join("nested").join("hello.txt");
-    assert_eq!(fs::read_to_string(&extracted).expect("read extracted"), "hello tar\n");
+    assert_eq!(
+        fs::read_to_string(&extracted).expect("read extracted"),
+        "hello tar\n"
+    );
     assert_eq!(app.focus, Focus::Editor);
     let _ = fs::remove_dir_all(tmp);
 }
@@ -426,13 +441,19 @@ fn dired_archive_commands_prompt_for_confirmation() {
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
     app.handle_key(key(KeyCode::Char('z'), KeyModifiers::NONE));
-    assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::ConfirmDiredArchive));
+    assert_eq!(
+        app.focus,
+        Focus::Minibuffer(MinibufferMode::ConfirmDiredArchive)
+    );
     assert!(app.minibuffer.prompt.contains(".zip"));
     app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
     assert_eq!(app.focus, Focus::Editor);
 
     app.handle_key(key(KeyCode::Char('Z'), KeyModifiers::SHIFT));
-    assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::ConfirmDiredArchive));
+    assert_eq!(
+        app.focus,
+        Focus::Minibuffer(MinibufferMode::ConfirmDiredArchive)
+    );
     assert!(app.minibuffer.prompt.contains(".tar.gz"));
     app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
     assert_eq!(app.focus, Focus::Editor);
@@ -505,7 +526,10 @@ fn dired_delete_command_can_cancel_from_confirmation_prompt() {
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
     app.handle_key(key(KeyCode::Char('D'), KeyModifiers::SHIFT));
-    assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::ConfirmDiredDelete));
+    assert_eq!(
+        app.focus,
+        Focus::Minibuffer(MinibufferMode::ConfirmDiredDelete)
+    );
     app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
 
     assert!(file.exists());
@@ -751,7 +775,10 @@ fn dired_recursive_copy_and_delete_directory_tree() {
     app.open_dired(source.clone(), true).expect("open source");
     mark_dired_path(&mut app, &source.join("tree"));
     app.handle_key(key(KeyCode::Char('D'), KeyModifiers::SHIFT));
-    assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::ConfirmDiredDelete));
+    assert_eq!(
+        app.focus,
+        Focus::Minibuffer(MinibufferMode::ConfirmDiredDelete)
+    );
     app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
     assert!(!source.join("tree").exists());
     let _ = fs::remove_dir_all(tmp);
@@ -851,7 +878,10 @@ fn dired_mark_moves_cursor_to_next_entry_when_available() {
     move_cursor_to_dired_path(&mut app, &a);
     app.handle_key(key(KeyCode::Char(' '), KeyModifiers::NONE));
 
-    assert_eq!(dired_entry_path_at_cursor(&app).as_deref(), Some(b.as_path()));
+    assert_eq!(
+        dired_entry_path_at_cursor(&app).as_deref(),
+        Some(b.as_path())
+    );
     let state = app.current_dired_state().expect("dired");
     let marked_a = state
         .entries

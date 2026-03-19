@@ -296,6 +296,21 @@ impl Buffer {
         self.collapse_empty_selection();
     }
 
+    pub fn move_line_text_start(&mut self, selecting: bool) {
+        self.update_selection_for_motion(selecting);
+        let (line, _) = self.line_col();
+        self.cursor = self.first_text_col_char_index(line);
+        let lines = self
+            .secondary_cursors
+            .iter()
+            .map(|&cursor| self.line_col_for_cursor(cursor).0)
+            .collect::<Vec<_>>();
+        for (idx, line) in lines.into_iter().enumerate() {
+            self.secondary_cursors[idx] = self.first_text_col_char_index(line);
+        }
+        self.collapse_empty_selection();
+    }
+
     pub fn move_line_end(&mut self, selecting: bool) {
         self.update_selection_for_motion(selecting);
         let (line, _) = self.line_col();
@@ -696,7 +711,7 @@ impl Buffer {
         true
     }
 
-    fn record_undo_snapshot(&mut self) {
+    pub(crate) fn record_undo_snapshot(&mut self) {
         self.undo_stack.push(BufferSnapshot {
             text: self.text.to_string(),
             cursor: self.cursor,
@@ -1067,6 +1082,22 @@ impl Buffer {
         }
         start + col.min(max_col)
     }
+
+    fn first_text_col_char_index(&self, line: usize) -> usize {
+        let line = line.min(self.text.len_lines().saturating_sub(1));
+        let start = self.text.line_to_char(line);
+        let end = self.text.line_to_char(line + 1);
+        for idx in start..end {
+            let ch = self.text.char(idx);
+            if ch == '\n' || ch == '\r' {
+                break;
+            }
+            if ch != ' ' && ch != '\t' {
+                return idx;
+            }
+        }
+        start
+    }
 }
 
 fn map_cursor_after_deletions(pos: usize, ranges: &[(usize, usize)]) -> usize {
@@ -1403,9 +1434,7 @@ fn newline_insert(
     preferred_indent_unit: Option<&str>,
     markdown_lists: bool,
 ) -> NewlineEdit {
-    if markdown_lists
-        && let Some(edit) = markdown_bullet_newline(text, pos)
-    {
+    if markdown_lists && let Some(edit) = markdown_bullet_newline(text, pos) {
         return edit;
     }
     let insert = smart_indent_insert(text, pos, smart_indent, preferred_indent_unit);

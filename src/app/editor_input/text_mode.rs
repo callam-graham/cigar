@@ -81,6 +81,11 @@ pub(super) fn classify(
             direction: (viewport_rows / 2).max(1) as isize,
             selecting,
         },
+        (KeyCode::Char('z'), m)
+            if m.contains(KeyModifiers::CONTROL) && m.contains(KeyModifiers::ALT) =>
+        {
+            EditorAction::CommentCurrentLine
+        }
         (KeyCode::Home, _) => EditorAction::MoveLineStart { selecting },
         (KeyCode::End, _) => EditorAction::MoveLineEnd { selecting },
         (KeyCode::Backspace, _) => EditorAction::Backspace,
