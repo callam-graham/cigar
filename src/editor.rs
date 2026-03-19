@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use anyhow::Result;
 use ropey::Rope;
@@ -60,10 +61,43 @@ pub struct AgendaState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalState {
+    pub exited: bool,
+    pub last_update: Option<Instant>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MajorMode {
     Text,
     Dired(DiredState),
     Agenda(AgendaState),
+    Terminal(TerminalState),
+}
+
+impl MajorMode {
+    pub fn is_text(&self) -> bool {
+        matches!(self, Self::Text)
+    }
+
+    pub fn is_dired(&self) -> bool {
+        matches!(self, Self::Dired(_))
+    }
+
+    pub fn is_agenda(&self) -> bool {
+        matches!(self, Self::Agenda(_))
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Terminal(_))
+    }
+
+    pub fn shows_editor_cursor(&self) -> bool {
+        self.is_text()
+    }
+
+    pub fn shows_line_numbers(&self) -> bool {
+        self.is_text()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -213,6 +247,29 @@ impl Buffer {
         }
     }
 
+    pub fn terminal(id: usize, name: String) -> Self {
+        Self {
+            id,
+            name,
+            path: None,
+            major_mode: MajorMode::Terminal(TerminalState {
+                exited: false,
+                last_update: None,
+            }),
+            text: Rope::new(),
+            cursor: 0,
+            secondary_cursors: Vec::new(),
+            selection_anchor: None,
+            secondary_selection_anchors: Vec::new(),
+            mark_ring: Vec::new(),
+            dirty: false,
+            lsp_version: 1,
+            text_revision: 0,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        }
+    }
+
     pub fn display_name(&self) -> String {
         if self.dirty {
             format!("{}*", self.name)
@@ -223,6 +280,30 @@ impl Buffer {
 
     pub fn len_chars(&self) -> usize {
         self.text.len_chars()
+    }
+
+    pub fn is_text_mode(&self) -> bool {
+        self.major_mode.is_text()
+    }
+
+    pub fn is_dired_mode(&self) -> bool {
+        self.major_mode.is_dired()
+    }
+
+    pub fn is_agenda_mode(&self) -> bool {
+        self.major_mode.is_agenda()
+    }
+
+    pub fn is_terminal_mode(&self) -> bool {
+        self.major_mode.is_terminal()
+    }
+
+    pub fn shows_editor_cursor(&self) -> bool {
+        self.major_mode.shows_editor_cursor()
+    }
+
+    pub fn shows_line_numbers(&self) -> bool {
+        self.major_mode.shows_line_numbers()
     }
 
     pub fn line_count(&self) -> usize {

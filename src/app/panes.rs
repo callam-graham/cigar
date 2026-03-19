@@ -92,11 +92,17 @@ impl App {
     }
 
     pub(crate) fn update_pane_viewport_size(&mut self, pane: usize, rows: usize, cols: usize) {
+        let buffer_id = self.pane_state(pane).map(|state| state.buffer_id);
         if pane == self.active_pane {
             self.viewport_rows = rows.max(1);
         }
         if let Some(state) = self.pane_state_mut(pane) {
             state.viewport_cols = cols.max(1);
+        }
+        if let Some(buffer_id) = buffer_id
+            && let Some(session) = self.terminal_sessions.get_mut(&buffer_id)
+        {
+            session.resize(rows.max(1) as u16, cols.max(1) as u16);
         }
         if pane == self.active_pane {
             self.ensure_cursor_visible();

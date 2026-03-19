@@ -4,6 +4,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 mod agenda_mode;
 mod dired_mode;
 mod minibuffer_mode;
+mod terminal_mode;
 mod text_mode;
 mod universal_mode;
 
@@ -21,6 +22,7 @@ enum EditorAction {
     Redo,
     Undo,
     OpenCommandPromptF4,
+    OpenTerminal,
     CloseSplit,
     OpenBufferClosePicker,
     LspGotoDefinition,
@@ -76,6 +78,7 @@ enum EditorAction {
     AgendaFollowLink,
     AgendaRefresh,
     AgendaCapture,
+    TerminalPasteClipboard,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -148,14 +151,21 @@ impl App {
                 return;
             }
         }
-        if let Some(action) = self.classify_universal_editor_action(key) {
+        let is_terminal = self.editor.current().is_terminal_mode();
+        if !is_terminal
+            && let Some(action) = self.classify_universal_editor_action(key)
+        {
             self.execute_editor_action(action);
             return;
         }
+        if is_terminal {
+            self.handle_terminal_key(key);
+            return;
+        }
         let selecting = key.modifiers.contains(KeyModifiers::SHIFT);
-        let action = if matches!(self.editor.current().major_mode, MajorMode::Text) {
+        let action = if self.editor.current().is_text_mode() {
             self.classify_editor_action(key, selecting)
-        } else if matches!(self.editor.current().major_mode, MajorMode::Agenda(_)) {
+        } else if self.editor.current().is_agenda_mode() {
             self.classify_agenda_action(key, self.viewport_rows)
         } else {
             self.classify_dired_action(key)
@@ -210,6 +220,7 @@ impl App {
             EditorAction::OpenCommandPromptF4 => {
                 self.open_command_prompt("F4 ".to_string());
             }
+            EditorAction::OpenTerminal => self.run_command(CommandId::Terminal),
             EditorAction::CloseSplit => self.close_split_keep_focused_buffer(),
             EditorAction::OpenBufferClosePicker => {
                 self.clear_selection();
@@ -372,6 +383,44 @@ impl App {
             EditorAction::AgendaFollowLink => self.agenda_follow_link(),
             EditorAction::AgendaRefresh => self.refresh_agenda_buffer(),
             EditorAction::AgendaCapture => self.capture_agenda_command(),
+            EditorAction::TerminalPasteClipboard => self.paste_terminal_clipboard(),
+        }
+    }
+
+    fn handle_terminal_key(&mut self, key: KeyEvent) {
+        if let Some(action) = terminal_mode::classify_universal(key) {
+            self.execute_editor_action(action);
+            return;
+        }
+        if let Some(action) = terminal_mode::classify_passthrough(key) {
+            self.execute_editor_action(action);
+            return;
+        }
+        let Some(session) = self.terminal_session_for_current_buffer() else {
+            self.status = "Terminal session is not available".to_string();
+            return;
+        };
+        match session.send_key(key) {
+            Ok(()) => self.status.clear(),
+            Err(err) => self.status = format!("Terminal input failed: {err}"),
+        }
+    }
+
+    fn paste_terminal_clipboard(&mut self) {
+        if self.clipboard.text.text.is_empty() {
+            self.status = "Clipboard is empty".to_string();
+            return;
+        }
+        let clip = self.clipboard.text.text.clone();
+        let Some(session) = self.terminal_session_for_current_buffer() else {
+            self.status = "Terminal session is not available".to_string();
+            return;
+        };
+        match session.send_paste(&clip) {
+            Ok(()) => {
+                self.status = format!("Pasted {} chars into terminal", clip.chars().count())
+            }
+            Err(err) => self.status = format!("Terminal paste failed: {err}"),
         }
     }
 
@@ -602,11 +651,28 @@ impl App {
             }
             return;
         }
+        if matches!(mode, MinibufferMode::ConfirmQuitTerminal) {
+            match ch.to_ascii_lowercase() {
+                'y' => self.resolve_quit_terminal_confirmation(true),
+                'c' => self.resolve_quit_terminal_confirmation(false),
+                _ => self.status = "Type y or c".to_string(),
+            }
+            return;
+        }
         if matches!(mode, MinibufferMode::ConfirmKillBufferSave) {
             match ch.to_ascii_lowercase() {
                 'y' => self.resolve_kill_buffer_confirmation('y'),
                 'n' => self.resolve_kill_buffer_confirmation('n'),
                 'c' => self.resolve_kill_buffer_confirmation('c'),
+                _ => self.status = "Type y, n, or c".to_string(),
+            }
+            return;
+        }
+        if matches!(mode, MinibufferMode::ConfirmKillTerminal) {
+            match ch.to_ascii_lowercase() {
+                'y' => self.resolve_kill_terminal_confirmation('y'),
+                'n' => self.resolve_kill_terminal_confirmation('n'),
+                'c' => self.resolve_kill_terminal_confirmation('c'),
                 _ => self.status = "Type y, n, or c".to_string(),
             }
             return;
@@ -677,7 +743,7 @@ impl App {
     }
 
     fn move_vertical(&mut self, direction: isize, selecting: bool) {
-        if matches!(self.editor.current().major_mode, MajorMode::Dired(_))
+        if self.editor.current().is_dired_mode()
             && !selecting
             && (direction == -1 || direction == 1)
         {

@@ -215,6 +215,94 @@ fn project_file_cache_prevents_rewalk_until_invalidated() {
 }
 
 #[test]
+fn terminal_command_opens_terminal_buffer() {
+    let mut app = App::new().expect("app");
+    let cwd = app.root_dir.clone();
+    #[cfg(windows)]
+    let command = crate::app::terminal::TerminalCommand::Program {
+        program: "cmd".to_string(),
+        args: vec!["/C".to_string(), "echo ready".to_string()],
+    };
+    #[cfg(not(windows))]
+    let command = crate::app::terminal::TerminalCommand::Program {
+        program: "sh".to_string(),
+        args: vec!["-lc".to_string(), "printf 'ready\\r\\n'".to_string()],
+    };
+
+    app.open_terminal(command, cwd).expect("open terminal");
+
+    assert!(matches!(app.editor.current().major_mode, MajorMode::Terminal(_)));
+    assert!(app.editor.current().name.starts_with("*terminal:"));
+}
+
+#[test]
+fn terminal_command_uses_current_file_directory() {
+    let tmp = unique_tmp_dir();
+    let nested = tmp.join("nested");
+    fs::create_dir_all(&nested).expect("create nested dir");
+    let file_path = nested.join("note.md");
+    fs::write(&file_path, "hello\n").expect("write file");
+
+    let mut app = App::new().expect("app");
+    app.editor.current_mut().path = Some(file_path);
+
+    #[cfg(windows)]
+    let command = crate::app::terminal::TerminalCommand::Program {
+        program: "cmd".to_string(),
+        args: vec!["/C".to_string(), "echo ready".to_string()],
+    };
+    #[cfg(not(windows))]
+    let command = crate::app::terminal::TerminalCommand::Program {
+        program: "sh".to_string(),
+        args: vec!["-lc".to_string(), "printf 'ready\\r\\n'".to_string()],
+    };
+
+    app.open_terminal_from_command(command)
+        .expect("open terminal from file buffer");
+
+    assert_eq!(app.status, format!("Opened terminal in {}", nested.display()));
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn quit_prompts_before_closing_live_terminal() {
+    let mut app = App::new().expect("app");
+    app.open_terminal_from_command(crate::app::terminal::TerminalCommand::DefaultShell)
+        .expect("open terminal");
+
+    app.request_quit();
+
+    assert!(app.running);
+    assert_eq!(
+        app.focus,
+        Focus::Minibuffer(MinibufferMode::ConfirmQuitTerminal)
+    );
+
+    app.resolve_quit_terminal_confirmation(false);
+    assert!(app.running);
+    assert_eq!(app.focus, Focus::Editor);
+}
+
+#[test]
+fn kill_buffer_flow_prompts_before_closing_live_terminal() {
+    let mut app = App::new().expect("app");
+    app.open_terminal_from_command(crate::app::terminal::TerminalCommand::DefaultShell)
+        .expect("open terminal");
+    let terminal_id = app.editor.current().id;
+
+    app.begin_kill_buffer_flow(vec![terminal_id]);
+
+    assert_eq!(
+        app.focus,
+        Focus::Minibuffer(MinibufferMode::ConfirmKillTerminal)
+    );
+
+    app.resolve_kill_terminal_confirmation('n');
+    assert_eq!(app.focus, Focus::Editor);
+    assert!(app.editor.find_buffer_index_by_id(terminal_id).is_some());
+}
+
+#[test]
 fn quit_prompts_for_each_unsaved_buffer() {
     let mut app = App::new().expect("app");
     let id = app.editor.alloc_id();

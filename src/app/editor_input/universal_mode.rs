@@ -18,6 +18,7 @@ pub(super) fn classify(key: KeyEvent) -> Option<EditorAction> {
             EditorAction::OpenCommandPromptAltX
         }
         (KeyCode::F(4), _) => EditorAction::OpenCommandPromptF4,
+        (KeyCode::F(7), _) => EditorAction::OpenTerminal,
         (KeyCode::F(5), _) => EditorAction::CloseSplit,
         (KeyCode::F(8), _) => EditorAction::OpenBufferClosePicker,
         (KeyCode::Char('f'), KeyModifiers::CONTROL) => EditorAction::OpenGotoLinePrompt,

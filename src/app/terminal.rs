@@ -1,0 +1,1157 @@
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::process::Command as ProcessCommand;
+#[cfg(target_os = "linux")]
+use std::process::Stdio;
+use std::sync::mpsc::{self, Receiver};
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+
+const DEFAULT_TERMINAL_ROWS: u16 = 24;
+const DEFAULT_TERMINAL_COLS: u16 = 80;
+const TERMINAL_SCROLLBACK: usize = 10_000;
+
+#[derive(Clone, Debug)]
+pub enum TerminalCommand {
+    DefaultShell,
+    #[cfg_attr(not(test), allow(dead_code))]
+    Program { program: String, args: Vec<String> },
+}
+
+#[derive(Debug)]
+enum TerminalEvent {
+    Output(Vec<u8>),
+    Exited,
+}
+
+#[derive(Clone, Debug)]
+pub struct TerminalView {
+    pub lines: Vec<Line<'static>>,
+    pub cursor_row: usize,
+    pub cursor_col: usize,
+    pub line_count: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+struct TerminalStyleState {
+    fg: Option<Color>,
+    bg: Option<Color>,
+    bold: bool,
+    dim: bool,
+    italic: bool,
+    underlined: bool,
+    reverse: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TerminalCell {
+    ch: char,
+    style: TerminalStyleState,
+}
+
+impl Default for TerminalCell {
+    fn default() -> Self {
+        Self {
+            ch: ' ',
+            style: TerminalStyleState::default(),
+        }
+    }
+}
+
+struct TerminalScreen {
+    rows: u16,
+    cols: u16,
+    main: ScreenState,
+    alternate: ScreenState,
+    alternate_active: bool,
+    scrollback: Vec<Vec<TerminalCell>>,
+    saved_cursor: (usize, usize),
+    pen: TerminalStyleState,
+}
+
+struct ScreenState {
+    cells: Vec<Vec<TerminalCell>>,
+    cursor_row: usize,
+    cursor_col: usize,
+}
+
+enum ParseState {
+    Ground,
+    Escape,
+    Csi(String),
+    Osc,
+    OscEscape,
+}
+
+pub struct TerminalSession {
+    master: Box<dyn MasterPty + Send>,
+    writer: Box<dyn Write + Send>,
+    child: Box<dyn Child + Send>,
+    screen: TerminalScreen,
+    rx: Receiver<TerminalEvent>,
+    last_view: TerminalView,
+    exited: bool,
+    reaped: bool,
+}
+
+impl ScreenState {
+    fn new(rows: u16, cols: u16) -> Self {
+        Self {
+            cells: blank_rows(rows, cols),
+            cursor_row: 0,
+            cursor_col: 0,
+        }
+    }
+
+    fn resize(&mut self, rows: u16, cols: u16) {
+        self.cells
+            .resize_with(rows as usize, || vec![TerminalCell::default(); cols as usize]);
+        for row in &mut self.cells {
+            row.resize(cols as usize, TerminalCell::default());
+        }
+        self.cursor_row = self.cursor_row.min(rows.saturating_sub(1) as usize);
+        self.cursor_col = self.cursor_col.min(cols.saturating_sub(1) as usize);
+    }
+}
+
+impl TerminalScreen {
+    fn new(rows: u16, cols: u16) -> Self {
+        Self {
+            rows,
+            cols,
+            main: ScreenState::new(rows, cols),
+            alternate: ScreenState::new(rows, cols),
+            alternate_active: false,
+            scrollback: Vec::new(),
+            saved_cursor: (0, 0),
+            pen: TerminalStyleState::default(),
+        }
+    }
+
+    fn resize(&mut self, rows: u16, cols: u16) {
+        self.rows = rows.max(1);
+        self.cols = cols.max(1);
+        self.main.resize(self.rows, self.cols);
+        self.alternate.resize(self.rows, self.cols);
+        self.trim_scrollback();
+    }
+
+    fn process(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
+        let mut state = ParseState::Ground;
+        let mut pending = Vec::new();
+        let mut responses = Vec::new();
+        for &byte in bytes {
+            match &mut state {
+                ParseState::Ground => match byte {
+                    0x1b => {
+                        self.flush_text(&mut pending);
+                        state = ParseState::Escape;
+                    }
+                    b'\r' => {
+                        self.flush_text(&mut pending);
+                        self.current_mut().cursor_col = 0;
+                    }
+                    b'\n' => {
+                        self.flush_text(&mut pending);
+                        self.linefeed();
+                    }
+                    0x08 => {
+                        self.flush_text(&mut pending);
+                        self.backspace();
+                    }
+                    b'\t' => {
+                        self.flush_text(&mut pending);
+                        self.tab();
+                    }
+                    0x00..=0x1f | 0x7f => {
+                        self.flush_text(&mut pending);
+                    }
+                    _ => pending.push(byte),
+                },
+                ParseState::Escape => match byte {
+                    b'[' => state = ParseState::Csi(String::new()),
+                    b']' => state = ParseState::Osc,
+                    b'7' => {
+                        self.saved_cursor = {
+                            let current = self.current();
+                            (current.cursor_row, current.cursor_col)
+                        };
+                        state = ParseState::Ground;
+                    }
+                    b'8' => {
+                        let (row, col) = self.saved_cursor;
+                        let max_row = self.rows.saturating_sub(1) as usize;
+                        let max_col = self.cols.saturating_sub(1) as usize;
+                        let current = self.current_mut();
+                        current.cursor_row = row.min(max_row);
+                        current.cursor_col = col.min(max_col);
+                        state = ParseState::Ground;
+                    }
+                    b'c' => {
+                        self.reset();
+                        state = ParseState::Ground;
+                    }
+                    _ => state = ParseState::Ground,
+                },
+                ParseState::Csi(params) => {
+                    if (0x40..=0x7e).contains(&byte) {
+                        let final_byte = byte as char;
+                        let args = std::mem::take(params);
+                        if let Some(response) = self.handle_csi(&args, final_byte) {
+                            responses.push(response);
+                        }
+                        state = ParseState::Ground;
+                    } else {
+                        params.push(byte as char);
+                    }
+                }
+                ParseState::Osc => {
+                    if byte == 0x07 {
+                        state = ParseState::Ground;
+                    } else if byte == 0x1b {
+                        state = ParseState::OscEscape;
+                    }
+                }
+                ParseState::OscEscape => {
+                    state = ParseState::Ground;
+                    if byte != b'\\' {
+                        match byte {
+                            b'[' => state = ParseState::Csi(String::new()),
+                            b']' => state = ParseState::Osc,
+                            b'7' => {
+                                self.saved_cursor = {
+                                    let current = self.current();
+                                    (current.cursor_row, current.cursor_col)
+                                };
+                            }
+                            b'8' => {
+                                let (row, col) = self.saved_cursor;
+                                let max_row = self.rows.saturating_sub(1) as usize;
+                                let max_col = self.cols.saturating_sub(1) as usize;
+                                let current = self.current_mut();
+                                current.cursor_row = row.min(max_row);
+                                current.cursor_col = col.min(max_col);
+                            }
+                            b'c' => self.reset(),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        self.flush_text(&mut pending);
+        responses
+    }
+
+    fn view(&self) -> TerminalView {
+        let current = self.current();
+        let visible_rows = current
+            .cells
+            .iter()
+            .map(|row| trim_row_cells(row))
+            .collect::<Vec<_>>();
+        let last_non_empty = visible_rows
+            .iter()
+            .rposition(|row| row.iter().any(|cell| cell.ch != ' '))
+            .unwrap_or(0);
+        let visible_end = last_non_empty.max(current.cursor_row) + 1;
+
+        let mut all_rows = if self.alternate_active {
+            Vec::new()
+        } else {
+            self.scrollback.clone()
+        };
+        all_rows.extend(visible_rows.into_iter().take(visible_end));
+        let line_count = all_rows.len().max(1);
+
+        let cursor_row = if self.alternate_active {
+            current.cursor_row
+        } else {
+            self.scrollback.len() + current.cursor_row
+        };
+
+        TerminalView {
+            lines: all_rows
+                .into_iter()
+                .map(|row| render_terminal_row(&row))
+                .collect(),
+            cursor_row,
+            cursor_col: current.cursor_col,
+            line_count,
+        }
+    }
+
+    fn current(&self) -> &ScreenState {
+        if self.alternate_active {
+            &self.alternate
+        } else {
+            &self.main
+        }
+    }
+
+    fn current_mut(&mut self) -> &mut ScreenState {
+        if self.alternate_active {
+            &mut self.alternate
+        } else {
+            &mut self.main
+        }
+    }
+
+    fn flush_text(&mut self, pending: &mut Vec<u8>) {
+        if pending.is_empty() {
+            return;
+        }
+        let text = String::from_utf8_lossy(pending);
+        for ch in text.chars() {
+            self.put_char(ch);
+        }
+        pending.clear();
+    }
+
+    fn put_char(&mut self, ch: char) {
+        if self.current().cursor_col >= self.cols as usize {
+            self.current_mut().cursor_col = 0;
+            self.linefeed();
+        }
+        let rows = self.rows as usize;
+        let cols = self.cols as usize;
+        let pen = self.pen;
+        let current = self.current_mut();
+        current.cursor_row = current.cursor_row.min(rows.saturating_sub(1));
+        current.cursor_col = current.cursor_col.min(cols.saturating_sub(1));
+        current.cells[current.cursor_row][current.cursor_col] = TerminalCell { ch, style: pen };
+        current.cursor_col += 1;
+    }
+
+    fn linefeed(&mut self) {
+        let rows = self.rows as usize;
+        if self.current().cursor_row + 1 >= rows {
+            self.scroll_up();
+        } else {
+            self.current_mut().cursor_row += 1;
+        }
+    }
+
+    fn backspace(&mut self) {
+        self.current_mut().cursor_col = self.current().cursor_col.saturating_sub(1);
+    }
+
+    fn tab(&mut self) {
+        let next = ((self.current().cursor_col / 8) + 1) * 8;
+        self.current_mut().cursor_col = next.min(self.cols.saturating_sub(1) as usize);
+    }
+
+    fn scroll_up(&mut self) {
+        let cols = self.cols as usize;
+        if self.alternate_active {
+            let current = self.current_mut();
+            if !current.cells.is_empty() {
+                current.cells.remove(0);
+                current
+                    .cells
+                    .push(vec![TerminalCell::default(); cols]);
+                current.cursor_row = current.cursor_row.saturating_sub(1);
+            }
+            return;
+        }
+
+        if !self.main.cells.is_empty() {
+            self.scrollback.push(trim_row_cells(&self.main.cells[0]));
+            self.trim_scrollback();
+            self.main.cells.remove(0);
+            self.main
+                .cells
+                .push(vec![TerminalCell::default(); cols]);
+            self.main.cursor_row = self.main.cursor_row.saturating_sub(1);
+        }
+    }
+
+    fn trim_scrollback(&mut self) {
+        if self.scrollback.len() > TERMINAL_SCROLLBACK {
+            let drop_n = self.scrollback.len() - TERMINAL_SCROLLBACK;
+            self.scrollback.drain(0..drop_n);
+        }
+    }
+
+    fn reset(&mut self) {
+        self.main = ScreenState::new(self.rows, self.cols);
+        self.alternate = ScreenState::new(self.rows, self.cols);
+        self.alternate_active = false;
+        self.scrollback.clear();
+        self.saved_cursor = (0, 0);
+        self.pen = TerminalStyleState::default();
+    }
+
+    fn handle_csi(&mut self, params: &str, final_byte: char) -> Option<Vec<u8>> {
+        match final_byte {
+            'A' => self.move_cursor_row(-(first_param(params).unwrap_or(1) as isize)),
+            'B' => self.move_cursor_row(first_param(params).unwrap_or(1) as isize),
+            'C' => self.move_cursor_col(first_param(params).unwrap_or(1) as isize),
+            'D' => self.move_cursor_col(-(first_param(params).unwrap_or(1) as isize)),
+            'E' => {
+                self.move_cursor_row(first_param(params).unwrap_or(1) as isize);
+                self.current_mut().cursor_col = 0;
+            }
+            'F' => {
+                self.move_cursor_row(-(first_param(params).unwrap_or(1) as isize));
+                self.current_mut().cursor_col = 0;
+            }
+            'G' => {
+                self.current_mut().cursor_col =
+                    first_param(params).unwrap_or(1).saturating_sub(1) as usize;
+            }
+            'H' | 'f' => {
+                let (row, col) = two_params(params);
+                let current = self.current_mut();
+                current.cursor_row = row.saturating_sub(1) as usize;
+                current.cursor_col = col.saturating_sub(1) as usize;
+            }
+            'J' => self.erase_in_display(first_param(params).unwrap_or(0)),
+            'K' => self.erase_in_line(first_param(params).unwrap_or(0)),
+            'P' => self.delete_chars(first_param(params).unwrap_or(1) as usize),
+            '@' => self.insert_blank_chars(first_param(params).unwrap_or(1) as usize),
+            'L' => self.insert_lines(first_param(params).unwrap_or(1) as usize),
+            'M' => self.delete_lines(first_param(params).unwrap_or(1) as usize),
+            'd' => {
+                self.current_mut().cursor_row =
+                    first_param(params).unwrap_or(1).saturating_sub(1) as usize;
+            }
+            'm' => self.apply_sgr(params),
+            's' => {
+                let current = self.current();
+                self.saved_cursor = (current.cursor_row, current.cursor_col);
+            }
+            'u' => {
+                let (row, col) = self.saved_cursor;
+                let current = self.current_mut();
+                current.cursor_row = row;
+                current.cursor_col = col;
+            }
+            'h' => self.handle_private_mode(params, true),
+            'l' => self.handle_private_mode(params, false),
+            'n' => {
+                if params.trim() == "6" {
+                    self.clamp_cursor();
+                    let current = self.current();
+                    return Some(
+                        format!("\x1b[{};{}R", current.cursor_row + 1, current.cursor_col + 1)
+                            .into_bytes(),
+                    );
+                }
+            }
+            _ => {}
+        }
+        self.clamp_cursor();
+        None
+    }
+
+    fn apply_sgr(&mut self, params: &str) {
+        let codes = sgr_codes(params);
+        if codes.is_empty() {
+            self.pen = TerminalStyleState::default();
+            return;
+        }
+
+        let mut idx = 0usize;
+        while idx < codes.len() {
+            match codes[idx] {
+                0 => self.pen = TerminalStyleState::default(),
+                1 => self.pen.bold = true,
+                2 => self.pen.dim = true,
+                3 => self.pen.italic = true,
+                4 => self.pen.underlined = true,
+                7 => self.pen.reverse = true,
+                22 => {
+                    self.pen.bold = false;
+                    self.pen.dim = false;
+                }
+                23 => self.pen.italic = false,
+                24 => self.pen.underlined = false,
+                27 => self.pen.reverse = false,
+                30..=37 => self.pen.fg = Some(ansi_base_color((codes[idx] - 30) as usize, false)),
+                39 => self.pen.fg = None,
+                40..=47 => self.pen.bg = Some(ansi_base_color((codes[idx] - 40) as usize, false)),
+                49 => self.pen.bg = None,
+                90..=97 => self.pen.fg = Some(ansi_base_color((codes[idx] - 90) as usize, true)),
+                100..=107 => {
+                    self.pen.bg = Some(ansi_base_color((codes[idx] - 100) as usize, true))
+                }
+                38 | 48 => {
+                    let is_fg = codes[idx] == 38;
+                    if let Some((color, consumed)) = extended_sgr_color(&codes[idx + 1..]) {
+                        if is_fg {
+                            self.pen.fg = Some(color);
+                        } else {
+                            self.pen.bg = Some(color);
+                        }
+                        idx += consumed;
+                    }
+                }
+                _ => {}
+            }
+            idx += 1;
+        }
+    }
+
+    fn handle_private_mode(&mut self, params: &str, enabled: bool) {
+        if params == "?1049" || params == "?1047" {
+            self.alternate_active = enabled;
+            if enabled {
+                self.alternate = ScreenState::new(self.rows, self.cols);
+            }
+        }
+    }
+
+    fn move_cursor_row(&mut self, delta: isize) {
+        let max_row = self.rows.saturating_sub(1) as usize;
+        let current = self.current_mut();
+        current.cursor_row = offset_clamped(current.cursor_row, delta, max_row);
+    }
+
+    fn move_cursor_col(&mut self, delta: isize) {
+        let max_col = self.cols.saturating_sub(1) as usize;
+        let current = self.current_mut();
+        current.cursor_col = offset_clamped(current.cursor_col, delta, max_col);
+    }
+
+    fn erase_in_display(&mut self, mode: usize) {
+        let rows = self.rows as usize;
+        let cols = self.cols as usize;
+        let current = self.current_mut();
+        match mode {
+            1 => {
+                for row in 0..=current.cursor_row.min(rows.saturating_sub(1)) {
+                    let end = if row == current.cursor_row {
+                        current.cursor_col.min(cols.saturating_sub(1))
+                    } else {
+                        cols.saturating_sub(1)
+                    };
+                    for col in 0..=end {
+                        current.cells[row][col] = TerminalCell::default();
+                    }
+                }
+            }
+            2 => {
+                current.cells = blank_rows(rows as u16, cols as u16);
+            }
+            _ => {
+                for row in current.cursor_row.min(rows.saturating_sub(1))..rows {
+                    let start = if row == current.cursor_row {
+                        current.cursor_col.min(cols.saturating_sub(1))
+                    } else {
+                        0
+                    };
+                    for col in start..cols {
+                        current.cells[row][col] = TerminalCell::default();
+                    }
+                }
+            }
+        }
+    }
+
+    fn erase_in_line(&mut self, mode: usize) {
+        let cols = self.cols as usize;
+        let current = self.current_mut();
+        if current.cells.is_empty() {
+            return;
+        }
+        let row = current.cursor_row.min(current.cells.len().saturating_sub(1));
+        match mode {
+            1 => {
+                for col in 0..=current.cursor_col.min(cols.saturating_sub(1)) {
+                    current.cells[row][col] = TerminalCell::default();
+                }
+            }
+            2 => {
+                for col in 0..cols {
+                    current.cells[row][col] = TerminalCell::default();
+                }
+            }
+            _ => {
+                for col in current.cursor_col.min(cols.saturating_sub(1))..cols {
+                    current.cells[row][col] = TerminalCell::default();
+                }
+            }
+        }
+    }
+
+    fn insert_blank_chars(&mut self, count: usize) {
+        let cols = self.cols as usize;
+        let current = self.current_mut();
+        let row = current.cursor_row.min(current.cells.len().saturating_sub(1));
+        let col = current.cursor_col.min(cols.saturating_sub(1));
+        let count = count.min(cols.saturating_sub(col));
+        current.cells[row].splice(
+            col..col,
+            std::iter::repeat_n(TerminalCell::default(), count),
+        );
+        current.cells[row].truncate(cols);
+    }
+
+    fn delete_chars(&mut self, count: usize) {
+        let cols = self.cols as usize;
+        let current = self.current_mut();
+        let row = current.cursor_row.min(current.cells.len().saturating_sub(1));
+        let col = current.cursor_col.min(cols.saturating_sub(1));
+        let count = count.min(cols.saturating_sub(col));
+        for _ in 0..count {
+            current.cells[row].remove(col);
+            current.cells[row].push(TerminalCell::default());
+        }
+    }
+
+    fn insert_lines(&mut self, count: usize) {
+        let rows = self.rows as usize;
+        let cols = self.cols as usize;
+        let current = self.current_mut();
+        let row = current.cursor_row.min(rows.saturating_sub(1));
+        let count = count.min(rows.saturating_sub(row));
+        for _ in 0..count {
+            current
+                .cells
+                .insert(row, vec![TerminalCell::default(); cols]);
+        }
+        current.cells.truncate(rows);
+    }
+
+    fn delete_lines(&mut self, count: usize) {
+        let rows = self.rows as usize;
+        let cols = self.cols as usize;
+        let current = self.current_mut();
+        let row = current.cursor_row.min(rows.saturating_sub(1));
+        let count = count.min(rows.saturating_sub(row));
+        for _ in 0..count {
+            current.cells.remove(row);
+            current.cells.push(vec![TerminalCell::default(); cols]);
+        }
+    }
+
+    fn clamp_cursor(&mut self) {
+        let rows = self.rows.saturating_sub(1) as usize;
+        let cols = self.cols.saturating_sub(1) as usize;
+        let current = self.current_mut();
+        current.cursor_row = current.cursor_row.min(rows);
+        current.cursor_col = current.cursor_col.min(cols);
+    }
+}
+
+impl TerminalSession {
+    pub fn spawn(command: TerminalCommand, cwd: &Path, rows: u16, cols: u16) -> Result<Self> {
+        let rows = if rows == 0 { DEFAULT_TERMINAL_ROWS } else { rows };
+        let cols = if cols == 0 { DEFAULT_TERMINAL_COLS } else { cols };
+
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .context("failed to allocate terminal pty")?;
+
+        let mut builder = terminal_command_builder(command);
+        builder.cwd(cwd.as_os_str());
+
+        let child = pair
+            .slave
+            .spawn_command(builder)
+            .context("failed to spawn terminal shell")?;
+        let writer = pair
+            .master
+            .take_writer()
+            .context("failed to open terminal writer")?;
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .context("failed to open terminal reader")?;
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => {
+                        let _ = tx.send(TerminalEvent::Exited);
+                        break;
+                    }
+                    Ok(n) => {
+                        if tx.send(TerminalEvent::Output(buf[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        let _ = tx.send(TerminalEvent::Exited);
+                        break;
+                    }
+                }
+            }
+        });
+
+        let screen = TerminalScreen::new(rows, cols);
+        let last_view = screen.view();
+        Ok(Self {
+            master: pair.master,
+            writer,
+            child,
+            screen,
+            rx,
+            last_view,
+            exited: false,
+            reaped: false,
+        })
+    }
+
+    pub fn resize(&mut self, rows: u16, cols: u16) {
+        let rows = rows.max(1);
+        let cols = cols.max(1);
+        let _ = self.master.resize(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        });
+        self.screen.resize(rows, cols);
+        self.last_view = self.screen.view();
+    }
+
+    pub fn send_key(&mut self, key: KeyEvent) -> Result<()> {
+        let bytes = encode_key(key);
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.writer
+            .write_all(&bytes)
+            .context("failed to write to terminal")?;
+        self.writer.flush().context("failed to flush terminal")?;
+        Ok(())
+    }
+
+    pub fn send_paste(&mut self, text: &str) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.writer
+            .write_all(text.as_bytes())
+            .context("failed to paste into terminal")?;
+        self.writer.flush().context("failed to flush terminal")?;
+        Ok(())
+    }
+
+    pub fn poll(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(event) = self.rx.try_recv() {
+            changed = true;
+            match event {
+                TerminalEvent::Output(bytes) => {
+                    let responses = self.screen.process(&bytes);
+                    for response in responses {
+                        let _ = self.writer.write_all(&response);
+                    }
+                    let _ = self.writer.flush();
+                }
+                TerminalEvent::Exited => self.exited = true,
+            }
+        }
+        if self.reap_child() {
+            changed = true;
+        }
+        if changed {
+            self.last_view = self.screen.view();
+        }
+        changed
+    }
+
+    pub fn view(&self) -> &TerminalView {
+        &self.last_view
+    }
+
+    pub fn exited(&self) -> bool {
+        self.exited
+    }
+
+    fn reap_child(&mut self) -> bool {
+        if self.reaped {
+            return false;
+        }
+        match self.child.try_wait() {
+            Ok(Some(_)) => {
+                self.exited = true;
+                self.reaped = true;
+                true
+            }
+            Ok(None) => false,
+            Err(_) => false,
+        }
+    }
+}
+
+impl Drop for TerminalSession {
+    fn drop(&mut self) {
+        if self.reaped {
+            return;
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub fn default_terminal_title() -> String {
+    let builder = terminal_command_builder(TerminalCommand::DefaultShell);
+    let shell = builder.get_shell();
+    let name = PathBuf::from(shell)
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("shell")
+        .to_string();
+    format!("*terminal:{name}*")
+}
+
+fn terminal_command_builder(command: TerminalCommand) -> CommandBuilder {
+    match command {
+        TerminalCommand::DefaultShell => default_shell_builder(),
+        TerminalCommand::Program { program, args } => {
+            let mut builder = CommandBuilder::new(program);
+            builder.args(args);
+            builder
+        }
+    }
+}
+
+fn default_shell_builder() -> CommandBuilder {
+    #[cfg(target_os = "linux")]
+    {
+        if linux_prefers_nushell() {
+            return CommandBuilder::new("nu");
+        }
+    }
+    CommandBuilder::new_default_prog()
+}
+
+#[cfg(target_os = "linux")]
+fn linux_prefers_nushell() -> bool {
+    ProcessCommand::new("nu")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+pub fn terminal_exited_state(buffer: &mut crate::editor::Buffer, exited: bool) {
+    if let crate::editor::MajorMode::Terminal(state) = &mut buffer.major_mode {
+        state.exited = exited;
+        state.last_update = Some(Instant::now());
+    }
+}
+
+pub fn encode_key(key: KeyEvent) -> Vec<u8> {
+    let mut out = Vec::new();
+    if key.modifiers.contains(KeyModifiers::ALT)
+        && !matches!(key.code, KeyCode::Esc)
+        && !key.modifiers.contains(KeyModifiers::CONTROL)
+    {
+        out.push(0x1b);
+    }
+
+    match key.code {
+        KeyCode::Backspace => out.push(0x7f),
+        KeyCode::Enter => out.push(b'\r'),
+        KeyCode::Left => out.extend_from_slice(b"\x1b[D"),
+        KeyCode::Right => out.extend_from_slice(b"\x1b[C"),
+        KeyCode::Up => out.extend_from_slice(b"\x1b[A"),
+        KeyCode::Down => out.extend_from_slice(b"\x1b[B"),
+        KeyCode::Home => out.extend_from_slice(b"\x1b[H"),
+        KeyCode::End => out.extend_from_slice(b"\x1b[F"),
+        KeyCode::PageUp => out.extend_from_slice(b"\x1b[5~"),
+        KeyCode::PageDown => out.extend_from_slice(b"\x1b[6~"),
+        KeyCode::Tab => out.push(b'\t'),
+        KeyCode::BackTab => out.extend_from_slice(b"\x1b[Z"),
+        KeyCode::Delete => out.extend_from_slice(b"\x1b[3~"),
+        KeyCode::Insert => out.extend_from_slice(b"\x1b[2~"),
+        KeyCode::Esc => out.push(0x1b),
+        KeyCode::Char(ch) => {
+            if key.modifiers.contains(KeyModifiers::CONTROL) {
+                if let Some(control) = control_char(ch) {
+                    out.push(control);
+                }
+            } else {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn control_char(ch: char) -> Option<u8> {
+    let lower = ch.to_ascii_lowercase();
+    match lower {
+        '@' | ' ' => Some(0x00),
+        'a'..='z' => Some((lower as u8) - b'a' + 1),
+        '[' => Some(0x1b),
+        '\\' => Some(0x1c),
+        ']' => Some(0x1d),
+        '^' => Some(0x1e),
+        '_' => Some(0x1f),
+        '6' => Some(0x1e),
+        '7' | '?' => Some(0x7f),
+        _ => None,
+    }
+}
+
+fn blank_rows(rows: u16, cols: u16) -> Vec<Vec<TerminalCell>> {
+    (0..rows)
+        .map(|_| vec![TerminalCell::default(); cols as usize])
+        .collect()
+}
+
+fn trim_row_cells(row: &[TerminalCell]) -> Vec<TerminalCell> {
+    let end = row
+        .iter()
+        .rposition(|cell| cell.ch != ' ')
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+    row[..end].to_vec()
+}
+
+fn render_terminal_row(row: &[TerminalCell]) -> Line<'static> {
+    if row.is_empty() {
+        return Line::default();
+    }
+    let mut spans = Vec::new();
+    let mut current_style = row[0].style;
+    let mut buf = String::new();
+    for cell in row {
+        if cell.style != current_style {
+            spans.push(Span::styled(std::mem::take(&mut buf), ratatui_style(current_style)));
+            current_style = cell.style;
+        }
+        buf.push(cell.ch);
+    }
+    if !buf.is_empty() {
+        spans.push(Span::styled(buf, ratatui_style(current_style)));
+    }
+    Line::from(spans)
+}
+
+fn ratatui_style(style: TerminalStyleState) -> Style {
+    let (fg, bg) = if style.reverse {
+        (style.bg, style.fg)
+    } else {
+        (style.fg, style.bg)
+    };
+    let mut out = Style::default();
+    if let Some(fg) = fg {
+        out = out.fg(fg);
+    }
+    if let Some(bg) = bg {
+        out = out.bg(bg);
+    }
+    if style.bold {
+        out = out.add_modifier(Modifier::BOLD);
+    }
+    if style.dim {
+        out = out.add_modifier(Modifier::DIM);
+    }
+    if style.italic {
+        out = out.add_modifier(Modifier::ITALIC);
+    }
+    if style.underlined {
+        out = out.add_modifier(Modifier::UNDERLINED);
+    }
+    out
+}
+
+fn ansi_base_color(index: usize, bright: bool) -> Color {
+    match (index, bright) {
+        (0, false) => Color::Black,
+        (1, false) => Color::Red,
+        (2, false) => Color::Green,
+        (3, false) => Color::Yellow,
+        (4, false) => Color::Blue,
+        (5, false) => Color::Magenta,
+        (6, false) => Color::Cyan,
+        (7, false) => Color::Gray,
+        (0, true) => Color::DarkGray,
+        (1, true) => Color::LightRed,
+        (2, true) => Color::LightGreen,
+        (3, true) => Color::LightYellow,
+        (4, true) => Color::LightBlue,
+        (5, true) => Color::LightMagenta,
+        (6, true) => Color::LightCyan,
+        _ => Color::White,
+    }
+}
+
+fn extended_sgr_color(codes: &[u16]) -> Option<(Color, usize)> {
+    match codes {
+        [5, color, ..] => Some((Color::Indexed((*color).min(u8::MAX as u16) as u8), 2)),
+        [2, r, g, b, ..] => Some((
+            Color::Rgb(
+                (*r).min(u8::MAX as u16) as u8,
+                (*g).min(u8::MAX as u16) as u8,
+                (*b).min(u8::MAX as u16) as u8,
+            ),
+            4,
+        )),
+        _ => None,
+    }
+}
+
+fn sgr_codes(params: &str) -> Vec<u16> {
+    if params.is_empty() {
+        return vec![0];
+    }
+    params
+        .split(';')
+        .map(|value| {
+            if value.is_empty() {
+                0
+            } else {
+                value.parse::<u16>().unwrap_or(0)
+            }
+        })
+        .collect()
+}
+
+fn first_param(params: &str) -> Option<usize> {
+    params
+        .trim_start_matches('?')
+        .split(';')
+        .next()
+        .filter(|value| !value.is_empty())
+        .and_then(|value| value.parse().ok())
+}
+
+fn two_params(params: &str) -> (usize, usize) {
+    let mut parts = params
+        .trim_start_matches('?')
+        .split(';')
+        .filter_map(|value| value.parse::<usize>().ok());
+    (parts.next().unwrap_or(1), parts.next().unwrap_or(1))
+}
+
+fn offset_clamped(value: usize, delta: isize, max: usize) -> usize {
+    if delta.is_negative() {
+        value.saturating_sub(delta.unsigned_abs()).min(max)
+    } else {
+        value.saturating_add(delta as usize).min(max)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor::Buffer;
+    use std::thread;
+    use std::time::Duration;
+
+    #[test]
+    fn ctrl_c_encodes_sigint() {
+        let bytes = encode_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(bytes, vec![0x03]);
+    }
+
+    #[test]
+    fn alt_char_encodes_escape_prefix() {
+        let bytes = encode_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
+        assert_eq!(bytes, b"\x1bx".to_vec());
+    }
+
+    #[test]
+    fn terminal_screen_handles_carriage_return() {
+        let mut screen = TerminalScreen::new(4, 8);
+        screen.process(b"hello\rxy");
+        let view = screen.view();
+        assert_eq!(view.lines[0].spans[0].content.as_ref(), "xyllo");
+        assert_eq!((view.cursor_row, view.cursor_col), (0, 2));
+    }
+
+    #[test]
+    fn terminal_screen_switches_alternate_buffer() {
+        let mut screen = TerminalScreen::new(4, 8);
+        screen.process(b"main\x1b[?1049halt\x1b[?1049l");
+        let view = screen.view();
+        assert_eq!(view.lines[0].spans[0].content.as_ref(), "main");
+    }
+
+    #[test]
+    fn osc_sequences_terminated_by_st_do_not_render_backslashes() {
+        let mut screen = TerminalScreen::new(4, 12);
+        screen.process(b"\x1b]0;title\x1b\\prompt");
+        let view = screen.view();
+        assert_eq!(view.lines[0].spans[0].content.as_ref(), "prompt");
+    }
+
+    #[test]
+    fn csi_6n_returns_cursor_position_report() {
+        let mut screen = TerminalScreen::new(4, 12);
+        screen.process(b"abc");
+        let responses = screen.process(b"\x1b[6n");
+        assert_eq!(responses, vec![b"\x1b[1;4R".to_vec()]);
+    }
+
+    #[test]
+    fn erase_display_two_preserves_cursor_position() {
+        let mut screen = TerminalScreen::new(4, 12);
+        screen.process(b"abc");
+        screen.process(b"\x1b[2J");
+        let view = screen.view();
+        assert_eq!((view.cursor_row, view.cursor_col), (0, 3));
+    }
+
+    #[test]
+    fn sgr_colors_are_retained_in_rendered_lines() {
+        let mut screen = TerminalScreen::new(4, 12);
+        screen.process(b"\x1b[31mred\x1b[0m plain");
+        let view = screen.view();
+        assert_eq!(view.lines.len(), 1);
+        assert_eq!(view.lines[0].spans[0].content.as_ref(), "red");
+        assert_eq!(view.lines[0].spans[0].style.fg, Some(Color::Red));
+    }
+
+    #[test]
+    fn terminal_exited_state_updates_mode_metadata() {
+        let mut buffer = Buffer::terminal(7, "*terminal:test*".to_string());
+        terminal_exited_state(&mut buffer, true);
+        match buffer.major_mode {
+            crate::editor::MajorMode::Terminal(state) => assert!(state.exited),
+            _ => panic!("expected terminal mode"),
+        }
+    }
+
+    #[test]
+    fn terminal_session_reaps_exited_child() {
+        let tmp = std::env::temp_dir();
+        #[cfg(windows)]
+        let command = TerminalCommand::Program {
+            program: "cmd".to_string(),
+            args: vec!["/C".to_string(), "exit 0".to_string()],
+        };
+        #[cfg(not(windows))]
+        let command = TerminalCommand::Program {
+            program: "sh".to_string(),
+            args: vec!["-lc".to_string(), "exit 0".to_string()],
+        };
+
+        let mut session = TerminalSession::spawn(command, &tmp, 4, 12).expect("spawn terminal");
+        for _ in 0..20 {
+            session.poll();
+            if session.reaped {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        assert!(session.reaped);
+        assert!(session.child.try_wait().expect("try_wait child").is_some());
+    }
+}

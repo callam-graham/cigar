@@ -8,10 +8,20 @@ pub(super) fn classify(
     minibuffer_has_completions: bool,
 ) -> Option<MinibufferAction> {
     let action = match key.code {
-        KeyCode::Esc if matches!(mode, MinibufferMode::ConfirmQuitSave) => {
+        KeyCode::Esc
+            if matches!(
+                mode,
+                MinibufferMode::ConfirmQuitSave | MinibufferMode::ConfirmQuitTerminal
+            ) =>
+        {
             MinibufferAction::EscQuitCancel
         }
-        KeyCode::Esc if matches!(mode, MinibufferMode::ConfirmKillBufferSave) => {
+        KeyCode::Esc
+            if matches!(
+                mode,
+                MinibufferMode::ConfirmKillBufferSave | MinibufferMode::ConfirmKillTerminal
+            ) =>
+        {
             MinibufferAction::EscKillCancel
         }
         KeyCode::Esc if matches!(mode, MinibufferMode::ConfirmForceCloseBuffers) => {

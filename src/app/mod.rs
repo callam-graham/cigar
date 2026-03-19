@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, Stdout};
 use std::path::{Path, PathBuf};
@@ -31,6 +31,7 @@ pub(crate) mod agenda;
 mod editor_input;
 mod helpers;
 mod panes;
+mod terminal;
 
 use self::agenda::{
     CalendarPopupState, PendingAgendaAction, PendingAgendaCapture, PendingAgendaEdit,
@@ -42,9 +43,13 @@ use self::helpers::{
     utf16_col_to_char_col,
 };
 use self::panes::PaneState;
+use self::terminal::{
+    TerminalCommand, TerminalSession, TerminalView, default_terminal_title,
+    terminal_exited_state,
+};
 pub use self::panes::SplitOrientation;
 
-const POLL_MS: u64 = 100;
+const POLL_MS: u64 = 16;
 const MAX_CANDIDATES: usize = 200;
 const JUMP_ALPHABET: &str = "123456789";
 const RIPGREP_DEBOUNCE_MS: u64 = 120;
@@ -68,7 +73,9 @@ pub enum MinibufferMode {
     ConfirmCreateFile,
     ConfirmCreateNote,
     ConfirmQuitSave,
+    ConfirmQuitTerminal,
     ConfirmKillBufferSave,
+    ConfirmKillTerminal,
     ConfirmForceCloseBuffers,
     DiredRename,
     DiredAdd,
@@ -128,6 +135,7 @@ pub enum CommandId {
     FindFile,
     OpenFile,
     SaveBuffer,
+    Terminal,
     LspHealth,
     LspStart,
     LspStop,
@@ -259,6 +267,11 @@ const COMMANDS: &[CommandSpec] = &[
         id: CommandId::SaveBuffer,
         name: "save-buffer",
         annotation: "Write current buffer",
+    },
+    CommandSpec {
+        id: CommandId::Terminal,
+        name: "terminal",
+        annotation: "Open an interactive shell in a terminal buffer",
     },
     CommandSpec {
         id: CommandId::LspHealth,
@@ -440,6 +453,33 @@ struct WorkingContext {
     search_root: PathBuf,
 }
 
+#[derive(Clone, Debug)]
+enum PendingConfirm {
+    CreateFile(PathBuf),
+    CreateNote(PathBuf),
+    QuitSave { buffer_id: usize },
+    QuitTerminal { buffer_id: usize },
+    KillSave { buffer_id: usize },
+    KillTerminal { buffer_id: usize },
+    ForceCloseBuffers { ids: Vec<usize> },
+}
+
+#[derive(Clone, Debug)]
+enum PendingDiredAction {
+    Rename { source: PathBuf },
+    Add { cwd: PathBuf },
+    Delete { paths: Vec<PathBuf> },
+    Archive(PendingDiredArchive),
+    Extract(PendingDiredExtract),
+}
+
+#[derive(Clone, Debug)]
+enum PendingAgendaState {
+    Create(PendingAgendaAction),
+    Capture(PendingAgendaCapture),
+    Edit(PendingAgendaEdit),
+}
+
 pub struct App {
     pub editor: EditorState,
     pub focus: Focus,
@@ -471,32 +511,23 @@ pub struct App {
     preview_origin: Option<(usize, usize)>,
     theme_preview_origin: Option<&'static str>,
     find_preview_buffer_id: Option<usize>,
-    pending_create_path: Option<PathBuf>,
-    pending_note_path: Option<PathBuf>,
-    pending_dired_rename_source: Option<PathBuf>,
-    pending_dired_add_dir: Option<PathBuf>,
-    pending_dired_delete_paths: Option<Vec<PathBuf>>,
-    pending_dired_archive: Option<PendingDiredArchive>,
-    pending_dired_extract: Option<PendingDiredExtract>,
-    pending_agenda_action: Option<PendingAgendaAction>,
-    pending_agenda_capture: Option<PendingAgendaCapture>,
-    pending_agenda_edit: Option<PendingAgendaEdit>,
+    pending_confirm: Option<PendingConfirm>,
+    pending_dired: Option<PendingDiredAction>,
+    pending_agenda: Option<PendingAgendaState>,
     pub calendar_popup: Option<CalendarPopupState>,
     dired_filter_query: Option<String>,
     dired_filter_preview_origin: Option<Option<String>>,
     previous_buffer_id: Option<usize>,
-    pending_quit_save_buffer_id: Option<usize>,
     quit_unsaved_queue: VecDeque<usize>,
-    pending_kill_save_buffer_id: Option<usize>,
     kill_buffer_queue: VecDeque<usize>,
     kill_closed_count: usize,
-    pending_force_close_ids: Vec<usize>,
     buffer_close_tagged: HashSet<usize>,
     project_files_cache: Option<Vec<PathBuf>>,
     ripgrep_cache_query: Option<String>,
     ripgrep_cache_results: Vec<Candidate>,
     ripgrep_last_compute: Option<Instant>,
     pending_lsp_change: Option<PendingLspChange>,
+    terminal_sessions: HashMap<usize, TerminalSession>,
     fs: Box<dyn FileSystem>,
 }
 
@@ -547,32 +578,23 @@ impl App {
             preview_origin: None,
             theme_preview_origin: None,
             find_preview_buffer_id: None,
-            pending_create_path: None,
-            pending_note_path: None,
-            pending_dired_rename_source: None,
-            pending_dired_add_dir: None,
-            pending_dired_delete_paths: None,
-            pending_dired_archive: None,
-            pending_dired_extract: None,
-            pending_agenda_action: None,
-            pending_agenda_capture: None,
-            pending_agenda_edit: None,
+            pending_confirm: None,
+            pending_dired: None,
+            pending_agenda: None,
             calendar_popup: None,
             dired_filter_query: None,
             dired_filter_preview_origin: None,
             previous_buffer_id: None,
-            pending_quit_save_buffer_id: None,
             quit_unsaved_queue: VecDeque::new(),
-            pending_kill_save_buffer_id: None,
             kill_buffer_queue: VecDeque::new(),
             kill_closed_count: 0,
-            pending_force_close_ids: Vec::new(),
             buffer_close_tagged: HashSet::new(),
             project_files_cache: None,
             ripgrep_cache_query: None,
             ripgrep_cache_results: Vec::new(),
             ripgrep_last_compute: None,
             pending_lsp_change: None,
+            terminal_sessions: HashMap::new(),
             fs: Box::new(RealFileSystem),
         };
         if let Some(path) = initial_path {
@@ -590,6 +612,7 @@ impl App {
 
     fn run_loop(&mut self, terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
         while self.running {
+            self.poll_terminal_sessions();
             self.flush_pending_lsp_changes(false);
             self.lsp.poll();
             terminal.draw(|frame| crate::ui::draw(frame, self))?;
@@ -776,13 +799,20 @@ impl App {
         self.line_number_mode
     }
 
+    #[cfg(test)]
     pub fn update_viewport_rows(&mut self, rows: usize) {
         self.viewport_rows = rows.max(1);
         self.ensure_cursor_visible();
     }
 
     fn ensure_cursor_visible(&mut self) {
-        let (cursor_line, cursor_col) = self.editor.current().line_col();
+        let buffer_id = self.editor.current().id;
+        let is_terminal = self.editor.current().is_terminal_mode();
+        let (cursor_line, cursor_col) = if is_terminal {
+            self.terminal_cursor_for_buffer(buffer_id).unwrap_or((0, 0))
+        } else {
+            self.editor.current().line_col()
+        };
         let top = self.active_viewport_top();
         if cursor_line < top {
             self.set_active_viewport_top(cursor_line);
@@ -793,12 +823,16 @@ impl App {
             }
         }
 
-        if matches!(self.editor.current().major_mode, MajorMode::Dired(_)) {
+        if self.editor.current().is_dired_mode() {
             self.set_active_viewport_left(0);
             return;
         }
 
-        let screen_col = screen_col_for_buffer(self.editor.current(), cursor_line, cursor_col);
+        let screen_col = if is_terminal {
+            cursor_col
+        } else {
+            screen_col_for_buffer(self.editor.current(), cursor_line, cursor_col)
+        };
         let left = self.active_viewport_left();
         let cols = self.active_viewport_cols().max(1);
         if screen_col < left {
@@ -812,14 +846,23 @@ impl App {
     }
 
     fn center_cursor_in_view(&mut self) {
-        let cursor_line = self.editor.current().line_col().0;
+        let buffer_id = self.editor.current().id;
+        let is_terminal = self.editor.current().is_terminal_mode();
+        let cursor_line = if is_terminal {
+            self.terminal_cursor_for_buffer(buffer_id)
+                .map(|(line, _)| line)
+                .unwrap_or(0)
+        } else {
+            self.editor.current().line_col().0
+        };
         let half = self.viewport_rows / 2;
         let mut top = cursor_line.saturating_sub(half);
-        let max_top = self
-            .editor
-            .current()
-            .line_count()
-            .saturating_sub(self.viewport_rows);
+        let total_lines = if is_terminal {
+            self.terminal_line_count_for_buffer(buffer_id).unwrap_or(1)
+        } else {
+            self.editor.current().line_count()
+        };
+        let max_top = total_lines.saturating_sub(self.viewport_rows);
         if top > max_top {
             top = max_top;
         }
@@ -1101,23 +1144,13 @@ impl App {
         self.status = msg.to_string();
         self.focus = Focus::Editor;
         self.jump = None;
-        self.pending_create_path = None;
-        self.pending_note_path = None;
-        self.pending_dired_rename_source = None;
-        self.pending_dired_add_dir = None;
-        self.pending_dired_delete_paths = None;
-        self.pending_dired_archive = None;
-        self.pending_dired_extract = None;
-        self.pending_agenda_action = None;
-        self.pending_agenda_capture = None;
-        self.pending_agenda_edit = None;
+        self.pending_confirm = None;
+        self.pending_dired = None;
+        self.pending_agenda = None;
         self.dired_filter_preview_origin = None;
-        self.pending_quit_save_buffer_id = None;
         self.quit_unsaved_queue.clear();
-        self.pending_kill_save_buffer_id = None;
         self.kill_buffer_queue.clear();
         self.kill_closed_count = 0;
-        self.pending_force_close_ids.clear();
         self.buffer_close_tagged.clear();
         self.minibuffer.input.clear();
         self.minibuffer.candidates.clear();
@@ -1297,7 +1330,13 @@ impl App {
             MinibufferMode::ConfirmQuitSave => {
                 self.status = "Type y, n, a, or c".to_string();
             }
+            MinibufferMode::ConfirmQuitTerminal => {
+                self.status = "Type y or c".to_string();
+            }
             MinibufferMode::ConfirmKillBufferSave => {
+                self.status = "Type y, n, or c".to_string();
+            }
+            MinibufferMode::ConfirmKillTerminal => {
                 self.status = "Type y, n, or c".to_string();
             }
             MinibufferMode::ConfirmForceCloseBuffers => {
@@ -1320,7 +1359,7 @@ impl App {
                     self.switch_current_buffer(idx, true);
                 }
                 self.clear_selection();
-                if matches!(self.editor.current().major_mode, MajorMode::Text) {
+                if self.editor.current().is_text_mode() {
                     self.sync_current_lsp_open();
                 }
                 self.center_cursor_in_view();
@@ -1406,6 +1445,7 @@ impl App {
                 let _ = self.save_current_buffer();
                 self.focus = Focus::Editor;
             }
+            CommandId::Terminal => self.open_terminal_command(),
             CommandId::LspHealth => {
                 self.status = self.lsp.health_check();
                 self.focus = Focus::Editor;
@@ -1542,7 +1582,9 @@ impl App {
             | MinibufferMode::ConfirmCreateNote
             | MinibufferMode::ConfirmCreateAgenda
             | MinibufferMode::ConfirmQuitSave
+            | MinibufferMode::ConfirmQuitTerminal
             | MinibufferMode::ConfirmKillBufferSave
+            | MinibufferMode::ConfirmKillTerminal
             | MinibufferMode::ConfirmForceCloseBuffers
             | MinibufferMode::DiredRename
             | MinibufferMode::DiredAdd
@@ -1640,6 +1682,96 @@ impl App {
         self.open_path_internal(path, true)
     }
 
+    fn open_terminal_command(&mut self) {
+        match self.open_terminal_from_command(TerminalCommand::DefaultShell) {
+            Ok(()) => {
+                self.focus = Focus::Editor;
+            }
+            Err(err) => {
+                self.status = format!("Failed to open terminal: {err}");
+                self.focus = Focus::Editor;
+            }
+        }
+    }
+
+    fn open_terminal_from_command(&mut self, command: TerminalCommand) -> Result<()> {
+        let cwd = self.dired_command_dir();
+        self.open_terminal(command, cwd)
+    }
+
+    fn open_terminal(&mut self, command: TerminalCommand, cwd: PathBuf) -> Result<()> {
+        let id = self.editor.alloc_id();
+        let name = default_terminal_title();
+        let buffer = Buffer::terminal(id, name.clone());
+        let rows = self.viewport_rows.max(1) as u16;
+        let cols = self.active_viewport_cols().max(1) as u16;
+        let session = TerminalSession::spawn(command, &cwd, rows, cols)?;
+
+        let idx = self.editor.add_buffer(buffer);
+        self.terminal_sessions.insert(id, session);
+        self.switch_current_buffer(idx, true);
+        self.set_active_viewport_top(0);
+        self.set_active_viewport_left(0);
+        self.ensure_cursor_visible();
+        self.status = format!("Opened terminal in {}", cwd.display());
+        Ok(())
+    }
+
+    fn poll_terminal_sessions(&mut self) {
+        let buffer_ids = self.terminal_sessions.keys().copied().collect::<Vec<_>>();
+        let mut active_updated = false;
+        let mut exited_names = Vec::new();
+        for buffer_id in buffer_ids {
+            let Some(session) = self.terminal_sessions.get_mut(&buffer_id) else {
+                continue;
+            };
+            if !session.poll() {
+                continue;
+            }
+            let Some(idx) = self.editor.find_buffer_index_by_id(buffer_id) else {
+                continue;
+            };
+            terminal_exited_state(&mut self.editor.buffers[idx], session.exited());
+            if self.editor.current().id == buffer_id {
+                active_updated = true;
+            }
+            if session.exited() {
+                exited_names.push(self.editor.buffers[idx].name.clone());
+            }
+        }
+        if active_updated {
+            self.ensure_cursor_visible();
+        }
+        if let Some(name) = exited_names.into_iter().last() {
+            self.status = format!("Terminal exited: {name}");
+        }
+    }
+
+    fn terminal_session_for_current_buffer(&mut self) -> Option<&mut TerminalSession> {
+        let buffer_id = self.editor.current().id;
+        self.terminal_sessions.get_mut(&buffer_id)
+    }
+
+    pub(crate) fn terminal_view_for_buffer(&self, buffer_id: usize) -> Option<&TerminalView> {
+        self.terminal_sessions.get(&buffer_id).map(TerminalSession::view)
+    }
+
+    pub(crate) fn terminal_cursor_for_buffer(&self, buffer_id: usize) -> Option<(usize, usize)> {
+        self.terminal_view_for_buffer(buffer_id)
+            .map(|view| (view.cursor_row, view.cursor_col))
+    }
+
+    pub(crate) fn terminal_line_count_for_buffer(&self, buffer_id: usize) -> Option<usize> {
+        self.terminal_view_for_buffer(buffer_id).map(|view| view.line_count)
+    }
+
+    fn terminal_requires_confirmation(&self, buffer_id: usize) -> bool {
+        self.terminal_sessions
+            .get(&buffer_id)
+            .map(|session| !session.exited())
+            .unwrap_or(false)
+    }
+
     fn open_path_internal(&mut self, path: impl AsRef<Path>, focus_editor: bool) -> Result<()> {
         let path = normalize_path(path.as_ref(), &self.root_dir);
         if path.is_dir() {
@@ -1648,7 +1780,7 @@ impl App {
         if let Some(existing) = self.editor.find_buffer_by_path(&path) {
             self.switch_current_buffer(existing, true);
             self.clear_selection();
-            if matches!(self.editor.current().major_mode, MajorMode::Text) {
+            if self.editor.current().is_text_mode() {
                 self.sync_current_lsp_open();
             }
             self.ensure_cursor_visible();
@@ -1726,7 +1858,7 @@ impl App {
     }
 
     fn save_current_buffer(&mut self) -> Result<()> {
-        if !matches!(self.editor.current().major_mode, MajorMode::Text) {
+        if !self.editor.current().is_text_mode() {
             self.status = "Current buffer is not a file buffer".to_string();
             return Ok(());
         }
@@ -1925,7 +2057,7 @@ impl App {
     }
 
     fn comment_current_line(&mut self) {
-        if !matches!(self.editor.current().major_mode, MajorMode::Text) {
+        if !self.editor.current().is_text_mode() {
             self.status = "Current buffer is not a text buffer".to_string();
             return;
         }
@@ -1987,7 +2119,7 @@ impl App {
 
     fn on_current_buffer_changed(&mut self) {
         self.invalidate_ripgrep_cache();
-        if !matches!(self.editor.current().major_mode, MajorMode::Text) {
+        if !self.editor.current().is_text_mode() {
             return;
         }
         if self.editor.current().path.is_some() {
@@ -2002,7 +2134,7 @@ impl App {
     }
 
     fn sync_current_lsp_open(&mut self) {
-        if !matches!(self.editor.current().major_mode, MajorMode::Text) {
+        if !self.editor.current().is_text_mode() {
             return;
         }
         let Some(path) = self.editor.current().path.clone() else {
@@ -2037,7 +2169,7 @@ impl App {
 
     fn sync_all_lsp_documents(&mut self) {
         for buffer in &self.editor.buffers {
-            if !matches!(buffer.major_mode, MajorMode::Text) {
+            if !buffer.is_text_mode() {
                 continue;
             }
             let Some(path) = &buffer.path else {
@@ -2254,9 +2386,9 @@ impl App {
 
     fn request_quit(&mut self) {
         self.quit_unsaved_queue.clear();
-        self.pending_quit_save_buffer_id = None;
+        self.pending_confirm = None;
         for buffer in &self.editor.buffers {
-            if buffer.dirty {
+            if buffer.dirty || self.terminal_requires_confirmation(buffer.id) {
                 self.quit_unsaved_queue.push_back(buffer.id);
             }
         }
@@ -2265,20 +2397,34 @@ impl App {
             self.running = false;
             return;
         }
-        self.prompt_next_quit_save();
+        self.prompt_next_quit_buffer();
     }
 
-    fn prompt_next_quit_save(&mut self) {
+    fn prompt_next_quit_buffer(&mut self) {
         while let Some(buffer_id) = self.quit_unsaved_queue.pop_front() {
             let Some(idx) = self.editor.find_buffer_index_by_id(buffer_id) else {
                 continue;
             };
-            if !self.editor.buffers[idx].dirty {
+            let is_running_terminal = self.terminal_requires_confirmation(buffer_id);
+            if !self.editor.buffers[idx].dirty && !is_running_terminal {
                 continue;
             }
             self.switch_current_buffer(idx, false);
             self.center_cursor_in_view();
-            self.pending_quit_save_buffer_id = Some(buffer_id);
+            if is_running_terminal {
+                self.pending_confirm = Some(PendingConfirm::QuitTerminal { buffer_id });
+                self.focus = Focus::Minibuffer(MinibufferMode::ConfirmQuitTerminal);
+                self.minibuffer.prompt = format!(
+                    "Close running terminal {} before quitting? (y/c) ",
+                    self.editor.buffers[idx].display_name()
+                );
+                self.minibuffer.input.clear();
+                self.minibuffer.candidates.clear();
+                self.minibuffer.selected = 0;
+                self.status = "Type y to close terminal and quit, c to cancel quit".to_string();
+                return;
+            }
+            self.pending_confirm = Some(PendingConfirm::QuitSave { buffer_id });
             self.focus = Focus::Minibuffer(MinibufferMode::ConfirmQuitSave);
             self.minibuffer.prompt = format!(
                 "Save changes to {}? (y/n/c) ",
@@ -2291,20 +2437,20 @@ impl App {
                 "Type y to save, n to discard, a to save all, c to cancel quit".to_string();
             return;
         }
-        self.pending_quit_save_buffer_id = None;
+        self.pending_confirm = None;
         self.focus = Focus::Editor;
         self.status = "Bye".to_string();
         self.running = false;
     }
 
     fn resolve_quit_save_confirmation(&mut self, action: char) {
-        let Some(buffer_id) = self.pending_quit_save_buffer_id.take() else {
+        let Some(PendingConfirm::QuitSave { buffer_id }) = self.pending_confirm.take() else {
             self.status = "No pending quit confirmation".to_string();
             self.focus = Focus::Editor;
             return;
         };
         let Some(idx) = self.editor.find_buffer_index_by_id(buffer_id) else {
-            self.prompt_next_quit_save();
+            self.prompt_next_quit_buffer();
             return;
         };
         self.switch_current_buffer(idx, false);
@@ -2317,10 +2463,10 @@ impl App {
                     self.status = "Quit cancelled: could not save current buffer".to_string();
                     return;
                 }
-                self.prompt_next_quit_save();
+                self.prompt_next_quit_buffer();
             }
             'n' => {
-                self.prompt_next_quit_save();
+                self.prompt_next_quit_buffer();
             }
             'a' => {
                 self.save_all_pending_quit_buffers(buffer_id);
@@ -2331,6 +2477,24 @@ impl App {
                 self.status = "Quit cancelled".to_string();
             }
         }
+    }
+
+    fn resolve_quit_terminal_confirmation(&mut self, confirm: bool) {
+        let Some(PendingConfirm::QuitTerminal { buffer_id }) = self.pending_confirm.take() else {
+            self.status = "No pending terminal quit confirmation".to_string();
+            self.focus = Focus::Editor;
+            return;
+        };
+        if !confirm {
+            self.quit_unsaved_queue.clear();
+            self.focus = Focus::Editor;
+            self.status = "Quit cancelled".to_string();
+            return;
+        }
+        if self.remove_buffer_with_cleanup(buffer_id).is_some() {
+            self.normalize_panes_after_buffer_change();
+        }
+        self.prompt_next_quit_buffer();
     }
 
     fn save_all_pending_quit_buffers(&mut self, current_buffer_id: usize) {
@@ -2356,11 +2520,8 @@ impl App {
             }
         }
 
-        self.quit_unsaved_queue.clear();
-        self.pending_quit_save_buffer_id = None;
-        self.focus = Focus::Editor;
-        self.status = "Bye".to_string();
-        self.running = false;
+        self.pending_confirm = None;
+        self.prompt_next_quit_buffer();
     }
 
     fn toggle_tag_current_buffer_close_candidate(&mut self) {
@@ -2414,18 +2575,20 @@ impl App {
             })
             .count();
 
-        self.pending_force_close_ids = to_close;
+        self.pending_confirm = Some(PendingConfirm::ForceCloseBuffers {
+            ids: to_close.clone(),
+        });
         self.focus = Focus::Minibuffer(MinibufferMode::ConfirmForceCloseBuffers);
         self.minibuffer.prompt = if dirty_count > 0 {
             format!(
                 "Force close {} buffers ({} unsaved)? (y/n) ",
-                self.pending_force_close_ids.len(),
+                to_close.len(),
                 dirty_count
             )
         } else {
             format!(
                 "Close {} selected buffers? (y/n) ",
-                self.pending_force_close_ids.len()
+                to_close.len()
             )
         };
         self.minibuffer.input.clear();
@@ -2440,12 +2603,15 @@ impl App {
             self.minibuffer.prompt = "consult-buffer-close ".to_string();
             self.refresh_candidates(MinibufferMode::BufferClosePicker);
             self.status = "Force close cancelled".to_string();
-            self.pending_force_close_ids.clear();
+            self.pending_confirm = None;
             return;
         }
-        let ids = self.pending_force_close_ids.clone();
+        let Some(PendingConfirm::ForceCloseBuffers { ids }) = self.pending_confirm.take() else {
+            self.status = "No pending force close confirmation".to_string();
+            self.focus = Focus::Editor;
+            return;
+        };
         let (closed, _) = self.close_buffers_by_ids(&ids, true);
-        self.pending_force_close_ids.clear();
         self.buffer_close_tagged.clear();
         self.focus = Focus::Editor;
         self.status = format!("Force-closed {closed} buffers");
@@ -2472,7 +2638,7 @@ impl App {
     fn begin_kill_buffer_flow(&mut self, ids: Vec<usize>) {
         self.kill_buffer_queue.clear();
         self.kill_closed_count = 0;
-        self.pending_kill_save_buffer_id = None;
+        self.pending_confirm = None;
         self.kill_buffer_queue.extend(ids);
         self.advance_kill_buffer_flow();
     }
@@ -2485,7 +2651,7 @@ impl App {
             if self.editor.buffers[idx].dirty {
                 self.switch_current_buffer(idx, false);
                 self.center_cursor_in_view();
-                self.pending_kill_save_buffer_id = Some(buffer_id);
+                self.pending_confirm = Some(PendingConfirm::KillSave { buffer_id });
                 self.focus = Focus::Minibuffer(MinibufferMode::ConfirmKillBufferSave);
                 self.minibuffer.prompt = format!(
                     "Save changes to {} before killing? (y/n/c) ",
@@ -2498,19 +2664,34 @@ impl App {
                     "Type y to save+kill, n to kill without saving, c to cancel".to_string();
                 return;
             }
+            if self.terminal_requires_confirmation(buffer_id) {
+                self.switch_current_buffer(idx, false);
+                self.center_cursor_in_view();
+                self.pending_confirm = Some(PendingConfirm::KillTerminal { buffer_id });
+                self.focus = Focus::Minibuffer(MinibufferMode::ConfirmKillTerminal);
+                self.minibuffer.prompt = format!(
+                    "Kill running terminal {}? (y/n/c) ",
+                    self.editor.buffers[idx].display_name()
+                );
+                self.minibuffer.input.clear();
+                self.minibuffer.candidates.clear();
+                self.minibuffer.selected = 0;
+                self.status = "Type y to kill terminal, n to skip, c to cancel".to_string();
+                return;
+            }
             if self.remove_buffer_with_cleanup(buffer_id).is_some() {
                 self.kill_closed_count += 1;
                 self.normalize_panes_after_buffer_change();
             }
         }
-        self.pending_kill_save_buffer_id = None;
+        self.pending_confirm = None;
         self.focus = Focus::Editor;
         self.status = format!("Killed {} buffers", self.kill_closed_count);
         self.kill_closed_count = 0;
     }
 
     fn resolve_kill_buffer_confirmation(&mut self, action: char) {
-        let Some(buffer_id) = self.pending_kill_save_buffer_id.take() else {
+        let Some(PendingConfirm::KillSave { buffer_id }) = self.pending_confirm.take() else {
             self.status = "No pending kill confirmation".to_string();
             self.focus = Focus::Editor;
             return;
@@ -2555,6 +2736,35 @@ impl App {
         }
     }
 
+    fn resolve_kill_terminal_confirmation(&mut self, action: char) {
+        let Some(PendingConfirm::KillTerminal { buffer_id }) = self.pending_confirm.take() else {
+            self.status = "No pending terminal kill confirmation".to_string();
+            self.focus = Focus::Editor;
+            return;
+        };
+        match action {
+            'y' => {
+                if self.remove_buffer_with_cleanup(buffer_id).is_some() {
+                    self.kill_closed_count += 1;
+                    self.normalize_panes_after_buffer_change();
+                }
+                self.advance_kill_buffer_flow();
+            }
+            'n' => {
+                self.advance_kill_buffer_flow();
+            }
+            _ => {
+                self.kill_buffer_queue.clear();
+                self.focus = Focus::Editor;
+                self.status = format!(
+                    "Kill cancelled after closing {} buffers",
+                    self.kill_closed_count
+                );
+                self.kill_closed_count = 0;
+            }
+        }
+    }
+
     fn close_buffers_by_ids(&mut self, ids: &[usize], allow_dirty: bool) -> (usize, usize) {
         let mut closed = 0usize;
         let mut skipped_dirty = 0usize;
@@ -2583,6 +2793,7 @@ impl App {
         {
             self.pending_lsp_change = None;
         }
+        self.terminal_sessions.remove(&id);
         let removed = self.editor.remove_buffer_by_id(id)?;
         if let MajorMode::Text = removed.major_mode
             && let Some(path) = removed.path.as_ref()
@@ -2657,7 +2868,7 @@ impl App {
 
     fn open_create_file_confirm(&mut self, input: String) {
         let path = normalize_path(Path::new(&input), &self.root_dir);
-        self.pending_create_path = Some(path.clone());
+        self.pending_confirm = Some(PendingConfirm::CreateFile(path.clone()));
         self.focus = Focus::Minibuffer(MinibufferMode::ConfirmCreateFile);
         self.minibuffer.prompt = format!("Create {}? (y/n) ", path.display());
         self.minibuffer.input.clear();
@@ -2667,7 +2878,10 @@ impl App {
     }
 
     fn resolve_create_file_confirmation(&mut self, create: bool) {
-        let path = self.pending_create_path.take();
+        let path = match self.pending_confirm.take() {
+            Some(PendingConfirm::CreateFile(path)) => Some(path),
+            _ => None,
+        };
         if create {
             if let Some(path) = path {
                 self.finish_minibuffer_preview(true);
@@ -2689,7 +2903,7 @@ impl App {
             return;
         };
         let path = notes_dir.join(crate::app::agenda::current_note_filename());
-        self.pending_note_path = Some(path.clone());
+        self.pending_confirm = Some(PendingConfirm::CreateNote(path.clone()));
         self.focus = Focus::Minibuffer(MinibufferMode::ConfirmCreateNote);
         self.minibuffer.prompt = format!("Create new note {}? (y/n) ", path.display());
         self.minibuffer.input.clear();
@@ -2699,7 +2913,7 @@ impl App {
     }
 
     fn resolve_create_note_confirmation(&mut self, create: bool) {
-        let Some(path) = self.pending_note_path.take() else {
+        let Some(PendingConfirm::CreateNote(path)) = self.pending_confirm.take() else {
             self.status = "No pending note path".to_string();
             self.focus = Focus::Editor;
             return;
@@ -2800,7 +3014,7 @@ impl App {
     }
 
     fn ensure_lsp_for_current_path(&mut self) {
-        if !matches!(self.editor.current().major_mode, MajorMode::Text) {
+        if !self.editor.current().is_text_mode() {
             return;
         }
         let Some(path) = self.editor.current().path.as_deref() else {

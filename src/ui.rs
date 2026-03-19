@@ -110,11 +110,22 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         let Some(buffer_idx) = app.pane_buffer_index(pane_idx) else {
             continue;
         };
-        let (total_lines, cursor_line, cursor_col, extension, is_dired) = {
+        let (buffer_id, total_lines, cursor_line, cursor_col, extension, is_special_mode) = {
             let buffer = &app.editor.buffers[buffer_idx];
-            let (line, col) = buffer.line_col();
+            let terminal_view = if buffer.is_terminal_mode() {
+                app.terminal_view_for_buffer(buffer.id)
+            } else {
+                None
+            };
+            let (line, col, total_lines) = if let Some(view) = terminal_view {
+                (view.cursor_row, view.cursor_col, view.line_count)
+            } else {
+                let (line, col) = buffer.line_col();
+                (line, col, buffer.line_count())
+            };
             (
-                buffer.line_count(),
+                buffer.id,
+                total_lines,
                 line,
                 col,
                 buffer
@@ -123,11 +134,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                     .and_then(|path| path.extension())
                     .and_then(|ext| ext.to_str())
                     .map(ToString::to_string),
-                matches!(buffer.major_mode, MajorMode::Dired(_) | MajorMode::Agenda(_)),
+                !buffer.shows_line_numbers(),
             )
         };
-        let show_line_numbers = !is_dired && app.line_number_mode() != LineNumberMode::None;
-        let cols = if is_dired || !show_line_numbers {
+        let show_line_numbers = !is_special_mode && app.line_number_mode() != LineNumberMode::None;
+        let cols = if is_special_mode || !show_line_numbers {
             vec![content_area]
         } else {
             let gutter_width = total_lines.to_string().len().max(2) as u16 + 1;
@@ -150,6 +161,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             match &buffer.major_mode {
                 MajorMode::Dired(state) => dired_text(app, &state.entries, cursor_line),
                 MajorMode::Agenda(state) => agenda_text(app, &state.rows, cursor_line),
+                MajorMode::Terminal(_) => app
+                    .terminal_view_for_buffer(buffer_id)
+                    .map(|view| Text::from(view.lines.clone()))
+                    .unwrap_or_else(|| Text::from(Line::default())),
                 MajorMode::Text => app.syntax.highlight_buffer(buffer, extension.as_deref()),
             }
         };
@@ -270,7 +285,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     );
     let dired_clipboard = active_buffer_index
         .and_then(|idx| app.editor.buffers.get(idx))
-        .filter(|buffer| matches!(buffer.major_mode, MajorMode::Dired(_)))
+        .filter(|buffer| buffer.is_dired_mode())
         .and_then(|_| app.dired_file_clipboard_indicator());
     let status_left = status_left_text(
         &active_buffer_name,
@@ -448,11 +463,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     match app.focus {
         Focus::Editor => {
-            let active_is_dired = active_buffer_index
+            let active_shows_editor_cursor = active_buffer_index
                 .and_then(|idx| app.editor.buffers.get(idx))
-                .map(|buffer| matches!(buffer.major_mode, MajorMode::Dired(_) | MajorMode::Agenda(_)))
+                .map(Buffer::shows_editor_cursor)
                 .unwrap_or(false);
-            if active_is_dired {
+            if !active_shows_editor_cursor {
                 return;
             }
             let clamped_line = active_cursor_line.saturating_sub(active_viewport_top) as u16;
