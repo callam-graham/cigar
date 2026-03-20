@@ -2,6 +2,7 @@ mod app;
 mod editor;
 mod lsp;
 mod syntax;
+mod text_metrics;
 mod theme;
 mod ui;
 

@@ -231,7 +231,10 @@ fn terminal_command_opens_terminal_buffer() {
 
     app.open_terminal(command, cwd).expect("open terminal");
 
-    assert!(matches!(app.editor.current().major_mode, MajorMode::Terminal(_)));
+    assert!(matches!(
+        app.editor.current().major_mode,
+        MajorMode::Terminal(_)
+    ));
     assert!(app.editor.current().name.starts_with("*terminal:"));
 }
 
@@ -260,7 +263,10 @@ fn terminal_command_uses_current_file_directory() {
     app.open_terminal_from_command(command)
         .expect("open terminal from file buffer");
 
-    assert_eq!(app.status, format!("Opened terminal in {}", nested.display()));
+    assert_eq!(
+        app.status,
+        format!("Opened terminal in {}", nested.display())
+    );
     let _ = fs::remove_dir_all(tmp);
 }
 
@@ -954,8 +960,16 @@ fn leader_question_opens_buffer_specific_help_popup() {
     app.handle_key(key(KeyCode::Char('?'), KeyModifiers::NONE));
 
     assert!(app.is_leader_popup_visible());
-    assert!(app.leader_popup_entries().iter().any(|entry| entry.contains("?")));
-    assert!(app.leader_popup_entries().iter().any(|entry| entry.contains("regex-cursor")));
+    assert!(
+        app.leader_popup_entries()
+            .iter()
+            .any(|entry| entry.contains("?"))
+    );
+    assert!(
+        app.leader_popup_entries()
+            .iter()
+            .any(|entry| entry.contains("regex-cursor"))
+    );
 }
 
 #[test]
@@ -973,7 +987,10 @@ fn query_replace_collects_matches_and_replaces_after_confirmation() {
     }
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
 
-    assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::QueryReplaceConfirm));
+    assert_eq!(
+        app.focus,
+        Focus::Minibuffer(MinibufferMode::QueryReplaceConfirm)
+    );
     assert_eq!(app.query_replace_matches().len(), 2);
     assert!(app.status.contains("Found 2 matches"));
 
@@ -993,7 +1010,10 @@ fn leader_ctrl_v_opens_query_replace_prompt() {
     ));
     app.handle_key(key(KeyCode::Char('v'), KeyModifiers::CONTROL));
 
-    assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::QueryReplaceSearch));
+    assert_eq!(
+        app.focus,
+        Focus::Minibuffer(MinibufferMode::QueryReplaceSearch)
+    );
 }
 
 #[test]
@@ -1025,5 +1045,9 @@ fn leader_x_opens_expand_region_submenu() {
 
     assert!(app.is_leader_popup_visible());
     assert_eq!(app.leader_popup_title(), "Leader x");
-    assert!(app.leader_popup_entries().iter().any(|entry| entry.contains("function")));
+    assert!(
+        app.leader_popup_entries()
+            .iter()
+            .any(|entry| entry.contains("function"))
+    );
 }

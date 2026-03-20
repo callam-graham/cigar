@@ -9,8 +9,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
-use ropey::Rope;
 use ratatui::text::Text;
+use ropey::Rope;
 use tar::{Archive as TarArchive, Builder as TarBuilder};
 use zip::CompressionMethod;
 use zip::ZipArchive;
@@ -260,8 +260,29 @@ fn should_preview_file(entry: &DiredEntry) -> bool {
     }
     !matches!(
         entry.extension.as_deref(),
-        Some("iso" | "zip" | "gz" | "tar" | "xz" | "7z" | "png" | "jpg" | "jpeg" | "gif" | "webp"
-            | "mp3" | "mp4" | "mkv" | "mov" | "avi" | "pdf" | "woff" | "woff2" | "ttf" | "otf")
+        Some(
+            "iso"
+                | "zip"
+                | "gz"
+                | "tar"
+                | "xz"
+                | "7z"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "gif"
+                | "webp"
+                | "mp3"
+                | "mp4"
+                | "mkv"
+                | "mov"
+                | "avi"
+                | "pdf"
+                | "woff"
+                | "woff2"
+                | "ttf"
+                | "otf"
+        )
     )
 }
 
@@ -773,9 +794,7 @@ impl App {
             DiredSortMode::ModifiedDesc => {
                 "Dired sort: directories A-Z, files by modified date".to_string()
             }
-            DiredSortMode::Alphabetical => {
-                "Dired sort: directories A-Z, files A-Z".to_string()
-            }
+            DiredSortMode::Alphabetical => "Dired sort: directories A-Z, files A-Z".to_string(),
         };
     }
 
@@ -1415,15 +1434,14 @@ mod tests {
     #[cfg(not(windows))]
     fn goto_destination_mapping_uses_notes_and_shift_n_on_linux() {
         let home = std::env::var_os("HOME").map(PathBuf::from).expect("home");
-        let notes = goto_destination_from_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE))
-            .expect("notes key")
-            .expect("notes path");
-        let nvme = goto_destination_from_key(KeyEvent::new(
-            KeyCode::Char('N'),
-            KeyModifiers::SHIFT,
-        ))
-        .expect("nvme key")
-        .expect("nvme path");
+        let notes =
+            goto_destination_from_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE))
+                .expect("notes key")
+                .expect("notes path");
+        let nvme =
+            goto_destination_from_key(KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT))
+                .expect("nvme key")
+                .expect("nvme path");
 
         assert_eq!(notes, home.join("Documents").join("Notes"));
         assert_eq!(nvme, PathBuf::from("/mnt/data1"));

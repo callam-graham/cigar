@@ -1,0 +1,404 @@
+use super::*;
+
+pub(super) struct CommandEntry {
+    pub spec: CommandSpec,
+    pub handler: fn(&mut App),
+}
+
+pub(super) const COMMANDS: &[CommandEntry] = &[
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::ExecuteExtendedCommand,
+            name: "execute-extended-command",
+            annotation: "F4 dispatcher",
+        },
+        handler: execute_extended_command,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::Dired,
+            name: "dired",
+            annotation: "Open directory browser in current directory",
+        },
+        handler: open_dired_command,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::Agenda,
+            name: "agenda",
+            annotation: "Open markdown agenda summary",
+        },
+        handler: App::open_agenda_command,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::AgendaCapture,
+            name: "agenda-capture",
+            annotation: "Capture a task into ~/Notes/agenda.md",
+        },
+        handler: App::capture_agenda_command,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::NewNote,
+            name: "new-note",
+            annotation: "Create and open a timestamped markdown note in ~/Notes",
+        },
+        handler: App::new_note_command,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::ConsultBuffer,
+            name: "consult-buffer",
+            annotation: "Switch buffers",
+        },
+        handler: App::open_buffer_picker,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::ConsultBufferClose,
+            name: "consult-buffer-close",
+            annotation: "Tag and close open buffers",
+        },
+        handler: App::open_buffer_close_picker,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::ConsultGotoLine,
+            name: "consult-goto-line",
+            annotation: "Jump to line",
+        },
+        handler: App::open_goto_line_prompt,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::ConsultMark,
+            name: "consult-mark",
+            annotation: "Jump to mark ring",
+        },
+        handler: App::open_mark_picker,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::ConsultFind,
+            name: "consult-find",
+            annotation: "Project file picker",
+        },
+        handler: App::open_find_file_picker,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::ConsultRipgrep,
+            name: "consult-ripgrep",
+            annotation: "Project text search",
+        },
+        handler: App::open_ripgrep_picker,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::SetTheme,
+            name: "set-theme",
+            annotation: "Switch UI/syntax theme",
+        },
+        handler: App::open_theme_picker,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::JumpWord,
+            name: "jump-word",
+            annotation: "Avy-style visible word jump",
+        },
+        handler: App::open_jump_char_prompt,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::JumpLine,
+            name: "jump-line",
+            annotation: "Avy-style visible line jump",
+        },
+        handler: App::open_jump_line_prompt,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::MultiCursorRegex,
+            name: "multi-cursor-regex",
+            annotation: "Add cursors on regex matches in selection",
+        },
+        handler: App::open_regex_multi_cursor_prompt,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::MultiCursorLines,
+            name: "multi-cursor-lines",
+            annotation: "Add cursors on each selected line",
+        },
+        handler: multi_cursor_lines,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::MoveToCharForward,
+            name: "move-to-char-forward",
+            annotation: "Prompt for character and jump forward",
+        },
+        handler: App::open_move_to_char_forward_prompt,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::MoveToCharBackward,
+            name: "move-to-char-backward",
+            annotation: "Prompt for character and jump backward",
+        },
+        handler: App::open_move_to_char_backward_prompt,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::GotoLine,
+            name: "goto-line",
+            annotation: "Prompt for line number and jump",
+        },
+        handler: App::open_goto_line_number_prompt,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::FindFile,
+            name: "find-file",
+            annotation: "Open file path",
+        },
+        handler: App::open_open_file_prompt,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::OpenFile,
+            name: "open-file",
+            annotation: "Alias for find-file",
+        },
+        handler: App::open_open_file_prompt,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::SaveBuffer,
+            name: "save-buffer",
+            annotation: "Write current buffer",
+        },
+        handler: save_buffer,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::Terminal,
+            name: "terminal",
+            annotation: "Open an interactive shell in a terminal buffer",
+        },
+        handler: App::open_terminal_command,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::LspHealth,
+            name: "lsp-health",
+            annotation: "Check Rust/Python LSP server availability",
+        },
+        handler: lsp_health,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::LspStart,
+            name: "lsp-start",
+            annotation: "Start LSP server",
+        },
+        handler: App::open_lsp_start_prompt,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::LspStop,
+            name: "lsp-stop",
+            annotation: "Stop LSP server",
+        },
+        handler: lsp_stop,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::LspStatus,
+            name: "lsp-status",
+            annotation: "Show LSP state",
+        },
+        handler: lsp_status,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::LspDefinition,
+            name: "lsp-definition",
+            annotation: "Go to symbol definition",
+        },
+        handler: App::lsp_goto_definition,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::LspHover,
+            name: "lsp-hover",
+            annotation: "Show hover docs at cursor",
+        },
+        handler: App::lsp_hover,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::LspComplete,
+            name: "lsp-complete",
+            annotation: "Show LSP completion candidates",
+        },
+        handler: App::lsp_complete,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::LspDiagnostics,
+            name: "lsp-diagnostics",
+            annotation: "Toggle diagnostics panel",
+        },
+        handler: toggle_lsp_diagnostics,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::LspDiagnosticNext,
+            name: "lsp-diagnostic-next",
+            annotation: "Jump to next diagnostic",
+        },
+        handler: lsp_diagnostic_next,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::LspDiagnosticPrev,
+            name: "lsp-diagnostic-prev",
+            annotation: "Jump to previous diagnostic",
+        },
+        handler: lsp_diagnostic_prev,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::ExpandRegion,
+            name: "expand-region",
+            annotation: "Expand selection semantically",
+        },
+        handler: App::expand_region,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::ExpandRegionFunction,
+            name: "expand-region-function",
+            annotation: "Expand selection to the current function",
+        },
+        handler: expand_region_function,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::ExpandRegionArgument,
+            name: "expand-region-argument",
+            annotation: "Expand selection to the current argument",
+        },
+        handler: expand_region_argument,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::ExpandRegionClass,
+            name: "expand-region-class",
+            annotation: "Expand selection to the current class",
+        },
+        handler: expand_region_class,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::QueryReplace,
+            name: "query-replace",
+            annotation: "Preview and confirm text replacements in the current buffer",
+        },
+        handler: App::open_query_replace_search_prompt,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::ShowKeybinds,
+            name: "show-keybinds",
+            annotation: "Show current-buffer keybindings popup",
+        },
+        handler: show_keybinds,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::Quit,
+            name: "quit",
+            annotation: "Exit editor",
+        },
+        handler: App::request_quit,
+    },
+];
+
+pub(super) fn run(app: &mut App, id: CommandId) {
+    if let Some(entry) = COMMANDS.iter().find(|entry| entry.spec.id == id) {
+        (entry.handler)(app);
+    }
+}
+
+fn execute_extended_command(app: &mut App) {
+    app.open_command_prompt("F4 ".to_string());
+}
+
+fn open_dired_command(app: &mut App) {
+    let dir = app.dired_command_dir();
+    let _ = app.open_dired(dir, true);
+}
+
+fn multi_cursor_lines(app: &mut App) {
+    app.apply_line_multi_cursor();
+    app.focus = Focus::Editor;
+}
+
+fn save_buffer(app: &mut App) {
+    let _ = app.save_current_buffer();
+    app.focus = Focus::Editor;
+}
+
+fn lsp_health(app: &mut App) {
+    app.status = app.lsp.health_check();
+    app.focus = Focus::Editor;
+}
+
+fn lsp_stop(app: &mut App) {
+    app.status = app.lsp.stop();
+    app.focus = Focus::Editor;
+}
+
+fn lsp_status(app: &mut App) {
+    app.status = app.lsp.status();
+    app.focus = Focus::Editor;
+}
+
+fn toggle_lsp_diagnostics(app: &mut App) {
+    app.diagnostics_panel = !app.diagnostics_panel;
+    app.status = if app.diagnostics_panel {
+        "Diagnostics panel open".to_string()
+    } else {
+        "Diagnostics panel closed".to_string()
+    };
+    app.focus = Focus::Editor;
+}
+
+fn lsp_diagnostic_next(app: &mut App) {
+    app.lsp_diag_jump(true);
+}
+
+fn lsp_diagnostic_prev(app: &mut App) {
+    app.lsp_diag_jump(false);
+}
+
+fn expand_region_function(app: &mut App) {
+    app.expand_region_semantic(SemanticExpandTarget::Function);
+}
+
+fn expand_region_argument(app: &mut App) {
+    app.expand_region_semantic(SemanticExpandTarget::Argument);
+}
+
+fn expand_region_class(app: &mut App) {
+    app.expand_region_semantic(SemanticExpandTarget::Class);
+}
+
+fn show_keybinds(app: &mut App) {
+    app.pending_input = PendingInput::ShowKeybinds;
+    app.status = "Keybindings".to_string();
+}

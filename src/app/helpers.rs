@@ -1,12 +1,13 @@
+use super::commands::COMMANDS;
 use super::*;
 
 pub(super) fn command_candidates() -> Vec<Candidate> {
     COMMANDS
         .iter()
-        .map(|spec| Candidate {
-            label: spec.name.to_string(),
-            annotation: spec.annotation.to_string(),
-            action: CandidateAction::Command(spec.id),
+        .map(|entry| Candidate {
+            label: entry.spec.name.to_string(),
+            annotation: entry.spec.annotation.to_string(),
+            action: CandidateAction::Command(entry.spec.id),
         })
         .collect()
 }

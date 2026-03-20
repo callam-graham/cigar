@@ -388,23 +388,13 @@ impl Buffer {
 
         self.record_undo_snapshot();
         let merged = merge_ranges(ranges);
-        let old_primary = self.cursor;
-        let old_secondary = self.secondary_cursors.clone();
+        let (old_primary, old_secondary) = self.cursor_snapshot();
 
         for &(start, end) in merged.iter().rev() {
             self.text.remove(start..end);
         }
 
-        self.cursor = map_cursor_after_deletions(old_primary, &merged);
-        self.secondary_cursors = old_secondary
-            .into_iter()
-            .map(|pos| map_cursor_after_deletions(pos, &merged))
-            .collect();
-        self.selection_anchor = None;
-        self.secondary_selection_anchors = vec![None; self.secondary_cursors.len()];
-        self.normalize_secondary_pairs();
-        self.dirty = true;
-        self.text_revision = self.text_revision.saturating_add(1);
+        self.finish_edit_after_deletions(old_primary, old_secondary, &merged);
         true
     }
 
@@ -570,13 +560,7 @@ impl Buffer {
             delta += 1;
         }
 
-        self.cursor = new_primary;
-        self.secondary_cursors = new_secondary;
-        self.selection_anchor = None;
-        self.secondary_selection_anchors = vec![None; self.secondary_cursors.len()];
-        self.normalize_secondary_pairs();
-        self.dirty = true;
-        self.text_revision = self.text_revision.saturating_add(1);
+        self.finish_multi_cursor_edit(new_primary, new_secondary);
     }
 
     pub fn insert_paired_delimiter(&mut self, opening: char, closing: char) {
@@ -603,13 +587,7 @@ impl Buffer {
             delta += 2;
         }
 
-        self.cursor = new_primary;
-        self.secondary_cursors = new_secondary;
-        self.selection_anchor = None;
-        self.secondary_selection_anchors = vec![None; self.secondary_cursors.len()];
-        self.normalize_secondary_pairs();
-        self.dirty = true;
-        self.text_revision = self.text_revision.saturating_add(1);
+        self.finish_multi_cursor_edit(new_primary, new_secondary);
     }
 
     fn wrap_selections_with_delimiters(&mut self, opening: char, closing: char) -> bool {
@@ -620,8 +598,7 @@ impl Buffer {
 
         self.record_undo_snapshot();
         let merged = merge_ranges(ranges);
-        let old_primary = self.cursor;
-        let old_secondary = self.secondary_cursors.clone();
+        let (old_primary, old_secondary) = self.cursor_snapshot();
         let mut insertion_points = Vec::with_capacity(merged.len() * 2);
         let mut delta = 0usize;
 
@@ -638,16 +615,7 @@ impl Buffer {
             insertion_points.push(end);
         }
 
-        self.cursor = map_cursor_after_insertions(old_primary, &insertion_points);
-        self.secondary_cursors = old_secondary
-            .into_iter()
-            .map(|pos| map_cursor_after_insertions(pos, &insertion_points))
-            .collect();
-        self.selection_anchor = None;
-        self.secondary_selection_anchors = vec![None; self.secondary_cursors.len()];
-        self.normalize_secondary_pairs();
-        self.dirty = true;
-        self.text_revision = self.text_revision.saturating_add(1);
+        self.finish_edit_after_insertions(old_primary, old_secondary, &insertion_points);
         true
     }
 
@@ -687,13 +655,7 @@ impl Buffer {
             delta += edit.insert.chars().count().saturating_sub(removed_len);
         }
 
-        self.cursor = new_primary;
-        self.secondary_cursors = new_secondary;
-        self.selection_anchor = None;
-        self.secondary_selection_anchors = vec![None; self.secondary_cursors.len()];
-        self.normalize_secondary_pairs();
-        self.dirty = true;
-        self.text_revision = self.text_revision.saturating_add(1);
+        self.finish_multi_cursor_edit(new_primary, new_secondary);
     }
 
     pub fn insert_str(&mut self, text: &str) {
@@ -720,13 +682,7 @@ impl Buffer {
             delta += insert_len;
         }
 
-        self.cursor = new_primary;
-        self.secondary_cursors = new_secondary;
-        self.selection_anchor = None;
-        self.secondary_selection_anchors = vec![None; self.secondary_cursors.len()];
-        self.normalize_secondary_pairs();
-        self.dirty = true;
-        self.text_revision = self.text_revision.saturating_add(1);
+        self.finish_multi_cursor_edit(new_primary, new_secondary);
     }
 
     pub fn backspace(&mut self) {
@@ -753,23 +709,13 @@ impl Buffer {
 
         self.record_undo_snapshot();
         let merged = merge_ranges(ranges);
-        let old_primary = self.cursor;
-        let old_secondary = self.secondary_cursors.clone();
+        let (old_primary, old_secondary) = self.cursor_snapshot();
 
         for &(start, end) in merged.iter().rev() {
             self.text.remove(start..end);
         }
 
-        self.cursor = map_cursor_after_deletions(old_primary, &merged);
-        self.secondary_cursors = old_secondary
-            .into_iter()
-            .map(|pos| map_cursor_after_deletions(pos, &merged))
-            .collect();
-        self.selection_anchor = None;
-        self.secondary_selection_anchors = vec![None; self.secondary_cursors.len()];
-        self.normalize_secondary_pairs();
-        self.dirty = true;
-        self.text_revision = self.text_revision.saturating_add(1);
+        self.finish_edit_after_deletions(old_primary, old_secondary, &merged);
     }
 
     pub fn delete_forward(&mut self) {
@@ -794,23 +740,13 @@ impl Buffer {
 
         self.record_undo_snapshot();
         let merged = merge_ranges(ranges);
-        let old_primary = self.cursor;
-        let old_secondary = self.secondary_cursors.clone();
+        let (old_primary, old_secondary) = self.cursor_snapshot();
 
         for &(start, end) in merged.iter().rev() {
             self.text.remove(start..end);
         }
 
-        self.cursor = map_cursor_after_deletions(old_primary, &merged);
-        self.secondary_cursors = old_secondary
-            .into_iter()
-            .map(|pos| map_cursor_after_deletions(pos, &merged))
-            .collect();
-        self.selection_anchor = None;
-        self.secondary_selection_anchors = vec![None; self.secondary_cursors.len()];
-        self.normalize_secondary_pairs();
-        self.dirty = true;
-        self.text_revision = self.text_revision.saturating_add(1);
+        self.finish_edit_after_deletions(old_primary, old_secondary, &merged);
     }
 
     pub fn replace_range(&mut self, start: usize, end: usize, insert: &str) {
@@ -824,8 +760,7 @@ impl Buffer {
         self.secondary_cursors.clear();
         self.selection_anchor = None;
         self.secondary_selection_anchors.clear();
-        self.dirty = true;
-        self.text_revision = self.text_revision.saturating_add(1);
+        self.mark_text_mutated();
     }
 
     pub fn text_range(&self, start: usize, end: usize) -> String {
@@ -856,8 +791,7 @@ impl Buffer {
         self.selection_anchor = snapshot.selection_anchor;
         self.secondary_selection_anchors = snapshot.secondary_selection_anchors;
         self.normalize_secondary_pairs();
-        self.dirty = true;
-        self.text_revision = self.text_revision.saturating_add(1);
+        self.mark_text_mutated();
         true
     }
 
@@ -882,8 +816,7 @@ impl Buffer {
         self.selection_anchor = snapshot.selection_anchor;
         self.secondary_selection_anchors = snapshot.secondary_selection_anchors;
         self.normalize_secondary_pairs();
-        self.dirty = true;
-        self.text_revision = self.text_revision.saturating_add(1);
+        self.mark_text_mutated();
         true
     }
 
@@ -896,6 +829,52 @@ impl Buffer {
             secondary_selection_anchors: self.secondary_selection_anchors.clone(),
         });
         self.redo_stack.clear();
+    }
+
+    fn cursor_snapshot(&self) -> (usize, Vec<usize>) {
+        (self.cursor, self.secondary_cursors.clone())
+    }
+
+    fn finish_multi_cursor_edit(&mut self, primary: usize, secondary: Vec<usize>) {
+        self.cursor = primary;
+        self.secondary_cursors = secondary;
+        self.selection_anchor = None;
+        self.secondary_selection_anchors = vec![None; self.secondary_cursors.len()];
+        self.normalize_secondary_pairs();
+        self.mark_text_mutated();
+    }
+
+    fn finish_edit_after_deletions(
+        &mut self,
+        old_primary: usize,
+        old_secondary: Vec<usize>,
+        deletions: &[(usize, usize)],
+    ) {
+        let primary = map_cursor_after_deletions(old_primary, deletions);
+        let secondary = old_secondary
+            .into_iter()
+            .map(|pos| map_cursor_after_deletions(pos, deletions))
+            .collect();
+        self.finish_multi_cursor_edit(primary, secondary);
+    }
+
+    fn finish_edit_after_insertions(
+        &mut self,
+        old_primary: usize,
+        old_secondary: Vec<usize>,
+        insertion_points: &[usize],
+    ) {
+        let primary = map_cursor_after_insertions(old_primary, insertion_points);
+        let secondary = old_secondary
+            .into_iter()
+            .map(|pos| map_cursor_after_insertions(pos, insertion_points))
+            .collect();
+        self.finish_multi_cursor_edit(primary, secondary);
+    }
+
+    fn mark_text_mutated(&mut self) {
+        self.dirty = true;
+        self.text_revision = self.text_revision.saturating_add(1);
     }
 
     pub fn line_col(&self) -> (usize, usize) {

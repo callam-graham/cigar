@@ -41,6 +41,6 @@ fn mark_dired_path(app: &mut App, target: &Path) {
     app.handle_key(key(KeyCode::Char(' '), KeyModifiers::NONE));
 }
 
+mod agenda;
 mod core;
 mod dired;
-mod agenda;

@@ -175,9 +175,7 @@ impl App {
             }
         }
         let is_terminal = self.editor.current().is_terminal_mode();
-        if !is_terminal
-            && let Some(action) = self.classify_universal_editor_action(key)
-        {
+        if !is_terminal && let Some(action) = self.classify_universal_editor_action(key) {
             self.execute_editor_action(action);
             return;
         }
@@ -455,9 +453,7 @@ impl App {
             return;
         };
         match session.send_paste(&clip) {
-            Ok(()) => {
-                self.status = format!("Pasted {} chars into terminal", clip.chars().count())
-            }
+            Ok(()) => self.status = format!("Pasted {} chars into terminal", clip.chars().count()),
             Err(err) => self.status = format!("Terminal paste failed: {err}"),
         }
     }
@@ -633,50 +629,37 @@ impl App {
                     }
                 } else if matches!(mode, MinibufferMode::DiredFilter) {
                     self.update_dired_filter_preview();
-                } else if self.minibuffer_has_completions() {
-                    self.refresh_candidates(mode);
-                    self.apply_minibuffer_preview(mode);
+                } else if Self::mode_has_completions(mode) {
+                    self.refresh_minibuffer_state(mode);
                 }
             }
             MinibufferAction::MoveUp => {
                 self.minibuffer.selected = self.minibuffer.selected.saturating_sub(1);
-                self.apply_minibuffer_preview(mode);
+                if Self::mode_uses_preview(mode) {
+                    self.apply_minibuffer_preview(mode);
+                }
             }
             MinibufferAction::MoveDown => {
-                if matches!(mode, MinibufferMode::FindFile) {
-                    let total = self.find_file_virtual_count();
-                    if self.minibuffer.selected + 1 < total {
-                        self.minibuffer.selected += 1;
-                    }
-                } else if self.minibuffer.selected + 1 < self.minibuffer.candidates.len() {
-                    self.minibuffer.selected += 1;
+                self.move_minibuffer_selection_down(mode);
+                if Self::mode_uses_preview(mode) {
+                    self.apply_minibuffer_preview(mode);
                 }
-                self.apply_minibuffer_preview(mode);
             }
             MinibufferAction::TabComplete => {
-                let next = if matches!(mode, MinibufferMode::FindFile) {
-                    self.minibuffer
-                        .selected
-                        .checked_sub(1)
-                        .and_then(|idx| self.minibuffer.candidates.get(idx))
-                        .map(|c| c.label.clone())
-                } else {
-                    self.minibuffer
-                        .candidates
-                        .get(self.minibuffer.selected)
-                        .map(|c| c.label.clone())
-                };
+                let next = self.selected_minibuffer_completion_text(mode);
                 if let Some(next) = next {
                     self.minibuffer.input = next;
                     self.refresh_candidates(mode);
-                    if matches!(mode, MinibufferMode::FindFile) {
+                    if Self::mode_uses_virtual_selection(mode) {
                         self.minibuffer.selected = if self.minibuffer.candidates.is_empty() {
                             0
                         } else {
                             1
                         };
                     }
-                    self.apply_minibuffer_preview(mode);
+                    if Self::mode_uses_preview(mode) {
+                        self.apply_minibuffer_preview(mode);
+                    }
                 }
             }
             MinibufferAction::ToggleBufferCloseTag => {
@@ -692,104 +675,7 @@ impl App {
     }
 
     fn handle_minibuffer_char(&mut self, mode: MinibufferMode, ch: char) {
-        if matches!(mode, MinibufferMode::ConfirmCreateFile) {
-            match ch.to_ascii_lowercase() {
-                'y' => self.resolve_create_file_confirmation(true),
-                'n' => self.resolve_create_file_confirmation(false),
-                _ => self.status = "Type y or n".to_string(),
-            }
-            return;
-        }
-        if matches!(mode, MinibufferMode::ConfirmCreateAgenda) {
-            match ch.to_ascii_lowercase() {
-                'y' => self.resolve_create_agenda_confirmation(true),
-                'n' => self.resolve_create_agenda_confirmation(false),
-                _ => self.status = "Type y or n".to_string(),
-            }
-            return;
-        }
-        if matches!(mode, MinibufferMode::ConfirmCreateNote) {
-            match ch.to_ascii_lowercase() {
-                'y' => self.resolve_create_note_confirmation(true),
-                'n' => self.resolve_create_note_confirmation(false),
-                _ => self.status = "Type y or n".to_string(),
-            }
-            return;
-        }
-        if matches!(mode, MinibufferMode::ConfirmQuitSave) {
-            match ch.to_ascii_lowercase() {
-                'y' => self.resolve_quit_save_confirmation('y'),
-                'n' => self.resolve_quit_save_confirmation('n'),
-                'a' => self.resolve_quit_save_confirmation('a'),
-                'c' => self.resolve_quit_save_confirmation('c'),
-                _ => self.status = "Type y, n, a, or c".to_string(),
-            }
-            return;
-        }
-        if matches!(mode, MinibufferMode::ConfirmQuitTerminal) {
-            match ch.to_ascii_lowercase() {
-                'y' => self.resolve_quit_terminal_confirmation(true),
-                'c' => self.resolve_quit_terminal_confirmation(false),
-                _ => self.status = "Type y or c".to_string(),
-            }
-            return;
-        }
-        if matches!(mode, MinibufferMode::ConfirmKillBufferSave) {
-            match ch.to_ascii_lowercase() {
-                'y' => self.resolve_kill_buffer_confirmation('y'),
-                'n' => self.resolve_kill_buffer_confirmation('n'),
-                'c' => self.resolve_kill_buffer_confirmation('c'),
-                _ => self.status = "Type y, n, or c".to_string(),
-            }
-            return;
-        }
-        if matches!(mode, MinibufferMode::ConfirmKillTerminal) {
-            match ch.to_ascii_lowercase() {
-                'y' => self.resolve_kill_terminal_confirmation('y'),
-                'n' => self.resolve_kill_terminal_confirmation('n'),
-                'c' => self.resolve_kill_terminal_confirmation('c'),
-                _ => self.status = "Type y, n, or c".to_string(),
-            }
-            return;
-        }
-        if matches!(mode, MinibufferMode::ConfirmForceCloseBuffers) {
-            match ch.to_ascii_lowercase() {
-                'y' => self.resolve_force_close_confirmation(true),
-                'n' => self.resolve_force_close_confirmation(false),
-                _ => self.status = "Type y or n".to_string(),
-            }
-            return;
-        }
-        if matches!(mode, MinibufferMode::ConfirmDiredArchive) {
-            match ch.to_ascii_lowercase() {
-                'y' => self.resolve_dired_archive_confirmation(true),
-                'n' => self.resolve_dired_archive_confirmation(false),
-                _ => self.status = "Type y or n".to_string(),
-            }
-            return;
-        }
-        if matches!(mode, MinibufferMode::ConfirmDiredExtract) {
-            match ch.to_ascii_lowercase() {
-                'y' => self.resolve_dired_extract_confirmation(true),
-                'n' => self.resolve_dired_extract_confirmation(false),
-                _ => self.status = "Type y or n".to_string(),
-            }
-            return;
-        }
-        if matches!(mode, MinibufferMode::ConfirmDiredDelete) {
-            match ch.to_ascii_lowercase() {
-                'y' => self.resolve_dired_delete_confirmation(true),
-                'n' => self.resolve_dired_delete_confirmation(false),
-                _ => self.status = "Type y or n".to_string(),
-            }
-            return;
-        }
-        if matches!(mode, MinibufferMode::QueryReplaceConfirm) {
-            match ch.to_ascii_lowercase() {
-                'y' => self.resolve_query_replace_confirm(true),
-                'n' => self.resolve_query_replace_confirm(false),
-                _ => self.status = "Type y or n".to_string(),
-            }
+        if self.handle_confirmation_input(mode, ch) {
             return;
         }
         if matches!(mode, MinibufferMode::MoveToCharForward) {
@@ -819,9 +705,8 @@ impl App {
             }
         } else if matches!(mode, MinibufferMode::DiredFilter) {
             self.update_dired_filter_preview();
-        } else if self.minibuffer_has_completions() {
-            self.refresh_candidates(mode);
-            self.apply_minibuffer_preview(mode);
+        } else if Self::mode_has_completions(mode) {
+            self.refresh_minibuffer_state(mode);
         }
     }
 

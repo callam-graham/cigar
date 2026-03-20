@@ -6,13 +6,12 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::calendar::{CalendarEventStore, Monthly};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph};
 use time::Date;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 use crate::app::dired::{self, DiredStyleKey};
 use crate::app::{App, Focus, LineNumberMode, MinibufferMode, SplitOrientation};
 use crate::editor::{AgendaRow, Buffer, DiredEntry, MajorMode};
-
-const TAB_WIDTH: usize = 4;
+use crate::text_metrics::char_col_to_screen_col;
 const EDITOR_HORIZONTAL_PADDING: u16 = 1;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -802,7 +801,11 @@ fn draw_calendar_panel(frame: &mut Frame, app: &App, area: Rect, selected: Date,
 
     let sections = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(1), Constraint::Length(2)])
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(2),
+        ])
         .split(area);
     let title = Paragraph::new(format!(
         "Selected {}",
@@ -1130,35 +1133,12 @@ fn status_left_text(
     status
 }
 
-fn char_col_to_screen_col(buffer: &Buffer, line: usize, char_col: usize) -> usize {
-    let line = line.min(buffer.line_count().saturating_sub(1));
-    let start = buffer.text.line_to_char(line);
-    let end = buffer.text.line_to_char(line + 1);
-    let mut out = 0usize;
-    let stop = (start + char_col).min(end);
-    for idx in start..stop {
-        let ch = buffer.text.char(idx);
-        if ch == '\n' || ch == '\r' {
-            break;
-        }
-        out += display_width(ch, out);
-    }
-    out
-}
-
-fn display_width(ch: char, current_col: usize) -> usize {
-    if ch == '\t' {
-        let step = TAB_WIDTH - (current_col % TAB_WIDTH);
-        return step.max(1);
-    }
-    UnicodeWidthChar::width(ch).unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{agenda_text, char_col_to_screen_col, dired_text, status_left_text};
+    use super::{agenda_text, dired_text, status_left_text};
     use crate::app::App;
     use crate::editor::{AgendaPriority, AgendaRow, AgendaTask, Buffer, DiredEntry};
+    use crate::text_metrics::char_col_to_screen_col;
     use ropey::Rope;
     use std::path::PathBuf;
 

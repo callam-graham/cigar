@@ -229,9 +229,7 @@ fn matches_semantic_node(kind_name: &str, kind: SemanticRegionKind) -> bool {
                 || kind_name == "parameters"
         }
         SemanticRegionKind::Class => {
-            kind_name.contains("class")
-                || kind_name == "struct_item"
-                || kind_name == "impl_item"
+            kind_name.contains("class") || kind_name == "struct_item" || kind_name == "impl_item"
         }
     }
 }

@@ -5,7 +5,9 @@ use anyhow::{Result, anyhow};
 use time::{Date, Duration, Month, OffsetDateTime};
 
 use super::*;
-use crate::editor::{AgendaLink, AgendaPriority, AgendaRow, AgendaState, AgendaTask, Buffer, MajorMode};
+use crate::editor::{
+    AgendaLink, AgendaPriority, AgendaRow, AgendaState, AgendaTask, Buffer, MajorMode,
+};
 
 const AGENDA_FILE_NAME: &str = "agenda.md";
 
@@ -275,9 +277,7 @@ fn split_agenda_fields(input: &str) -> Vec<String> {
     let mut current = String::new();
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == ' '
-            && chars.peek() == Some(&'|')
-        {
+        if ch == ' ' && chars.peek() == Some(&'|') {
             let mut clone = chars.clone();
             clone.next();
             if clone.peek() == Some(&' ') {
@@ -381,10 +381,7 @@ pub(super) fn note_filename_with_title(title: Option<&str>) -> String {
 }
 
 pub(super) fn new_note_template(title: Option<&str>, created_at: &str) -> String {
-    let mut lines = vec![
-        "---".to_string(),
-        format!("created: {created_at}"),
-    ];
+    let mut lines = vec!["---".to_string(), format!("created: {created_at}")];
     if let Some(title) = title.map(str::trim).filter(|title| !title.is_empty()) {
         lines.push(format!("title: {title}"));
     }
@@ -465,7 +462,9 @@ fn filtered_agenda_tasks(mut tasks: Vec<AgendaTask>) -> Vec<AgendaTask> {
                 (None, Some(_)) => std::cmp::Ordering::Greater,
                 (None, None) => std::cmp::Ordering::Equal,
             })
-            .then_with(|| agenda_priority_sort_key(a.priority).cmp(&agenda_priority_sort_key(b.priority)))
+            .then_with(|| {
+                agenda_priority_sort_key(a.priority).cmp(&agenda_priority_sort_key(b.priority))
+            })
             .then_with(|| a.description.cmp(&b.description))
     });
     tasks
@@ -651,7 +650,11 @@ impl App {
         }
     }
 
-    fn open_agenda_summary(&mut self, selected_source_line: Option<usize>, focus_editor: bool) -> Result<()> {
+    fn open_agenda_summary(
+        &mut self,
+        selected_source_line: Option<usize>,
+        focus_editor: bool,
+    ) -> Result<()> {
         let path = agenda_file_path().ok_or_else(|| anyhow!("Home directory is not available"))?;
         let text = self.read_agenda_text(&path)?;
         let rows = agenda_rows(filtered_agenda_tasks(parse_agenda_tasks(&text)));
@@ -660,8 +663,12 @@ impl App {
             existing
         } else {
             let id = self.editor.alloc_id();
-            self.editor
-                .add_buffer(Buffer::agenda(id, path.clone(), rows.clone(), display_text.clone()))
+            self.editor.add_buffer(Buffer::agenda(
+                id,
+                path.clone(),
+                rows.clone(),
+                display_text.clone(),
+            ))
         };
 
         let selected_row = selected_source_line
@@ -670,7 +677,10 @@ impl App {
                     |row| matches!(row, AgendaRow::Task(task) if task.source_line == source_line),
                 )
             })
-            .or_else(|| rows.iter().position(|row| matches!(row, AgendaRow::Task(_))))
+            .or_else(|| {
+                rows.iter()
+                    .position(|row| matches!(row, AgendaRow::Task(_)))
+            })
             .unwrap_or(0);
         let buffer = &mut self.editor.buffers[idx];
         buffer.name = "*agenda*".to_string();
@@ -767,7 +777,8 @@ impl App {
         };
         let mut updated = task.clone();
         updated.done = !updated.done;
-        let Ok(next_text) = replace_line(&text, task.source_line, &serialize_agenda_task(&updated)) else {
+        let Ok(next_text) = replace_line(&text, task.source_line, &serialize_agenda_task(&updated))
+        else {
             self.status = "Failed to update agenda task".to_string();
             return;
         };
@@ -777,11 +788,9 @@ impl App {
         }
         let row_idx = self.editor.current().line_col().0;
         if let MajorMode::Agenda(state) = &mut self.editor.current_mut().major_mode {
-            if let Some(AgendaRow::Task(current)) = state
-                .rows
-                .iter_mut()
-                .find(|row| matches!(row, AgendaRow::Task(item) if item.source_line == task.source_line))
-            {
+            if let Some(AgendaRow::Task(current)) = state.rows.iter_mut().find(
+                |row| matches!(row, AgendaRow::Task(item) if item.source_line == task.source_line),
+            ) {
                 *current = updated.clone();
             }
             let display_text = agenda_summary_text(&state.rows);
@@ -907,18 +916,24 @@ impl App {
                     self.focus = Focus::Editor;
                     return;
                 };
-                let Some(path) = self.current_agenda_state().map(|state| state.agenda_path.clone()) else {
+                let Some(path) = self
+                    .current_agenda_state()
+                    .map(|state| state.agenda_path.clone())
+                else {
                     self.status = "No agenda task selected".to_string();
                     self.focus = Focus::Editor;
                     return;
                 };
-        let Ok(text) = self.read_agenda_text(&path) else {
-            self.status = format!("Failed to read {}", path.display());
-            self.focus = Focus::Editor;
-            return;
+                let Ok(text) = self.read_agenda_text(&path) else {
+                    self.status = format!("Failed to read {}", path.display());
+                    self.focus = Focus::Editor;
+                    return;
                 };
                 let mut tasks = parse_agenda_tasks(&text);
-                let Some(task) = tasks.iter_mut().find(|task| task.source_line == edit.source_line) else {
+                let Some(task) = tasks
+                    .iter_mut()
+                    .find(|task| task.source_line == edit.source_line)
+                else {
                     self.status = "Agenda task no longer exists".to_string();
                     self.focus = Focus::Editor;
                     return;
@@ -1144,7 +1159,10 @@ impl App {
             self.status = "No agenda edit in progress".to_string();
             return;
         };
-        let Some(path) = self.current_agenda_state().map(|state| state.agenda_path.clone()) else {
+        let Some(path) = self
+            .current_agenda_state()
+            .map(|state| state.agenda_path.clone())
+        else {
             self.status = "No agenda task selected".to_string();
             return;
         };
@@ -1153,7 +1171,10 @@ impl App {
             return;
         };
         let mut tasks = parse_agenda_tasks(&text);
-        let Some(task) = tasks.iter_mut().find(|task| task.source_line == edit.source_line) else {
+        let Some(task) = tasks
+            .iter_mut()
+            .find(|task| task.source_line == edit.source_line)
+        else {
             self.status = "Agenda task no longer exists".to_string();
             return;
         };
@@ -1276,7 +1297,12 @@ mod tests {
         let tasks = vec![
             task("z later", None, "Work", AgendaPriority::Neutral),
             task("a urgent", Some("2026-03-20"), "Work", AgendaPriority::High),
-            task("b neutral", Some("2026-03-20"), "Work", AgendaPriority::Neutral),
+            task(
+                "b neutral",
+                Some("2026-03-20"),
+                "Work",
+                AgendaPriority::Neutral,
+            ),
             task("c home", Some("2026-03-19"), "Home", AgendaPriority::Low),
         ];
         let tasks = filtered_agenda_tasks(tasks);

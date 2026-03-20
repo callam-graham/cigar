@@ -5,6 +5,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::time::{Duration, Instant};
 
+use crate::editor::{Buffer, EditorState, MajorMode};
+use crate::lsp::{CompletionItemData, DiagnosticItem, LspManager};
+use crate::syntax::SyntaxEngine;
+use crate::text_metrics::char_col_to_screen_col;
+use crate::theme::{THEMES, Theme, default_theme, find_theme};
 use anyhow::Result;
 use crossterm::event::{
     self, Event, KeyEvent, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
@@ -19,35 +24,31 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use regex::RegexBuilder;
 use ropey::Rope;
-use unicode_width::UnicodeWidthChar;
 
-use crate::editor::{Buffer, EditorState, MajorMode};
-use crate::lsp::{CompletionItemData, DiagnosticItem, LspManager};
-use crate::syntax::SyntaxEngine;
-use crate::theme::{THEMES, Theme, default_theme, find_theme};
-
-pub(crate) mod dired;
 pub(crate) mod agenda;
+mod commands;
+pub(crate) mod dired;
 mod editor_input;
 mod helpers;
+mod minibuffer;
 mod panes;
 mod terminal;
 
 use self::agenda::{
     CalendarPopupState, PendingAgendaAction, PendingAgendaCapture, PendingAgendaEdit,
 };
+use self::commands::run as run_command;
 use self::dired::{FileSystem, PendingInput, RealFileSystem};
 use self::helpers::{
-    char_col_to_utf16_col, command_candidates, detect_git_branch, fuzzy_match_score,
-    generate_hints, language_id_for_path, line_utf16_col_to_char, normalize_path,
-    utf16_col_to_char_col,
+    char_col_to_utf16_col, detect_git_branch, generate_hints, language_id_for_path,
+    line_utf16_col_to_char, normalize_path, utf16_col_to_char_col,
 };
+use self::minibuffer::MinibufferController;
 use self::panes::PaneState;
-use self::terminal::{
-    TerminalCommand, TerminalSession, TerminalView, terminal_launch_info,
-    terminal_exited_state,
-};
 pub use self::panes::SplitOrientation;
+use self::terminal::{
+    TerminalCommand, TerminalSession, TerminalView, terminal_exited_state, terminal_launch_info,
+};
 
 const POLL_MS: u64 = 16;
 const MAX_CANDIDATES: usize = 200;
@@ -165,209 +166,6 @@ pub struct CommandSpec {
     pub name: &'static str,
     pub annotation: &'static str,
 }
-
-const COMMANDS: &[CommandSpec] = &[
-    CommandSpec {
-        id: CommandId::ExecuteExtendedCommand,
-        name: "execute-extended-command",
-        annotation: "F4 dispatcher",
-    },
-    CommandSpec {
-        id: CommandId::Dired,
-        name: "dired",
-        annotation: "Open directory browser in current directory",
-    },
-    CommandSpec {
-        id: CommandId::Agenda,
-        name: "agenda",
-        annotation: "Open markdown agenda summary",
-    },
-    CommandSpec {
-        id: CommandId::AgendaCapture,
-        name: "agenda-capture",
-        annotation: "Capture a task into ~/Notes/agenda.md",
-    },
-    CommandSpec {
-        id: CommandId::NewNote,
-        name: "new-note",
-        annotation: "Create and open a timestamped markdown note in ~/Notes",
-    },
-    CommandSpec {
-        id: CommandId::ConsultBuffer,
-        name: "consult-buffer",
-        annotation: "Switch buffers",
-    },
-    CommandSpec {
-        id: CommandId::ConsultBufferClose,
-        name: "consult-buffer-close",
-        annotation: "Tag and close open buffers",
-    },
-    CommandSpec {
-        id: CommandId::ConsultGotoLine,
-        name: "consult-goto-line",
-        annotation: "Jump to line",
-    },
-    CommandSpec {
-        id: CommandId::ConsultMark,
-        name: "consult-mark",
-        annotation: "Jump to mark ring",
-    },
-    CommandSpec {
-        id: CommandId::ConsultFind,
-        name: "consult-find",
-        annotation: "Project file picker",
-    },
-    CommandSpec {
-        id: CommandId::ConsultRipgrep,
-        name: "consult-ripgrep",
-        annotation: "Project text search",
-    },
-    CommandSpec {
-        id: CommandId::SetTheme,
-        name: "set-theme",
-        annotation: "Switch UI/syntax theme",
-    },
-    CommandSpec {
-        id: CommandId::JumpWord,
-        name: "jump-word",
-        annotation: "Avy-style visible word jump",
-    },
-    CommandSpec {
-        id: CommandId::JumpLine,
-        name: "jump-line",
-        annotation: "Avy-style visible line jump",
-    },
-    CommandSpec {
-        id: CommandId::MultiCursorRegex,
-        name: "multi-cursor-regex",
-        annotation: "Add cursors on regex matches in selection",
-    },
-    CommandSpec {
-        id: CommandId::MultiCursorLines,
-        name: "multi-cursor-lines",
-        annotation: "Add cursors on each selected line",
-    },
-    CommandSpec {
-        id: CommandId::MoveToCharForward,
-        name: "move-to-char-forward",
-        annotation: "Prompt for character and jump forward",
-    },
-    CommandSpec {
-        id: CommandId::MoveToCharBackward,
-        name: "move-to-char-backward",
-        annotation: "Prompt for character and jump backward",
-    },
-    CommandSpec {
-        id: CommandId::GotoLine,
-        name: "goto-line",
-        annotation: "Prompt for line number and jump",
-    },
-    CommandSpec {
-        id: CommandId::FindFile,
-        name: "find-file",
-        annotation: "Open file path",
-    },
-    CommandSpec {
-        id: CommandId::OpenFile,
-        name: "open-file",
-        annotation: "Alias for find-file",
-    },
-    CommandSpec {
-        id: CommandId::SaveBuffer,
-        name: "save-buffer",
-        annotation: "Write current buffer",
-    },
-    CommandSpec {
-        id: CommandId::Terminal,
-        name: "terminal",
-        annotation: "Open an interactive shell in a terminal buffer",
-    },
-    CommandSpec {
-        id: CommandId::LspHealth,
-        name: "lsp-health",
-        annotation: "Check Rust/Python LSP server availability",
-    },
-    CommandSpec {
-        id: CommandId::LspStart,
-        name: "lsp-start",
-        annotation: "Start LSP server",
-    },
-    CommandSpec {
-        id: CommandId::LspStop,
-        name: "lsp-stop",
-        annotation: "Stop LSP server",
-    },
-    CommandSpec {
-        id: CommandId::LspStatus,
-        name: "lsp-status",
-        annotation: "Show LSP state",
-    },
-    CommandSpec {
-        id: CommandId::LspDefinition,
-        name: "lsp-definition",
-        annotation: "Go to symbol definition",
-    },
-    CommandSpec {
-        id: CommandId::LspHover,
-        name: "lsp-hover",
-        annotation: "Show hover docs at cursor",
-    },
-    CommandSpec {
-        id: CommandId::LspComplete,
-        name: "lsp-complete",
-        annotation: "Show LSP completion candidates",
-    },
-    CommandSpec {
-        id: CommandId::LspDiagnostics,
-        name: "lsp-diagnostics",
-        annotation: "Toggle diagnostics panel",
-    },
-    CommandSpec {
-        id: CommandId::LspDiagnosticNext,
-        name: "lsp-diagnostic-next",
-        annotation: "Jump to next diagnostic",
-    },
-    CommandSpec {
-        id: CommandId::LspDiagnosticPrev,
-        name: "lsp-diagnostic-prev",
-        annotation: "Jump to previous diagnostic",
-    },
-    CommandSpec {
-        id: CommandId::ExpandRegion,
-        name: "expand-region",
-        annotation: "Expand selection semantically",
-    },
-    CommandSpec {
-        id: CommandId::ExpandRegionFunction,
-        name: "expand-region-function",
-        annotation: "Expand selection to the current function",
-    },
-    CommandSpec {
-        id: CommandId::ExpandRegionArgument,
-        name: "expand-region-argument",
-        annotation: "Expand selection to the current argument",
-    },
-    CommandSpec {
-        id: CommandId::ExpandRegionClass,
-        name: "expand-region-class",
-        annotation: "Expand selection to the current class",
-    },
-    CommandSpec {
-        id: CommandId::QueryReplace,
-        name: "query-replace",
-        annotation: "Preview and confirm text replacements in the current buffer",
-    },
-    CommandSpec {
-        id: CommandId::ShowKeybinds,
-        name: "show-keybinds",
-        annotation: "Show current-buffer keybindings popup",
-    },
-    CommandSpec {
-        id: CommandId::Quit,
-        name: "quit",
-        annotation: "Exit editor",
-    },
-];
 
 #[derive(Clone, Debug)]
 pub enum CandidateAction {
@@ -913,24 +711,7 @@ impl App {
     }
 
     pub fn minibuffer_has_completions(&self) -> bool {
-        matches!(
-            self.focus,
-            Focus::Minibuffer(
-                MinibufferMode::Command
-                    | MinibufferMode::BufferPicker
-                    | MinibufferMode::BufferClosePicker
-                    | MinibufferMode::GotoLine
-                    | MinibufferMode::MarkPicker
-                    | MinibufferMode::ThemePicker
-                    | MinibufferMode::FindFile
-                    | MinibufferMode::Ripgrep
-                    | MinibufferMode::LspCompletion
-                    | MinibufferMode::DiredFilter
-                    | MinibufferMode::AgendaCaptureCategory
-                    | MinibufferMode::AgendaCapturePriority
-                    | MinibufferMode::AgendaEditCategory
-            )
-        )
+        matches!(self.focus, Focus::Minibuffer(mode) if Self::mode_has_completions(mode))
     }
 
     pub fn is_macro_recording(&self) -> bool {
@@ -939,6 +720,100 @@ impl App {
 
     pub fn line_number_mode(&self) -> LineNumberMode {
         self.line_number_mode
+    }
+
+    fn mode_has_completions(mode: MinibufferMode) -> bool {
+        matches!(
+            mode,
+            MinibufferMode::Command
+                | MinibufferMode::BufferPicker
+                | MinibufferMode::BufferClosePicker
+                | MinibufferMode::GotoLine
+                | MinibufferMode::MarkPicker
+                | MinibufferMode::ThemePicker
+                | MinibufferMode::FindFile
+                | MinibufferMode::Ripgrep
+                | MinibufferMode::LspCompletion
+                | MinibufferMode::DiredFilter
+                | MinibufferMode::AgendaCaptureCategory
+                | MinibufferMode::AgendaCapturePriority
+                | MinibufferMode::AgendaEditCategory
+        )
+    }
+
+    fn mode_uses_preview(mode: MinibufferMode) -> bool {
+        matches!(
+            mode,
+            MinibufferMode::BufferPicker
+                | MinibufferMode::BufferClosePicker
+                | MinibufferMode::GotoLine
+                | MinibufferMode::MarkPicker
+                | MinibufferMode::ThemePicker
+                | MinibufferMode::FindFile
+        )
+    }
+
+    fn mode_uses_virtual_selection(mode: MinibufferMode) -> bool {
+        matches!(mode, MinibufferMode::FindFile)
+    }
+
+    fn refresh_minibuffer_state(&mut self, mode: MinibufferMode) {
+        self.refresh_candidates(mode);
+        if Self::mode_uses_preview(mode) {
+            self.apply_minibuffer_preview(mode);
+        }
+    }
+
+    fn clamp_minibuffer_selection(&mut self, mode: MinibufferMode) {
+        if Self::mode_uses_virtual_selection(mode) {
+            let max_idx = self.minibuffer.candidates.len();
+            self.minibuffer.selected = self.minibuffer.selected.min(max_idx);
+        } else {
+            self.minibuffer.selected = self
+                .minibuffer
+                .selected
+                .min(self.minibuffer.candidates.len().saturating_sub(1));
+        }
+    }
+
+    fn selected_minibuffer_candidate_action(
+        &self,
+        mode: MinibufferMode,
+    ) -> Option<CandidateAction> {
+        if Self::mode_uses_virtual_selection(mode) {
+            self.find_file_selected_candidate_action()
+        } else {
+            self.minibuffer
+                .candidates
+                .get(self.minibuffer.selected)
+                .map(|candidate| candidate.action.clone())
+        }
+    }
+
+    fn selected_minibuffer_completion_text(&self, mode: MinibufferMode) -> Option<String> {
+        if Self::mode_uses_virtual_selection(mode) {
+            self.minibuffer
+                .selected
+                .checked_sub(1)
+                .and_then(|idx| self.minibuffer.candidates.get(idx))
+                .map(|candidate| candidate.label.clone())
+        } else {
+            self.minibuffer
+                .candidates
+                .get(self.minibuffer.selected)
+                .map(|candidate| candidate.label.clone())
+        }
+    }
+
+    fn move_minibuffer_selection_down(&mut self, mode: MinibufferMode) {
+        let upper_bound = if Self::mode_uses_virtual_selection(mode) {
+            self.find_file_virtual_count()
+        } else {
+            self.minibuffer.candidates.len()
+        };
+        if self.minibuffer.selected + 1 < upper_bound {
+            self.minibuffer.selected += 1;
+        }
     }
 
     #[cfg(test)]
@@ -973,7 +848,7 @@ impl App {
         let screen_col = if is_terminal {
             cursor_col
         } else {
-            screen_col_for_buffer(self.editor.current(), cursor_line, cursor_col)
+            char_col_to_screen_col(self.editor.current(), cursor_line, cursor_col)
         };
         let left = self.active_viewport_left();
         let cols = self.active_viewport_cols().max(1);
@@ -1043,88 +918,14 @@ impl App {
     }
 
     fn apply_minibuffer_preview(&mut self, mode: MinibufferMode) {
-        match mode {
-            MinibufferMode::BufferPicker => {
-                if let Some(Candidate {
-                    action: CandidateAction::Buffer(idx),
-                    ..
-                }) = self.minibuffer.candidates.get(self.minibuffer.selected)
-                    && *idx < self.editor.buffers.len()
-                {
-                    self.switch_current_buffer(*idx, false);
-                    self.center_cursor_in_view();
-                }
-            }
-            MinibufferMode::BufferClosePicker => {
-                if let Some(Candidate {
-                    action: CandidateAction::Buffer(idx),
-                    ..
-                }) = self.minibuffer.candidates.get(self.minibuffer.selected)
-                    && *idx < self.editor.buffers.len()
-                {
-                    self.switch_current_buffer(*idx, false);
-                    self.center_cursor_in_view();
-                }
-            }
-            MinibufferMode::GotoLine => {
-                if let Some(Candidate {
-                    action: CandidateAction::GotoLine(line),
-                    ..
-                }) = self.minibuffer.candidates.get(self.minibuffer.selected)
-                {
-                    self.editor.current_mut().set_cursor_line_col(*line, 0);
-                    self.center_cursor_in_view();
-                }
-            }
-            MinibufferMode::MarkPicker => {
-                if let Some(Candidate {
-                    action: CandidateAction::Mark(pos),
-                    ..
-                }) = self.minibuffer.candidates.get(self.minibuffer.selected)
-                {
-                    self.editor.current_mut().cursor = *pos;
-                    self.center_cursor_in_view();
-                }
-            }
-            MinibufferMode::ThemePicker => {
-                let theme_name = self
-                    .minibuffer
-                    .candidates
-                    .get(self.minibuffer.selected)
-                    .and_then(|c| match &c.action {
-                        CandidateAction::Theme(name) => Some(name.clone()),
-                        _ => None,
-                    });
-                if let Some(theme_name) = theme_name {
-                    self.apply_theme(&theme_name, false);
-                }
-            }
-            MinibufferMode::FindFile => {
-                let path = self
-                    .find_file_selected_candidate_action()
-                    .and_then(|action| {
-                        if let CandidateAction::File(path) = action {
-                            Some(path)
-                        } else {
-                            None
-                        }
-                    });
-                if let Some(path) = path {
-                    let _ = self.preview_find_path(path);
-                    self.center_cursor_in_view();
-                } else {
-                    self.drop_find_preview_buffer();
-                }
-            }
-            _ => {}
-        }
+        MinibufferController::apply_preview(self, mode);
     }
 
     fn open_command_prompt(&mut self, prompt: String) {
         self.focus = Focus::Minibuffer(MinibufferMode::Command);
         self.minibuffer.prompt = prompt;
         self.minibuffer.input.clear();
-        self.refresh_candidates(MinibufferMode::Command);
+        self.refresh_minibuffer_state(MinibufferMode::Command);
     }
 
     fn open_buffer_picker(&mut self) {
@@ -1151,8 +952,7 @@ impl App {
         self.focus = Focus::Minibuffer(MinibufferMode::BufferClosePicker);
         self.minibuffer.prompt = "consult-buffer-close ".to_string();
         self.minibuffer.input.clear();
-        self.refresh_candidates(MinibufferMode::BufferClosePicker);
-        self.apply_minibuffer_preview(MinibufferMode::BufferClosePicker);
+        self.refresh_minibuffer_state(MinibufferMode::BufferClosePicker);
     }
 
     fn open_mark_picker(&mut self) {
@@ -1160,8 +960,7 @@ impl App {
         self.focus = Focus::Minibuffer(MinibufferMode::MarkPicker);
         self.minibuffer.prompt = "consult-mark ".to_string();
         self.minibuffer.input.clear();
-        self.refresh_candidates(MinibufferMode::MarkPicker);
-        self.apply_minibuffer_preview(MinibufferMode::MarkPicker);
+        self.refresh_minibuffer_state(MinibufferMode::MarkPicker);
     }
 
     fn open_goto_line_prompt(&mut self) {
@@ -1169,8 +968,7 @@ impl App {
         self.focus = Focus::Minibuffer(MinibufferMode::GotoLine);
         self.minibuffer.prompt = "consult-line ".to_string();
         self.minibuffer.input.clear();
-        self.refresh_candidates(MinibufferMode::GotoLine);
-        self.apply_minibuffer_preview(MinibufferMode::GotoLine);
+        self.refresh_minibuffer_state(MinibufferMode::GotoLine);
     }
 
     fn open_find_file_picker(&mut self) {
@@ -1195,15 +993,14 @@ impl App {
         self.focus = Focus::Minibuffer(MinibufferMode::ThemePicker);
         self.minibuffer.prompt = "set-theme ".to_string();
         self.minibuffer.input.clear();
-        self.refresh_candidates(MinibufferMode::ThemePicker);
-        self.apply_minibuffer_preview(MinibufferMode::ThemePicker);
+        self.refresh_minibuffer_state(MinibufferMode::ThemePicker);
     }
 
     fn open_ripgrep_picker(&mut self) {
         self.focus = Focus::Minibuffer(MinibufferMode::Ripgrep);
         self.minibuffer.prompt = "consult-ripgrep ".to_string();
         self.minibuffer.input.clear();
-        self.refresh_candidates(MinibufferMode::Ripgrep);
+        self.refresh_minibuffer_state(MinibufferMode::Ripgrep);
     }
 
     fn open_open_file_prompt(&mut self) {
@@ -1301,215 +1098,98 @@ impl App {
         self.minibuffer.selected = 0;
     }
 
-    fn accept_minibuffer(&mut self, mode: MinibufferMode) {
+    fn confirmation_prompt(mode: MinibufferMode) -> Option<&'static str> {
         match mode {
-            MinibufferMode::FindFile => {
-                let input = self.minibuffer.input.trim().to_string();
-                let action = self.find_file_selected_candidate_action();
-                if let Some(action) = action {
-                    self.execute_candidate(action);
-                    self.finish_minibuffer_preview(true);
-                } else if !input.is_empty() {
-                    self.open_create_file_confirm(input);
-                } else {
-                    self.status = "Expected file path".to_string();
-                }
+            MinibufferMode::ConfirmCreateFile
+            | MinibufferMode::ConfirmCreateAgenda
+            | MinibufferMode::ConfirmCreateNote
+            | MinibufferMode::ConfirmDiredDelete
+            | MinibufferMode::ConfirmDiredArchive
+            | MinibufferMode::ConfirmDiredExtract
+            | MinibufferMode::QueryReplaceConfirm
+            | MinibufferMode::ConfirmForceCloseBuffers => Some("Type y or n"),
+            MinibufferMode::ConfirmQuitSave => Some("Type y, n, a, or c"),
+            MinibufferMode::ConfirmQuitTerminal => Some("Type y or c"),
+            MinibufferMode::ConfirmKillBufferSave | MinibufferMode::ConfirmKillTerminal => {
+                Some("Type y, n, or c")
             }
-            MinibufferMode::Command
-            | MinibufferMode::BufferPicker
-            | MinibufferMode::GotoLine
-            | MinibufferMode::MarkPicker
-            | MinibufferMode::ThemePicker
-            | MinibufferMode::Ripgrep
-            | MinibufferMode::LspCompletion => {
-                let action = self
-                    .minibuffer
-                    .candidates
-                    .get(self.minibuffer.selected)
-                    .map(|c| c.action.clone());
-                if let Some(action) = action {
-                    self.execute_candidate(action);
-                    self.finish_minibuffer_preview(true);
-                } else {
-                    self.finish_minibuffer_preview(false);
-                    self.status = "No candidate selected".to_string();
-                    self.focus = Focus::Editor;
-                }
-            }
-            MinibufferMode::BufferClosePicker => {
-                let has_selection = self
-                    .minibuffer
-                    .candidates
-                    .get(self.minibuffer.selected)
-                    .is_some()
-                    || !self.buffer_close_tagged.is_empty();
-                if has_selection {
-                    self.close_tagged_or_selected_buffers();
-                    self.finish_minibuffer_preview(true);
-                } else {
-                    self.finish_minibuffer_preview(false);
-                    self.status = "No candidate selected".to_string();
-                    self.focus = Focus::Editor;
-                }
-            }
-            MinibufferMode::OpenFile => {
-                let input = self.minibuffer.input.trim().to_string();
-                if input.is_empty() {
-                    self.status = "Expected file path".to_string();
-                } else {
-                    let _ = self.open_path(input);
-                }
-            }
-            MinibufferMode::DiredRename => {
-                self.resolve_dired_rename_submit();
-            }
-            MinibufferMode::DiredAdd => {
-                self.resolve_dired_add_submit();
-            }
-            MinibufferMode::DiredFilter => {
-                self.resolve_dired_filter_submit();
-            }
-            MinibufferMode::ConfirmCreateAgenda => {
-                self.status = "Type y or n".to_string();
-            }
-            MinibufferMode::ConfirmCreateNote => {
-                self.status = "Type y or n".to_string();
-            }
-            MinibufferMode::ConfirmDiredDelete => {
-                self.status = "Type y or n".to_string();
-            }
-            MinibufferMode::ConfirmDiredArchive => {
-                self.status = "Type y or n".to_string();
-            }
-            MinibufferMode::ConfirmDiredExtract => {
-                self.status = "Type y or n".to_string();
-            }
-            MinibufferMode::LspStart => {
-                let cmd = self.minibuffer.input.trim().to_string();
-                match self.lsp.start(cmd, &self.root_dir) {
-                    Ok(msg) => {
-                        self.sync_all_lsp_documents();
-                        self.status = msg;
-                    }
-                    Err(err) => self.status = err,
-                }
-                self.focus = Focus::Editor;
-            }
-            MinibufferMode::RegexMultiCursor => {
-                let pattern = self.minibuffer.input.trim().to_string();
-                if pattern.is_empty() {
-                    self.status = "Expected regex pattern".to_string();
-                } else {
-                    self.apply_regex_multi_cursor(&pattern);
-                }
-                self.focus = Focus::Editor;
-            }
-            MinibufferMode::MoveToCharForward => {
-                if let Some(ch) = self.minibuffer.input.chars().next() {
-                    self.move_to_char_forward(ch);
-                } else {
-                    self.status = "Type a target character".to_string();
-                }
-                self.focus = Focus::Editor;
-            }
-            MinibufferMode::MoveToCharBackward => {
-                if let Some(ch) = self.minibuffer.input.chars().next() {
-                    self.move_to_char_backward(ch);
-                } else {
-                    self.status = "Type a target character".to_string();
-                }
-                self.focus = Focus::Editor;
-            }
-            MinibufferMode::GotoLineDirect => {
-                let input = self.minibuffer.input.trim();
-                match input.parse::<usize>() {
-                    Ok(line) if line > 0 => {
-                        let target = line.saturating_sub(1);
-                        self.push_mark_current();
-                        self.editor.current_mut().set_cursor_line_col(target, 0);
-                        self.clear_selection();
-                        self.center_cursor_in_view();
-                        self.status = format!("Moved to line {}", line);
-                    }
-                    _ => {
-                        self.status = "Expected positive line number".to_string();
-                    }
-                }
-                self.focus = Focus::Editor;
-            }
-            MinibufferMode::AgendaCaptureDescription => {
-                self.resolve_agenda_capture_description();
-            }
-            MinibufferMode::AgendaCaptureDueDate => {
-                self.resolve_agenda_capture_due_date();
-            }
-            MinibufferMode::AgendaCaptureCategory => {
-                self.resolve_agenda_capture_category();
-            }
-            MinibufferMode::AgendaCapturePriority => {
-                self.resolve_agenda_capture_priority();
-            }
-            MinibufferMode::AgendaEditDescription
-            | MinibufferMode::AgendaEditDueDate
-            | MinibufferMode::AgendaEditCategory => {
-                self.resolve_agenda_edit_submit();
-            }
-            MinibufferMode::NewNoteTitle => {
-                self.resolve_new_note_title_submit();
-            }
-            MinibufferMode::QueryReplaceSearch => {
-                let search = self.minibuffer.input.clone();
-                if search.is_empty() {
-                    self.status = "Expected search text".to_string();
-                } else {
-                    self.open_query_replace_replace_prompt(search);
-                }
-            }
-            MinibufferMode::QueryReplaceReplace => {
-                if let Some(pending) = &mut self.pending_query_replace {
-                    pending.replace = self.minibuffer.input.clone();
-                    self.open_query_replace_confirm_prompt();
-                } else {
-                    self.status = "No pending query replace".to_string();
-                    self.focus = Focus::Editor;
-                }
-            }
-            MinibufferMode::QueryReplaceConfirm => {
-                self.status = "Type y or n".to_string();
-            }
-            MinibufferMode::JumpCharTarget => {
-                if let Some(ch) = self.minibuffer.input.chars().next() {
-                    self.open_jump_hint_prompt(ch);
-                } else {
-                    self.status = "Type a target character".to_string();
-                }
-            }
-            MinibufferMode::JumpCharHint => {
-                if let Some(target) = self.filtered_jump_targets().first().cloned() {
-                    self.jump_to_target(&target);
-                } else {
-                    self.status = "No jump matches".to_string();
-                }
-            }
-            MinibufferMode::ConfirmCreateFile => {
-                self.status = "Type y or n".to_string();
-            }
-            MinibufferMode::ConfirmQuitSave => {
-                self.status = "Type y, n, a, or c".to_string();
-            }
-            MinibufferMode::ConfirmQuitTerminal => {
-                self.status = "Type y or c".to_string();
-            }
-            MinibufferMode::ConfirmKillBufferSave => {
-                self.status = "Type y, n, or c".to_string();
-            }
-            MinibufferMode::ConfirmKillTerminal => {
-                self.status = "Type y, n, or c".to_string();
-            }
-            MinibufferMode::ConfirmForceCloseBuffers => {
-                self.status = "Type y or n".to_string();
-            }
+            _ => None,
         }
+    }
+
+    fn handle_confirmation_input(&mut self, mode: MinibufferMode, ch: char) -> bool {
+        match mode {
+            MinibufferMode::ConfirmCreateFile => match ch.to_ascii_lowercase() {
+                'y' => self.resolve_create_file_confirmation(true),
+                'n' => self.resolve_create_file_confirmation(false),
+                _ => self.status = "Type y or n".to_string(),
+            },
+            MinibufferMode::ConfirmCreateAgenda => match ch.to_ascii_lowercase() {
+                'y' => self.resolve_create_agenda_confirmation(true),
+                'n' => self.resolve_create_agenda_confirmation(false),
+                _ => self.status = "Type y or n".to_string(),
+            },
+            MinibufferMode::ConfirmCreateNote => match ch.to_ascii_lowercase() {
+                'y' => self.resolve_create_note_confirmation(true),
+                'n' => self.resolve_create_note_confirmation(false),
+                _ => self.status = "Type y or n".to_string(),
+            },
+            MinibufferMode::ConfirmQuitSave => match ch.to_ascii_lowercase() {
+                'y' => self.resolve_quit_save_confirmation('y'),
+                'n' => self.resolve_quit_save_confirmation('n'),
+                'a' => self.resolve_quit_save_confirmation('a'),
+                'c' => self.resolve_quit_save_confirmation('c'),
+                _ => self.status = "Type y, n, a, or c".to_string(),
+            },
+            MinibufferMode::ConfirmQuitTerminal => match ch.to_ascii_lowercase() {
+                'y' => self.resolve_quit_terminal_confirmation(true),
+                'c' => self.resolve_quit_terminal_confirmation(false),
+                _ => self.status = "Type y or c".to_string(),
+            },
+            MinibufferMode::ConfirmKillBufferSave => match ch.to_ascii_lowercase() {
+                'y' => self.resolve_kill_buffer_confirmation('y'),
+                'n' => self.resolve_kill_buffer_confirmation('n'),
+                'c' => self.resolve_kill_buffer_confirmation('c'),
+                _ => self.status = "Type y, n, or c".to_string(),
+            },
+            MinibufferMode::ConfirmKillTerminal => match ch.to_ascii_lowercase() {
+                'y' => self.resolve_kill_terminal_confirmation('y'),
+                'n' => self.resolve_kill_terminal_confirmation('n'),
+                'c' => self.resolve_kill_terminal_confirmation('c'),
+                _ => self.status = "Type y, n, or c".to_string(),
+            },
+            MinibufferMode::ConfirmForceCloseBuffers => match ch.to_ascii_lowercase() {
+                'y' => self.resolve_force_close_confirmation(true),
+                'n' => self.resolve_force_close_confirmation(false),
+                _ => self.status = "Type y or n".to_string(),
+            },
+            MinibufferMode::ConfirmDiredArchive => match ch.to_ascii_lowercase() {
+                'y' => self.resolve_dired_archive_confirmation(true),
+                'n' => self.resolve_dired_archive_confirmation(false),
+                _ => self.status = "Type y or n".to_string(),
+            },
+            MinibufferMode::ConfirmDiredExtract => match ch.to_ascii_lowercase() {
+                'y' => self.resolve_dired_extract_confirmation(true),
+                'n' => self.resolve_dired_extract_confirmation(false),
+                _ => self.status = "Type y or n".to_string(),
+            },
+            MinibufferMode::ConfirmDiredDelete => match ch.to_ascii_lowercase() {
+                'y' => self.resolve_dired_delete_confirmation(true),
+                'n' => self.resolve_dired_delete_confirmation(false),
+                _ => self.status = "Type y or n".to_string(),
+            },
+            MinibufferMode::QueryReplaceConfirm => match ch.to_ascii_lowercase() {
+                'y' => self.resolve_query_replace_confirm(true),
+                'n' => self.resolve_query_replace_confirm(false),
+                _ => self.status = "Type y or n".to_string(),
+            },
+            _ => return false,
+        }
+        true
+    }
+
+    fn accept_minibuffer(&mut self, mode: MinibufferMode) {
+        MinibufferController::accept(self, mode);
     }
 
     fn execute_candidate(&mut self, action: CandidateAction) {
@@ -1581,247 +1261,11 @@ impl App {
     }
 
     fn run_command(&mut self, id: CommandId) {
-        match id {
-            CommandId::ExecuteExtendedCommand => self.open_command_prompt("F4 ".to_string()),
-            CommandId::Dired => {
-                let dir = self.dired_command_dir();
-                let _ = self.open_dired(dir, true);
-            }
-            CommandId::Agenda => self.open_agenda_command(),
-            CommandId::AgendaCapture => self.capture_agenda_command(),
-            CommandId::NewNote => self.new_note_command(),
-            CommandId::ConsultBuffer => self.open_buffer_picker(),
-            CommandId::ConsultBufferClose => self.open_buffer_close_picker(),
-            CommandId::ConsultGotoLine => self.open_goto_line_prompt(),
-            CommandId::ConsultMark => self.open_mark_picker(),
-            CommandId::ConsultFind => self.open_find_file_picker(),
-            CommandId::ConsultRipgrep => self.open_ripgrep_picker(),
-            CommandId::SetTheme => self.open_theme_picker(),
-            CommandId::JumpWord => self.open_jump_char_prompt(),
-            CommandId::JumpLine => self.open_jump_line_prompt(),
-            CommandId::MultiCursorRegex => self.open_regex_multi_cursor_prompt(),
-            CommandId::MultiCursorLines => {
-                self.apply_line_multi_cursor();
-                self.focus = Focus::Editor;
-            }
-            CommandId::MoveToCharForward => self.open_move_to_char_forward_prompt(),
-            CommandId::MoveToCharBackward => self.open_move_to_char_backward_prompt(),
-            CommandId::GotoLine => self.open_goto_line_number_prompt(),
-            CommandId::FindFile | CommandId::OpenFile => self.open_open_file_prompt(),
-            CommandId::SaveBuffer => {
-                let _ = self.save_current_buffer();
-                self.focus = Focus::Editor;
-            }
-            CommandId::Terminal => self.open_terminal_command(),
-            CommandId::LspHealth => {
-                self.status = self.lsp.health_check();
-                self.focus = Focus::Editor;
-            }
-            CommandId::LspStart => self.open_lsp_start_prompt(),
-            CommandId::LspStop => {
-                self.status = self.lsp.stop();
-                self.focus = Focus::Editor;
-            }
-            CommandId::LspStatus => {
-                self.status = self.lsp.status();
-                self.focus = Focus::Editor;
-            }
-            CommandId::LspDefinition => {
-                self.lsp_goto_definition();
-            }
-            CommandId::LspHover => {
-                self.lsp_hover();
-            }
-            CommandId::LspComplete => {
-                self.lsp_complete();
-            }
-            CommandId::LspDiagnostics => {
-                self.diagnostics_panel = !self.diagnostics_panel;
-                self.status = if self.diagnostics_panel {
-                    "Diagnostics panel open".to_string()
-                } else {
-                    "Diagnostics panel closed".to_string()
-                };
-                self.focus = Focus::Editor;
-            }
-            CommandId::LspDiagnosticNext => {
-                self.lsp_diag_jump(true);
-            }
-            CommandId::LspDiagnosticPrev => {
-                self.lsp_diag_jump(false);
-            }
-            CommandId::ExpandRegion => {
-                self.expand_region();
-            }
-            CommandId::ExpandRegionFunction => {
-                self.expand_region_semantic(SemanticExpandTarget::Function);
-            }
-            CommandId::ExpandRegionArgument => {
-                self.expand_region_semantic(SemanticExpandTarget::Argument);
-            }
-            CommandId::ExpandRegionClass => {
-                self.expand_region_semantic(SemanticExpandTarget::Class);
-            }
-            CommandId::QueryReplace => {
-                self.open_query_replace_search_prompt();
-            }
-            CommandId::ShowKeybinds => {
-                self.pending_input = PendingInput::ShowKeybinds;
-                self.status = "Keybindings".to_string();
-            }
-            CommandId::Quit => {
-                self.request_quit();
-            }
-        }
+        run_command(self, id);
     }
 
     fn refresh_candidates(&mut self, mode: MinibufferMode) {
-        let input = self.minibuffer.input.trim().to_string();
-        let mut candidates = match mode {
-            MinibufferMode::Command => command_candidates(),
-            MinibufferMode::BufferPicker => self
-                .editor
-                .buffers
-                .iter()
-                .enumerate()
-                .map(|(idx, buffer)| Candidate {
-                    label: buffer.display_name(),
-                    annotation: buffer
-                        .path
-                        .as_ref()
-                        .map(|p| format!("#{} {}", buffer.id, p.display()))
-                        .unwrap_or_else(|| format!("#{} scratch", buffer.id)),
-                    action: CandidateAction::Buffer(idx),
-                })
-                .collect(),
-            MinibufferMode::BufferClosePicker => {
-                let current_idx = self.editor.current_buffer;
-                let len = self.editor.buffers.len();
-                (0..len)
-                    .map(|offset| {
-                        if offset == 0 {
-                            current_idx
-                        } else if offset <= current_idx {
-                            offset - 1
-                        } else {
-                            offset
-                        }
-                    })
-                    .map(|idx| {
-                        let buffer = &self.editor.buffers[idx];
-                        let marker = if self.buffer_close_tagged.contains(&buffer.id) {
-                            "[x]"
-                        } else {
-                            "[ ]"
-                        };
-                        Candidate {
-                            label: format!("{marker} {}", buffer.display_name()),
-                            annotation: buffer
-                                .path
-                                .as_ref()
-                                .map(|p| format!("#{} {}", buffer.id, p.display()))
-                                .unwrap_or_else(|| format!("#{} scratch", buffer.id)),
-                            action: CandidateAction::Buffer(idx),
-                        }
-                    })
-                    .collect()
-            }
-            MinibufferMode::MarkPicker => self
-                .editor
-                .current()
-                .mark_ring
-                .iter()
-                .rev()
-                .copied()
-                .map(|pos| {
-                    let buffer = self.editor.current();
-                    let line_idx = buffer.text.char_to_line(pos);
-                    let mut text = buffer.text.line(line_idx).to_string();
-                    if text.ends_with('\n') {
-                        text.pop();
-                    }
-                    if text.ends_with('\r') {
-                        text.pop();
-                    }
-                    let preview = text.chars().take(160).collect::<String>();
-                    Candidate {
-                        label: format!("line {}: {}", line_idx + 1, preview),
-                        annotation: format!("char {}", pos + 1),
-                        action: CandidateAction::Mark(pos),
-                    }
-                })
-                .collect(),
-            MinibufferMode::GotoLine => self.goto_line_candidates(),
-            MinibufferMode::ThemePicker => self.theme_candidates(),
-            MinibufferMode::FindFile => self.find_file_candidates(),
-            MinibufferMode::Ripgrep => self.ripgrep_candidates(),
-            MinibufferMode::LspCompletion => self.lsp_completion_candidates(),
-            MinibufferMode::AgendaCaptureCategory | MinibufferMode::AgendaEditCategory => {
-                self.agenda_categories_candidates()
-            }
-            MinibufferMode::AgendaCapturePriority => self.agenda_priority_candidates(),
-            MinibufferMode::OpenFile
-            | MinibufferMode::ConfirmCreateFile
-            | MinibufferMode::ConfirmCreateNote
-            | MinibufferMode::ConfirmCreateAgenda
-            | MinibufferMode::ConfirmQuitSave
-            | MinibufferMode::ConfirmQuitTerminal
-            | MinibufferMode::ConfirmKillBufferSave
-            | MinibufferMode::ConfirmKillTerminal
-            | MinibufferMode::ConfirmForceCloseBuffers
-            | MinibufferMode::DiredRename
-            | MinibufferMode::DiredAdd
-            | MinibufferMode::DiredFilter
-            | MinibufferMode::ConfirmDiredDelete
-            | MinibufferMode::ConfirmDiredArchive
-            | MinibufferMode::ConfirmDiredExtract
-            | MinibufferMode::LspStart
-            | MinibufferMode::RegexMultiCursor
-            | MinibufferMode::MoveToCharForward
-            | MinibufferMode::MoveToCharBackward
-            | MinibufferMode::GotoLineDirect
-            | MinibufferMode::AgendaCaptureDescription
-            | MinibufferMode::AgendaCaptureDueDate
-            | MinibufferMode::AgendaEditDescription
-            | MinibufferMode::AgendaEditDueDate
-            | MinibufferMode::JumpCharTarget
-            | MinibufferMode::JumpCharHint
-            | MinibufferMode::NewNoteTitle
-            | MinibufferMode::QueryReplaceSearch
-            | MinibufferMode::QueryReplaceReplace
-            | MinibufferMode::QueryReplaceConfirm => Vec::new(),
-        };
-
-        if !input.is_empty() && !matches!(mode, MinibufferMode::Ripgrep) {
-            let mut scored = candidates
-                .into_iter()
-                .filter_map(|candidate| {
-                    let label_score = fuzzy_match_score(&candidate.label, &input);
-                    let annotation_score = fuzzy_match_score(&candidate.annotation, &input);
-                    let score = match (label_score, annotation_score) {
-                        (Some(a), Some(b)) => Some(a.min(b)),
-                        (Some(a), None) => Some(a),
-                        (None, Some(b)) => Some(b),
-                        (None, None) => None,
-                    }?;
-                    Some((score, candidate))
-                })
-                .collect::<Vec<_>>();
-            scored.sort_by(|(sa, ca), (sb, cb)| sa.cmp(sb).then_with(|| ca.label.cmp(&cb.label)));
-            candidates = scored.into_iter().map(|(_, candidate)| candidate).collect();
-        }
-
-        candidates.truncate(MAX_CANDIDATES);
-        self.minibuffer.candidates = candidates;
-        if matches!(mode, MinibufferMode::FindFile) {
-            let max_idx = self.minibuffer.candidates.len();
-            self.minibuffer.selected = self.minibuffer.selected.min(max_idx);
-        } else {
-            self.minibuffer.selected = self
-                .minibuffer
-                .selected
-                .min(self.minibuffer.candidates.len().saturating_sub(1));
-        }
+        MinibufferController::refresh_candidates(self, mode);
     }
 
     pub(super) fn find_file_virtual_count(&self) -> usize {
@@ -1943,7 +1387,9 @@ impl App {
     }
 
     pub(crate) fn terminal_view_for_buffer(&self, buffer_id: usize) -> Option<&TerminalView> {
-        self.terminal_sessions.get(&buffer_id).map(TerminalSession::view)
+        self.terminal_sessions
+            .get(&buffer_id)
+            .map(TerminalSession::view)
     }
 
     pub(crate) fn terminal_cursor_for_buffer(&self, buffer_id: usize) -> Option<(usize, usize)> {
@@ -1952,7 +1398,8 @@ impl App {
     }
 
     pub(crate) fn terminal_line_count_for_buffer(&self, buffer_id: usize) -> Option<usize> {
-        self.terminal_view_for_buffer(buffer_id).map(|view| view.line_count)
+        self.terminal_view_for_buffer(buffer_id)
+            .map(|view| view.line_count)
     }
 
     fn terminal_requires_confirmation(&self, buffer_id: usize) -> bool {
@@ -2433,7 +1880,7 @@ impl App {
                 self.focus = Focus::Minibuffer(MinibufferMode::LspCompletion);
                 self.minibuffer.prompt = "lsp-complete ".to_string();
                 self.minibuffer.input.clear();
-                self.refresh_candidates(MinibufferMode::LspCompletion);
+                self.refresh_minibuffer_state(MinibufferMode::LspCompletion);
                 self.status = "LSP completion".to_string();
             }
             Err(err) => {
@@ -2729,8 +2176,7 @@ impl App {
         if !self.buffer_close_tagged.insert(buffer_id) {
             self.buffer_close_tagged.remove(&buffer_id);
         }
-        self.refresh_candidates(MinibufferMode::BufferClosePicker);
-        self.apply_minibuffer_preview(MinibufferMode::BufferClosePicker);
+        self.refresh_minibuffer_state(MinibufferMode::BufferClosePicker);
     }
 
     fn close_tagged_or_selected_buffers(&mut self) {
@@ -2776,10 +2222,7 @@ impl App {
                 dirty_count
             )
         } else {
-            format!(
-                "Close {} selected buffers? (y/n) ",
-                to_close.len()
-            )
+            format!("Close {} selected buffers? (y/n) ", to_close.len())
         };
         self.minibuffer.input.clear();
         self.minibuffer.candidates.clear();
@@ -2791,7 +2234,7 @@ impl App {
         if !confirm {
             self.focus = Focus::Minibuffer(MinibufferMode::BufferClosePicker);
             self.minibuffer.prompt = "consult-buffer-close ".to_string();
-            self.refresh_candidates(MinibufferMode::BufferClosePicker);
+            self.refresh_minibuffer_state(MinibufferMode::BufferClosePicker);
             self.status = "Force close cancelled".to_string();
             self.pending_confirm = None;
             return;
@@ -3033,9 +2476,9 @@ impl App {
             SemanticExpandTarget::Argument => crate::syntax::SemanticRegionKind::Argument,
             SemanticExpandTarget::Class => crate::syntax::SemanticRegionKind::Class,
         };
-        let Some((start, end)) = self
-            .syntax
-            .semantic_region(self.editor.current(), extension, cursor, kind)
+        let Some((start, end)) =
+            self.syntax
+                .semantic_region(self.editor.current(), extension, cursor, kind)
         else {
             self.status = match target {
                 SemanticExpandTarget::Function => {
@@ -3044,9 +2487,7 @@ impl App {
                 SemanticExpandTarget::Argument => {
                     "No treesitter argument region at cursor".to_string()
                 }
-                SemanticExpandTarget::Class => {
-                    "No treesitter class region at cursor".to_string()
-                }
+                SemanticExpandTarget::Class => "No treesitter class region at cursor".to_string(),
             };
             return;
         };
@@ -3224,8 +2665,9 @@ impl App {
         let title = self.minibuffer.input.trim();
         pending.title = (!title.is_empty()).then(|| title.to_string());
         if let Some(notes_dir) = crate::app::agenda::notes_directory() {
-            pending.path =
-                notes_dir.join(crate::app::agenda::note_filename_with_title(pending.title.as_deref()));
+            pending.path = notes_dir.join(crate::app::agenda::note_filename_with_title(
+                pending.title.as_deref(),
+            ));
         }
         self.pending_confirm = Some(PendingConfirm::CreateNote(pending.path.clone()));
         self.focus = Focus::Minibuffer(MinibufferMode::ConfirmCreateNote);
@@ -3265,8 +2707,10 @@ impl App {
         if let Some(pending) = self.pending_new_note.take()
             && !existed_before
         {
-            let template =
-                crate::app::agenda::new_note_template(pending.title.as_deref(), &pending.created_at);
+            let template = crate::app::agenda::new_note_template(
+                pending.title.as_deref(),
+                &pending.created_at,
+            );
             if self.editor.find_buffer_by_path(&path).is_none()
                 && let Err(err) = fs::write(&path, template)
             {
@@ -3430,31 +2874,6 @@ impl App {
             format!("No backward '{ch}' match")
         };
     }
-}
-
-fn screen_col_for_buffer(buffer: &Buffer, line: usize, char_col: usize) -> usize {
-    let line = line.min(buffer.line_count().saturating_sub(1));
-    let start = buffer.text.line_to_char(line);
-    let end = buffer.text.line_to_char(line + 1);
-    let stop = (start + char_col).min(end);
-    let mut out = 0usize;
-    for idx in start..stop {
-        let ch = buffer.text.char(idx);
-        if ch == '\n' || ch == '\r' {
-            break;
-        }
-        out += display_width(ch, out);
-    }
-    out
-}
-
-fn display_width(ch: char, current_col: usize) -> usize {
-    const TAB_WIDTH: usize = 4;
-    if ch == '\t' {
-        let step = TAB_WIDTH - (current_col % TAB_WIDTH);
-        return step.max(1);
-    }
-    UnicodeWidthChar::width(ch).unwrap_or(0)
 }
 
 fn setup_terminal() -> Result<Terminal<CrosstermBackend<Stdout>>> {

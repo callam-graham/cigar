@@ -21,7 +21,10 @@ const TERMINAL_SCROLLBACK: usize = 10_000;
 pub enum TerminalCommand {
     DefaultShell,
     #[cfg_attr(not(test), allow(dead_code))]
-    Program { program: String, args: Vec<String> },
+    Program {
+        program: String,
+        args: Vec<String>,
+    },
 }
 
 #[derive(Debug)]
@@ -116,8 +119,9 @@ impl ScreenState {
     }
 
     fn resize(&mut self, rows: u16, cols: u16) {
-        self.cells
-            .resize_with(rows as usize, || vec![TerminalCell::default(); cols as usize]);
+        self.cells.resize_with(rows as usize, || {
+            vec![TerminalCell::default(); cols as usize]
+        });
         for row in &mut self.cells {
             row.resize(cols as usize, TerminalCell::default());
         }
@@ -359,9 +363,7 @@ impl TerminalScreen {
             let current = self.current_mut();
             if !current.cells.is_empty() {
                 current.cells.remove(0);
-                current
-                    .cells
-                    .push(vec![TerminalCell::default(); cols]);
+                current.cells.push(vec![TerminalCell::default(); cols]);
                 current.cursor_row = current.cursor_row.saturating_sub(1);
             }
             return;
@@ -371,9 +373,7 @@ impl TerminalScreen {
             self.scrollback.push(trim_row_cells(&self.main.cells[0]));
             self.trim_scrollback();
             self.main.cells.remove(0);
-            self.main
-                .cells
-                .push(vec![TerminalCell::default(); cols]);
+            self.main.cells.push(vec![TerminalCell::default(); cols]);
             self.main.cursor_row = self.main.cursor_row.saturating_sub(1);
         }
     }
@@ -446,8 +446,12 @@ impl TerminalScreen {
                     self.clamp_cursor();
                     let current = self.current();
                     return Some(
-                        format!("\x1b[{};{}R", current.cursor_row + 1, current.cursor_col + 1)
-                            .into_bytes(),
+                        format!(
+                            "\x1b[{};{}R",
+                            current.cursor_row + 1,
+                            current.cursor_col + 1
+                        )
+                        .into_bytes(),
                     );
                 }
             }
@@ -485,9 +489,7 @@ impl TerminalScreen {
                 40..=47 => self.pen.bg = Some(ansi_base_color((codes[idx] - 40) as usize, false)),
                 49 => self.pen.bg = None,
                 90..=97 => self.pen.fg = Some(ansi_base_color((codes[idx] - 90) as usize, true)),
-                100..=107 => {
-                    self.pen.bg = Some(ansi_base_color((codes[idx] - 100) as usize, true))
-                }
+                100..=107 => self.pen.bg = Some(ansi_base_color((codes[idx] - 100) as usize, true)),
                 38 | 48 => {
                     let is_fg = codes[idx] == 38;
                     if let Some((color, consumed)) = extended_sgr_color(&codes[idx + 1..]) {
@@ -567,7 +569,9 @@ impl TerminalScreen {
         if current.cells.is_empty() {
             return;
         }
-        let row = current.cursor_row.min(current.cells.len().saturating_sub(1));
+        let row = current
+            .cursor_row
+            .min(current.cells.len().saturating_sub(1));
         match mode {
             1 => {
                 for col in 0..=current.cursor_col.min(cols.saturating_sub(1)) {
@@ -590,7 +594,9 @@ impl TerminalScreen {
     fn insert_blank_chars(&mut self, count: usize) {
         let cols = self.cols as usize;
         let current = self.current_mut();
-        let row = current.cursor_row.min(current.cells.len().saturating_sub(1));
+        let row = current
+            .cursor_row
+            .min(current.cells.len().saturating_sub(1));
         let col = current.cursor_col.min(cols.saturating_sub(1));
         let count = count.min(cols.saturating_sub(col));
         current.cells[row].splice(
@@ -603,7 +609,9 @@ impl TerminalScreen {
     fn delete_chars(&mut self, count: usize) {
         let cols = self.cols as usize;
         let current = self.current_mut();
-        let row = current.cursor_row.min(current.cells.len().saturating_sub(1));
+        let row = current
+            .cursor_row
+            .min(current.cells.len().saturating_sub(1));
         let col = current.cursor_col.min(cols.saturating_sub(1));
         let count = count.min(cols.saturating_sub(col));
         for _ in 0..count {
@@ -649,8 +657,16 @@ impl TerminalScreen {
 
 impl TerminalSession {
     pub fn spawn(command: TerminalCommand, cwd: &Path, rows: u16, cols: u16) -> Result<Self> {
-        let rows = if rows == 0 { DEFAULT_TERMINAL_ROWS } else { rows };
-        let cols = if cols == 0 { DEFAULT_TERMINAL_COLS } else { cols };
+        let rows = if rows == 0 {
+            DEFAULT_TERMINAL_ROWS
+        } else {
+            rows
+        };
+        let cols = if cols == 0 {
+            DEFAULT_TERMINAL_COLS
+        } else {
+            cols
+        };
 
         let pty_system = native_pty_system();
         let pair = pty_system
@@ -853,7 +869,11 @@ fn preferred_shell_name() -> String {
     std::env::var("SHELL")
         .ok()
         .map(PathBuf::from)
-        .and_then(|path| path.file_name().and_then(|value| value.to_str()).map(str::to_string))
+        .and_then(|path| {
+            path.file_name()
+                .and_then(|value| value.to_str())
+                .map(str::to_string)
+        })
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "shell".to_string())
 }
@@ -956,7 +976,10 @@ fn render_terminal_row(row: &[TerminalCell]) -> Line<'static> {
     let mut buf = String::new();
     for cell in row {
         if cell.style != current_style {
-            spans.push(Span::styled(std::mem::take(&mut buf), ratatui_style(current_style)));
+            spans.push(Span::styled(
+                std::mem::take(&mut buf),
+                ratatui_style(current_style),
+            ));
             current_style = cell.style;
         }
         buf.push(cell.ch);
