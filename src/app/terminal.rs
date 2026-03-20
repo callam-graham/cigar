@@ -100,6 +100,12 @@ pub struct TerminalSession {
     reaped: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalLaunchInfo {
+    pub title: String,
+    pub shell_name: String,
+}
+
 impl ScreenState {
     fn new(rows: u16, cols: u16) -> Self {
         Self {
@@ -801,15 +807,19 @@ impl Drop for TerminalSession {
     }
 }
 
-pub fn default_terminal_title() -> String {
-    let builder = terminal_command_builder(TerminalCommand::DefaultShell);
-    let shell = builder.get_shell();
-    let name = PathBuf::from(shell)
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or("shell")
-        .to_string();
-    format!("*terminal:{name}*")
+pub fn terminal_launch_info(command: &TerminalCommand) -> TerminalLaunchInfo {
+    let shell_name = match command {
+        TerminalCommand::DefaultShell => preferred_shell_name(),
+        TerminalCommand::Program { program, .. } => PathBuf::from(program)
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or(program.as_str())
+            .to_string(),
+    };
+    TerminalLaunchInfo {
+        title: format!("*terminal:{shell_name}*"),
+        shell_name,
+    }
 }
 
 fn terminal_command_builder(command: TerminalCommand) -> CommandBuilder {
@@ -831,6 +841,21 @@ fn default_shell_builder() -> CommandBuilder {
         }
     }
     CommandBuilder::new_default_prog()
+}
+
+fn preferred_shell_name() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        if linux_prefers_nushell() {
+            return "nu".to_string();
+        }
+    }
+    std::env::var("SHELL")
+        .ok()
+        .map(PathBuf::from)
+        .and_then(|path| path.file_name().and_then(|value| value.to_str()).map(str::to_string))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "shell".to_string())
 }
 
 #[cfg(target_os = "linux")]

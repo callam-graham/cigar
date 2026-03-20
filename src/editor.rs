@@ -64,6 +64,7 @@ pub struct AgendaState {
 pub struct TerminalState {
     pub exited: bool,
     pub last_update: Option<Instant>,
+    pub shell_name: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -255,6 +256,7 @@ impl Buffer {
             major_mode: MajorMode::Terminal(TerminalState {
                 exited: false,
                 last_update: None,
+                shell_name: "shell".to_string(),
             }),
             text: Rope::new(),
             cursor: 0,
@@ -496,6 +498,28 @@ impl Buffer {
         self.secondary_cursors = old
             .into_iter()
             .map(|cursor| self.move_word_right_single(cursor))
+            .collect();
+        self.collapse_empty_selection();
+    }
+
+    pub fn move_word_end_left(&mut self, selecting: bool) {
+        self.update_selection_for_motion(selecting);
+        self.cursor = self.move_word_end_left_single(self.cursor);
+        let old = self.secondary_cursors.clone();
+        self.secondary_cursors = old
+            .into_iter()
+            .map(|cursor| self.move_word_end_left_single(cursor))
+            .collect();
+        self.collapse_empty_selection();
+    }
+
+    pub fn move_word_end_right(&mut self, selecting: bool) {
+        self.update_selection_for_motion(selecting);
+        self.cursor = self.move_word_end_right_single(self.cursor);
+        let old = self.secondary_cursors.clone();
+        self.secondary_cursors = old
+            .into_iter()
+            .map(|cursor| self.move_word_end_right_single(cursor))
             .collect();
         self.collapse_empty_selection();
     }
@@ -1085,6 +1109,49 @@ impl Buffer {
         idx.min(len)
     }
 
+    fn move_word_end_left_single(&self, cursor: usize) -> usize {
+        let len = self.len_chars();
+        if len == 0 || cursor == 0 {
+            return 0;
+        }
+        let mut idx = cursor.saturating_sub(1).min(len.saturating_sub(1));
+        while idx > 0 && !is_word_char(self.text.char(idx)) {
+            idx = idx.saturating_sub(1);
+        }
+        while idx > 0 && is_word_char(self.text.char(idx)) {
+            idx = idx.saturating_sub(1);
+        }
+        if !is_word_char(self.text.char(idx)) && idx < len.saturating_sub(1) {
+            idx += 1;
+        }
+        if idx > 0 {
+            idx = idx.saturating_sub(1);
+            while idx > 0 && !is_word_char(self.text.char(idx)) {
+                idx = idx.saturating_sub(1);
+            }
+            while idx > 0 && is_word_char(self.text.char(idx.saturating_sub(1))) {
+                idx = idx.saturating_sub(1);
+            }
+        }
+        let mut end = idx;
+        while end < len && is_word_char(self.text.char(end)) {
+            end += 1;
+        }
+        end
+    }
+
+    fn move_word_end_right_single(&self, cursor: usize) -> usize {
+        let len = self.len_chars();
+        let mut idx = cursor.min(len);
+        while idx < len && !is_word_char(self.text.char(idx)) {
+            idx += 1;
+        }
+        while idx < len && is_word_char(self.text.char(idx)) {
+            idx += 1;
+        }
+        idx
+    }
+
     fn move_to_char_forward_single(&self, cursor: usize, target: char) -> Option<usize> {
         let len = self.len_chars();
         if len == 0 || cursor >= len {
@@ -1619,9 +1686,19 @@ fn markdown_bullet_newline(text: &Rope, pos: usize) -> Option<NewlineEdit> {
     let Some(rest) = trimmed.strip_prefix('-') else {
         return None;
     };
-    if !rest.is_empty()
-        && !rest.starts_with(char::is_whitespace)
-        && !rest.chars().all(|ch| ch.is_whitespace())
+    let todo_marker = if let Some(todo_rest) = rest.trim_start().strip_prefix("[ ]") {
+        Some(("[ ]", todo_rest))
+    } else if let Some(todo_rest) = rest.trim_start().strip_prefix("[x]") {
+        Some(("[ ]", todo_rest))
+    } else if let Some(todo_rest) = rest.trim_start().strip_prefix("[X]") {
+        Some(("[ ]", todo_rest))
+    } else {
+        None
+    };
+    let rest_for_validation = todo_marker.map(|(_, rest)| rest).unwrap_or(rest);
+    if !rest_for_validation.is_empty()
+        && !rest_for_validation.starts_with(char::is_whitespace)
+        && !rest_for_validation.chars().all(|ch| ch.is_whitespace())
     {
         return None;
     }
@@ -1644,7 +1721,11 @@ fn markdown_bullet_newline(text: &Rope, pos: usize) -> Option<NewlineEdit> {
     }
 
     let indent = leading_whitespace(&line_content);
-    let insert = format!("\n{indent}- ");
+    let insert = if let Some((marker, _)) = todo_marker {
+        format!("\n{indent}- {marker} ")
+    } else {
+        format!("\n{indent}- ")
+    };
     let cursor_offset = insert.chars().count();
     Some(NewlineEdit {
         start: pos,
@@ -1908,6 +1989,15 @@ mod tests {
     }
 
     #[test]
+    fn markdown_newline_continues_todo_bullet() {
+        let mut b = Buffer::scratch(0);
+        b.text = ropey::Rope::from_str("- [x] done");
+        b.set_cursor_line_col(0, usize::MAX);
+        b.insert_newline_with_smart_indent(false, None, true);
+        assert_eq!(b.text.to_string(), "- [x] done\n- [ ] ");
+    }
+
+    #[test]
     fn expand_region_progresses_word_line_buffer() {
         let mut b = Buffer::scratch(0);
         b.text = ropey::Rope::from_str("let answer = value;\nlet other = 1;\n");
@@ -1923,5 +2013,31 @@ mod tests {
 
         let whole = b.expand_region_next().expect("whole");
         assert_eq!(whole, (0, b.len_chars()));
+    }
+
+    #[test]
+    fn move_word_end_right_stops_at_end_of_next_word() {
+        let mut b = Buffer::scratch(0);
+        b.text = ropey::Rope::from_str("alpha beta");
+        b.cursor = 0;
+
+        b.move_word_end_right(false);
+        assert_eq!(b.cursor, 5);
+
+        b.move_word_end_right(false);
+        assert_eq!(b.cursor, 10);
+    }
+
+    #[test]
+    fn move_word_end_left_stops_at_end_of_previous_word() {
+        let mut b = Buffer::scratch(0);
+        b.text = ropey::Rope::from_str("alpha beta");
+        b.cursor = b.len_chars();
+
+        b.move_word_end_left(false);
+        assert_eq!(b.cursor, 5);
+
+        b.move_word_end_left(false);
+        assert_eq!(b.cursor, 5);
     }
 }

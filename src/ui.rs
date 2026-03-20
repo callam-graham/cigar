@@ -137,21 +137,34 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 !buffer.shows_line_numbers(),
             )
         };
-        let show_line_numbers = !is_special_mode && app.line_number_mode() != LineNumberMode::None;
-        let cols = if is_special_mode || !show_line_numbers {
+        let is_dired = app.editor.buffers[buffer_idx].is_dired_mode();
+        let pane_sections = if is_dired && content_area.width >= 32 {
+            Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(56), Constraint::Percentage(44)])
+                .split(content_area)
+                .to_vec()
+        } else {
             vec![content_area]
+        };
+        let editor_content_area = pane_sections[0];
+        let preview_area = pane_sections.get(1).copied();
+        let show_line_numbers =
+            !is_special_mode && !is_dired && app.line_number_mode() != LineNumberMode::None;
+        let cols = if is_special_mode || !show_line_numbers {
+            vec![editor_content_area]
         } else {
             let gutter_width = total_lines.to_string().len().max(2) as u16 + 1;
             Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([Constraint::Length(gutter_width), Constraint::Min(1)])
-                .split(content_area)
+                .split(editor_content_area)
                 .to_vec()
         };
         let text_area = if show_line_numbers { cols[1] } else { cols[0] };
         app.update_pane_viewport_size(
             pane_idx,
-            content_area.height as usize,
+            editor_content_area.height as usize,
             text_area.width as usize,
         );
         let viewport_top = app.pane_viewport_top(pane_idx);
@@ -234,6 +247,15 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 text_area,
                 app.theme.ui.selection_bg,
             );
+            draw_ranges_overlay(
+                frame,
+                buffer,
+                app.query_replace_matches(),
+                viewport_top,
+                viewport_left,
+                text_area,
+                app.theme.ui.jump_hint_bg,
+            );
             draw_secondary_cursors(
                 frame,
                 buffer,
@@ -271,6 +293,20 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             active_viewport_left = viewport_left;
             active_buffer_index = Some(buffer_idx);
         }
+
+        if let Some(preview_area) = preview_area {
+            frame.render_widget(Clear, preview_area);
+            let block = Block::default()
+                .title("Preview")
+                .borders(Borders::LEFT)
+                .border_style(Style::default().fg(app.theme.ui.gutter_other));
+            let inner = block.inner(preview_area);
+            frame.render_widget(block, preview_area);
+            let preview = app
+                .dired_preview_text()
+                .unwrap_or_else(|| Text::from("(preview unavailable)"));
+            frame.render_widget(Paragraph::new(preview), inner);
+        }
     }
 
     let status_area = if show_minibuffer {
@@ -287,12 +323,17 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         .and_then(|idx| app.editor.buffers.get(idx))
         .filter(|buffer| buffer.is_dired_mode())
         .and_then(|_| app.dired_file_clipboard_indicator());
+    let dired_sort = active_buffer_index
+        .and_then(|idx| app.editor.buffers.get(idx))
+        .filter(|buffer| buffer.is_dired_mode())
+        .map(|_| app.dired_sort_label());
     let status_left = status_left_text(
         &active_buffer_name,
         app.git_branch(),
         &app.lsp.status_brief(),
         app.is_macro_recording(),
         dired_clipboard.as_deref(),
+        dired_sort,
     );
     let status_style = Style::default().fg(app.theme.ui.gutter_current);
     let status_block = Block::default()
@@ -455,7 +496,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if let Some(lines) = &app.hover_overlay {
         draw_hover_overlay(frame, lines);
     }
-    if app.is_leader_pending() {
+    if app.is_leader_popup_visible() {
         draw_leader_popup(frame, app);
     }
     if app.is_dired_goto_pending() {
@@ -655,8 +696,8 @@ fn dired_name_style(app: &App, style_key: DiredStyleKey) -> Style {
 }
 
 fn draw_leader_popup(frame: &mut Frame, app: &App) {
-    let width = 42u16.min(frame.area().width.saturating_sub(2));
-    let height = 13u16.min(frame.area().height.saturating_sub(2));
+    let width = 50u16.min(frame.area().width.saturating_sub(2));
+    let height = 18u16.min(frame.area().height.saturating_sub(2));
     let area = Rect {
         x: frame
             .area()
@@ -671,32 +712,19 @@ fn draw_leader_popup(frame: &mut Frame, app: &App) {
     };
     frame.render_widget(Clear, area);
     let block = Block::default()
-        .title("Leader")
+        .title(app.leader_popup_title())
         .borders(Borders::ALL)
         .border_style(Style::default().fg(app.theme.ui.gutter_other));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let entries = [
-        "a / k        agenda / capture",
-        "n / N        new-note / lines",
-        "c / C-c      buffers",
-        "r            ripgrep",
-        "s            regex-cursor",
-        "S            line-cursors",
-        "l            goto-line",
-        "h / v        split h / v",
-        "Arrows       move split focus",
-        "C-z          definition",
-        "PgUp / PgDn  top / end",
-        "Esc          cancel",
-    ];
+    let entries = app.leader_popup_entries();
     let items = entries
-        .iter()
+        .into_iter()
         .take(inner.height as usize)
         .map(|line| {
             ListItem::new(Span::styled(
-                *line,
+                line,
                 Style::default().fg(app.theme.ui.gutter_current),
             ))
         })
@@ -896,6 +924,54 @@ fn draw_selection_overlay(
         }
     }
 }
+
+fn draw_ranges_overlay(
+    frame: &mut Frame,
+    buffer: &Buffer,
+    ranges: &[(usize, usize)],
+    viewport_top: usize,
+    viewport_left: usize,
+    text_area: Rect,
+    highlight: ratatui::style::Color,
+) {
+    let buf = frame.buffer_mut();
+    for &(sel_start, sel_end) in ranges {
+        if sel_start >= sel_end {
+            continue;
+        }
+        let start_line = buffer.text.char_to_line(sel_start);
+        let end_line = buffer.text.char_to_line(sel_end.saturating_sub(1));
+        for line_idx in start_line..=end_line {
+            if line_idx < viewport_top {
+                continue;
+            }
+            let y_off = line_idx - viewport_top;
+            if y_off as u16 >= text_area.height {
+                break;
+            }
+
+            let line_start = buffer.text.line_to_char(line_idx);
+            let line_end = buffer.text.line_to_char(line_idx + 1);
+            let sel_line_start = sel_start.max(line_start);
+            let sel_line_end = sel_end.min(line_end);
+            let col_start = sel_line_start.saturating_sub(line_start);
+            let col_end = sel_line_end.saturating_sub(line_start);
+            let visual_start = char_col_to_screen_col(buffer, line_idx, col_start);
+            let visual_end = char_col_to_screen_col(buffer, line_idx, col_end);
+            for col in visual_start.max(viewport_left)..visual_end {
+                let visible_col = col - viewport_left;
+                if visible_col as u16 >= text_area.width {
+                    break;
+                }
+                let x = text_area.x + visible_col as u16;
+                let y = text_area.y + y_off as u16;
+                if let Some(cell) = buf.cell_mut((x, y)) {
+                    cell.set_bg(highlight);
+                }
+            }
+        }
+    }
+}
 fn draw_jump_labels(
     frame: &mut Frame,
     app: &App,
@@ -1034,6 +1110,7 @@ fn status_left_text(
     lsp_brief: &str,
     macro_recording: bool,
     dired_clipboard: Option<&str>,
+    dired_sort: Option<&str>,
 ) -> String {
     let mut status = match git_branch {
         Some(branch) => format!(" {} | {} | {}", buffer_name, branch, lsp_brief),
@@ -1045,6 +1122,10 @@ fn status_left_text(
     if let Some(indicator) = dired_clipboard {
         status.push_str(" | ");
         status.push_str(indicator);
+    }
+    if let Some(sort) = dired_sort {
+        status.push_str(" | sort:");
+        status.push_str(sort);
     }
     status
 }
@@ -1098,7 +1179,7 @@ mod tests {
 
     #[test]
     fn status_text_includes_macro_recording_indicator() {
-        let status = status_left_text("file.rs", Some("main"), "lsp:ready", true, None);
+        let status = status_left_text("file.rs", Some("main"), "lsp:ready", true, None, None);
         assert!(status.contains("| REC"));
     }
 
@@ -1110,8 +1191,10 @@ mod tests {
             "lsp:ready",
             false,
             Some("Copy: file.txt"),
+            Some("modified"),
         );
         assert!(status.contains("| Copy: file.txt"));
+        assert!(status.contains("| sort:modified"));
     }
 
     #[test]

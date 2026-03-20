@@ -942,3 +942,88 @@ fn move_line_end_scrolls_horizontally_to_keep_cursor_visible() {
     assert!(cursor_col >= viewport_left);
     assert!(cursor_col < viewport_left + viewport_cols);
 }
+
+#[test]
+fn leader_question_opens_buffer_specific_help_popup() {
+    let mut app = App::new().expect("app");
+
+    app.handle_key(key(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ));
+    app.handle_key(key(KeyCode::Char('?'), KeyModifiers::NONE));
+
+    assert!(app.is_leader_popup_visible());
+    assert!(app.leader_popup_entries().iter().any(|entry| entry.contains("?")));
+    assert!(app.leader_popup_entries().iter().any(|entry| entry.contains("regex-cursor")));
+}
+
+#[test]
+fn query_replace_collects_matches_and_replaces_after_confirmation() {
+    let mut app = App::new().expect("app");
+    app.editor.current_mut().text = Rope::from_str("alpha beta alpha\n");
+
+    app.run_command(CommandId::QueryReplace);
+    for ch in "alpha".chars() {
+        app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    for ch in "omega".chars() {
+        app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::QueryReplaceConfirm));
+    assert_eq!(app.query_replace_matches().len(), 2);
+    assert!(app.status.contains("Found 2 matches"));
+
+    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+
+    assert_eq!(app.editor.current().text.to_string(), "omega beta omega\n");
+    assert_eq!(app.query_replace_matches().len(), 0);
+}
+
+#[test]
+fn leader_ctrl_v_opens_query_replace_prompt() {
+    let mut app = App::new().expect("app");
+
+    app.handle_key(key(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ));
+    app.handle_key(key(KeyCode::Char('v'), KeyModifiers::CONTROL));
+
+    assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::QueryReplaceSearch));
+}
+
+#[test]
+fn leader_percent_selects_entire_buffer() {
+    let mut app = App::new().expect("app");
+    app.editor.current_mut().text = Rope::from_str("one\ntwo\n");
+
+    app.handle_key(key(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ));
+    app.handle_key(key(KeyCode::Char('%'), KeyModifiers::NONE));
+
+    assert_eq!(
+        app.editor.current().primary_selection_range(),
+        Some((0, app.editor.current().len_chars()))
+    );
+}
+
+#[test]
+fn leader_x_opens_expand_region_submenu() {
+    let mut app = App::new().expect("app");
+
+    app.handle_key(key(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ));
+    app.handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE));
+
+    assert!(app.is_leader_popup_visible());
+    assert_eq!(app.leader_popup_title(), "Leader x");
+    assert!(app.leader_popup_entries().iter().any(|entry| entry.contains("function")));
+}

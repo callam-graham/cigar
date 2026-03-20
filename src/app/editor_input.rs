@@ -42,6 +42,8 @@ enum EditorAction {
     AddCursorBelow,
     MoveWordLeft { selecting: bool },
     MoveWordRight { selecting: bool },
+    MoveWordEndLeft { selecting: bool },
+    MoveWordEndRight { selecting: bool },
     MoveLeft { selecting: bool },
     MoveRight { selecting: bool },
     MoveVertical { direction: isize, selecting: bool },
@@ -68,6 +70,7 @@ enum EditorAction {
     DiredRenameEntry,
     DiredAddEntry,
     DiredFilter,
+    DiredToggleSort,
     DiredArchiveZip,
     DiredArchiveTarGz,
     AgendaOpenSource,
@@ -79,6 +82,7 @@ enum EditorAction {
     AgendaRefresh,
     AgendaCapture,
     TerminalPasteClipboard,
+    SelectAll,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -117,6 +121,25 @@ impl App {
             self.pending_input = PendingInput::None;
             self.dired_goto_from_leader_key(key);
             return;
+        }
+        if matches!(self.pending_input, PendingInput::LeaderExpand) {
+            self.pending_input = PendingInput::None;
+            self.handle_leader_expand_key(key);
+            return;
+        }
+        if matches!(self.pending_input, PendingInput::LeaderHelp) {
+            self.pending_input = PendingInput::None;
+            if key.code == KeyCode::Esc {
+                self.status = "Leader help closed".to_string();
+                return;
+            }
+        }
+        if matches!(self.pending_input, PendingInput::ShowKeybinds) {
+            self.pending_input = PendingInput::None;
+            if key.code == KeyCode::Esc {
+                self.status = "Keybindings closed".to_string();
+                return;
+            }
         }
         if matches!(self.pending_input, PendingInput::Leader) {
             self.pending_input = PendingInput::None;
@@ -296,6 +319,14 @@ impl App {
                 self.editor.current_mut().move_word_right(selecting);
                 self.ensure_cursor_visible();
             }
+            EditorAction::MoveWordEndLeft { selecting } => {
+                self.editor.current_mut().move_word_end_left(selecting);
+                self.ensure_cursor_visible();
+            }
+            EditorAction::MoveWordEndRight { selecting } => {
+                self.editor.current_mut().move_word_end_right(selecting);
+                self.ensure_cursor_visible();
+            }
             EditorAction::MoveLeft { selecting } => {
                 self.editor.current_mut().move_left(selecting);
                 self.ensure_cursor_visible();
@@ -369,6 +400,7 @@ impl App {
             EditorAction::DiredRenameEntry => self.dired_prompt_rename(),
             EditorAction::DiredAddEntry => self.dired_prompt_add(),
             EditorAction::DiredFilter => self.open_dired_filter_prompt(),
+            EditorAction::DiredToggleSort => self.dired_toggle_sort(),
             EditorAction::DiredArchiveZip => {
                 self.dired_prompt_archive_confirmation(DiredArchiveFormat::Zip)
             }
@@ -384,6 +416,12 @@ impl App {
             EditorAction::AgendaRefresh => self.refresh_agenda_buffer(),
             EditorAction::AgendaCapture => self.capture_agenda_command(),
             EditorAction::TerminalPasteClipboard => self.paste_terminal_clipboard(),
+            EditorAction::SelectAll => {
+                let len = self.editor.current().len_chars();
+                self.editor.current_mut().set_primary_selection(0, len);
+                self.ensure_cursor_visible();
+                self.status = "Selected whole buffer".to_string();
+            }
         }
     }
 
@@ -455,6 +493,12 @@ impl App {
                 self.clear_selection();
                 self.open_ripgrep_picker();
             }
+            (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'q') => {
+                self.request_quit();
+            }
+            (KeyCode::Char('v'), m) if m.contains(KeyModifiers::CONTROL) => {
+                self.open_query_replace_search_prompt();
+            }
             (KeyCode::Char(ch), m)
                 if m.contains(KeyModifiers::SHIFT) && ch.eq_ignore_ascii_case(&'s') =>
             {
@@ -466,6 +510,13 @@ impl App {
             (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'l') => {
                 self.clear_selection();
                 self.open_goto_line_number_prompt();
+            }
+            (KeyCode::Char('x'), _) => {
+                self.pending_input = PendingInput::LeaderExpand;
+                self.status = "Leader x".to_string();
+            }
+            (KeyCode::Char('%'), _) => {
+                self.execute_editor_action(EditorAction::SelectAll);
             }
             (KeyCode::Home, _) => {
                 self.clear_selection();
@@ -489,6 +540,10 @@ impl App {
                 self.clear_selection();
                 self.lsp_goto_definition();
             }
+            (KeyCode::Char('?'), _) => {
+                self.pending_input = PendingInput::LeaderHelp;
+                self.status = "Leader help".to_string();
+            }
             (KeyCode::PageUp, _) => {
                 self.clear_selection();
                 self.editor.current_mut().set_cursor_line_col(0, 0);
@@ -509,6 +564,26 @@ impl App {
             }
             _ => {
                 self.status = "Unknown leader key".to_string();
+            }
+        }
+    }
+
+    fn handle_leader_expand_key(&mut self, key: KeyEvent) {
+        match (key.code, key.modifiers) {
+            (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'f') => {
+                self.expand_region_semantic(SemanticExpandTarget::Function);
+            }
+            (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'a') => {
+                self.expand_region_semantic(SemanticExpandTarget::Argument);
+            }
+            (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'c') => {
+                self.expand_region_semantic(SemanticExpandTarget::Class);
+            }
+            (KeyCode::Esc, _) => {
+                self.status = "Leader x cancelled".to_string();
+            }
+            _ => {
+                self.status = "Unknown leader x key".to_string();
             }
         }
     }
@@ -705,6 +780,14 @@ impl App {
             match ch.to_ascii_lowercase() {
                 'y' => self.resolve_dired_delete_confirmation(true),
                 'n' => self.resolve_dired_delete_confirmation(false),
+                _ => self.status = "Type y or n".to_string(),
+            }
+            return;
+        }
+        if matches!(mode, MinibufferMode::QueryReplaceConfirm) {
+            match ch.to_ascii_lowercase() {
+                'y' => self.resolve_query_replace_confirm(true),
+                'n' => self.resolve_query_replace_confirm(false),
                 _ => self.status = "Type y or n".to_string(),
             }
             return;

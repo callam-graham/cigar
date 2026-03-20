@@ -10,6 +10,7 @@ use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use ropey::Rope;
+use ratatui::text::Text;
 use tar::{Archive as TarArchive, Builder as TarBuilder};
 use zip::CompressionMethod;
 use zip::ZipArchive;
@@ -18,10 +19,30 @@ use zip::write::{ExtendedFileOptions, FileOptions, ZipWriter};
 use super::*;
 use crate::editor::{Buffer, DiredEntry, DiredState, MajorMode};
 
+const DIRED_PREVIEW_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+fn sort_dired_entries(entries: &mut [DiredEntry], mode: DiredSortMode) {
+    entries.sort_by(|a, b| match (a.is_dir, b.is_dir) {
+        (true, true) => a.name.cmp(&b.name),
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        (false, false) => match mode {
+            DiredSortMode::ModifiedDesc => b
+                .modified_unix_secs
+                .cmp(&a.modified_unix_secs)
+                .then_with(|| a.name.cmp(&b.name)),
+            DiredSortMode::Alphabetical => a.name.cmp(&b.name),
+        },
+    });
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PendingInput {
     None,
     Leader,
+    LeaderHelp,
+    LeaderExpand,
+    ShowKeybinds,
     DiredGoto,
 }
 
@@ -96,7 +117,7 @@ impl FileSystem for RealFileSystem {
                 modified_unix_secs,
             });
         }
-        out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+        sort_dired_entries(&mut out, DiredSortMode::ModifiedDesc);
         Ok(out)
     }
 
@@ -233,6 +254,17 @@ pub fn style_key_for_entry(entry: &DiredEntry) -> DiredStyleKey {
     }
 }
 
+fn should_preview_file(entry: &DiredEntry) -> bool {
+    if entry.size_bytes > DIRED_PREVIEW_MAX_BYTES {
+        return false;
+    }
+    !matches!(
+        entry.extension.as_deref(),
+        Some("iso" | "zip" | "gz" | "tar" | "xz" | "7z" | "png" | "jpg" | "jpeg" | "gif" | "webp"
+            | "mp3" | "mp4" | "mkv" | "mov" | "avi" | "pdf" | "woff" | "woff2" | "ttf" | "otf")
+    )
+}
+
 pub fn validate_transfer(source: &Path, destination: &Path) -> bool {
     source.exists() && source != destination && !destination.exists()
 }
@@ -271,7 +303,13 @@ pub fn goto_destination_from_key(key: KeyEvent) -> Option<Option<PathBuf>> {
         #[cfg(not(windows))]
         (KeyCode::Char('s'), _) => Some(Some(PathBuf::from("/mnt/ssd1"))),
         #[cfg(not(windows))]
-        (KeyCode::Char('n'), _) => Some(Some(PathBuf::from("/mnt/data1"))),
+        (KeyCode::Char('n'), _) => Some(home.map(|p| p.join("Documents").join("Notes"))),
+        #[cfg(not(windows))]
+        (KeyCode::Char(ch), m)
+            if m.contains(KeyModifiers::SHIFT) && ch.eq_ignore_ascii_case(&'n') =>
+        {
+            Some(Some(PathBuf::from("/mnt/data1")))
+        }
         #[cfg(not(windows))]
         (KeyCode::Char(ch), m)
             if m.contains(KeyModifiers::SHIFT) && ch.eq_ignore_ascii_case(&'d') =>
@@ -537,6 +575,7 @@ impl App {
         {
             entries.retain(|entry| regex.is_match(&entry.name));
         }
+        sort_dired_entries(&mut entries, self.dired_sort_mode);
         Ok(entries)
     }
 
@@ -722,6 +761,75 @@ impl App {
         } else {
             "Dired: details off".to_string()
         };
+    }
+
+    pub(super) fn dired_toggle_sort(&mut self) {
+        self.dired_sort_mode = match self.dired_sort_mode {
+            DiredSortMode::ModifiedDesc => DiredSortMode::Alphabetical,
+            DiredSortMode::Alphabetical => DiredSortMode::ModifiedDesc,
+        };
+        let _ = self.refresh_current_dired_buffer();
+        self.status = match self.dired_sort_mode {
+            DiredSortMode::ModifiedDesc => {
+                "Dired sort: directories A-Z, files by modified date".to_string()
+            }
+            DiredSortMode::Alphabetical => {
+                "Dired sort: directories A-Z, files A-Z".to_string()
+            }
+        };
+    }
+
+    pub(crate) fn dired_sort_label(&self) -> &'static str {
+        match self.dired_sort_mode {
+            DiredSortMode::ModifiedDesc => "modified",
+            DiredSortMode::Alphabetical => "alpha",
+        }
+    }
+
+    pub(crate) fn dired_preview_text(&self) -> Option<Text<'static>> {
+        let index = self.current_dired_entry_index()?;
+        let state = self.current_dired_state()?;
+        let entry = state.entries.get(index)?;
+        if entry.is_dir {
+            let mut names = fs::read_dir(&entry.path)
+                .ok()?
+                .filter_map(|result| result.ok())
+                .map(|child| {
+                    let mut name = child.file_name().to_string_lossy().to_string();
+                    if child.path().is_dir() {
+                        name.push('/');
+                    }
+                    name
+                })
+                .collect::<Vec<_>>();
+            names.sort();
+            let mut preview = vec![format!("{}", entry.path.display()), String::new()];
+            if names.is_empty() {
+                preview.push("(empty directory)".to_string());
+            } else {
+                preview.extend(names.into_iter().take(200));
+            }
+            return Some(Text::from(preview.join("\n")));
+        }
+        if !should_preview_file(entry) {
+            return Some(Text::from(format!(
+                "{}\n\n(preview skipped)",
+                entry.path.display()
+            )));
+        }
+        let bytes = fs::read(&entry.path).ok()?;
+        if bytes.iter().take(4096).any(|byte| *byte == 0) {
+            return Some(Text::from(format!(
+                "{}\n\n(binary preview skipped)",
+                entry.path.display()
+            )));
+        }
+        let content = String::from_utf8_lossy(&bytes);
+        let mut preview = content.lines().take(200).collect::<Vec<_>>().join("\n");
+        if preview.is_empty() {
+            preview = "(empty file)".to_string();
+        }
+        Some(Text::from(preview))
     }
 
     pub(super) fn dired_move_to_parent(&mut self) {
@@ -1301,5 +1409,23 @@ mod tests {
         assert!(target.is_absolute());
         #[cfg(not(windows))]
         assert_eq!(target, PathBuf::from("/mnt/ssd1"));
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn goto_destination_mapping_uses_notes_and_shift_n_on_linux() {
+        let home = std::env::var_os("HOME").map(PathBuf::from).expect("home");
+        let notes = goto_destination_from_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE))
+            .expect("notes key")
+            .expect("notes path");
+        let nvme = goto_destination_from_key(KeyEvent::new(
+            KeyCode::Char('N'),
+            KeyModifiers::SHIFT,
+        ))
+        .expect("nvme key")
+        .expect("nvme path");
+
+        assert_eq!(notes, home.join("Documents").join("Notes"));
+        assert_eq!(nvme, PathBuf::from("/mnt/data1"));
     }
 }

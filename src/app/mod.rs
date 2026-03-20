@@ -44,7 +44,7 @@ use self::helpers::{
 };
 use self::panes::PaneState;
 use self::terminal::{
-    TerminalCommand, TerminalSession, TerminalView, default_terminal_title,
+    TerminalCommand, TerminalSession, TerminalView, terminal_launch_info,
     terminal_exited_state,
 };
 pub use self::panes::SplitOrientation;
@@ -102,6 +102,10 @@ pub enum MinibufferMode {
     AgendaEditDescription,
     AgendaEditDueDate,
     AgendaEditCategory,
+    NewNoteTitle,
+    QueryReplaceSearch,
+    QueryReplaceReplace,
+    QueryReplaceConfirm,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,6 +151,11 @@ pub enum CommandId {
     LspDiagnosticNext,
     LspDiagnosticPrev,
     ExpandRegion,
+    ExpandRegionFunction,
+    ExpandRegionArgument,
+    ExpandRegionClass,
+    QueryReplace,
+    ShowKeybinds,
     Quit,
 }
 
@@ -329,6 +338,31 @@ const COMMANDS: &[CommandSpec] = &[
         annotation: "Expand selection semantically",
     },
     CommandSpec {
+        id: CommandId::ExpandRegionFunction,
+        name: "expand-region-function",
+        annotation: "Expand selection to the current function",
+    },
+    CommandSpec {
+        id: CommandId::ExpandRegionArgument,
+        name: "expand-region-argument",
+        annotation: "Expand selection to the current argument",
+    },
+    CommandSpec {
+        id: CommandId::ExpandRegionClass,
+        name: "expand-region-class",
+        annotation: "Expand selection to the current class",
+    },
+    CommandSpec {
+        id: CommandId::QueryReplace,
+        name: "query-replace",
+        annotation: "Preview and confirm text replacements in the current buffer",
+    },
+    CommandSpec {
+        id: CommandId::ShowKeybinds,
+        name: "show-keybinds",
+        annotation: "Show current-buffer keybindings popup",
+    },
+    CommandSpec {
         id: CommandId::Quit,
         name: "quit",
         annotation: "Exit editor",
@@ -464,6 +498,33 @@ enum PendingConfirm {
     ForceCloseBuffers { ids: Vec<usize> },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiredSortMode {
+    ModifiedDesc,
+    Alphabetical,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SemanticExpandTarget {
+    Function,
+    Argument,
+    Class,
+}
+
+#[derive(Clone, Debug)]
+struct PendingNewNote {
+    path: PathBuf,
+    title: Option<String>,
+    created_at: String,
+}
+
+#[derive(Clone, Debug)]
+struct PendingQueryReplace {
+    search: String,
+    replace: String,
+    matches: Vec<(usize, usize)>,
+}
+
 #[derive(Clone, Debug)]
 enum PendingDiredAction {
     Rename { source: PathBuf },
@@ -496,6 +557,7 @@ pub struct App {
     pub root_dir: PathBuf,
     dired_show_dotfiles: bool,
     dired_show_details: bool,
+    dired_sort_mode: DiredSortMode,
     git_branch: Option<String>,
     pub lsp: LspManager,
     lsp_completion_cache: Vec<Candidate>,
@@ -514,6 +576,8 @@ pub struct App {
     pending_confirm: Option<PendingConfirm>,
     pending_dired: Option<PendingDiredAction>,
     pending_agenda: Option<PendingAgendaState>,
+    pending_new_note: Option<PendingNewNote>,
+    pending_query_replace: Option<PendingQueryReplace>,
     pub calendar_popup: Option<CalendarPopupState>,
     dired_filter_query: Option<String>,
     dired_filter_preview_origin: Option<Option<String>>,
@@ -558,6 +622,7 @@ impl App {
             root_dir,
             dired_show_dotfiles: false,
             dired_show_details: false,
+            dired_sort_mode: DiredSortMode::ModifiedDesc,
             git_branch,
             lsp: LspManager::default(),
             lsp_completion_cache: Vec::new(),
@@ -581,6 +646,8 @@ impl App {
             pending_confirm: None,
             pending_dired: None,
             pending_agenda: None,
+            pending_new_note: None,
+            pending_query_replace: None,
             calendar_popup: None,
             dired_filter_query: None,
             dired_filter_preview_origin: None,
@@ -762,12 +829,87 @@ impl App {
             .collect()
     }
 
-    pub fn is_leader_pending(&self) -> bool {
-        matches!(self.pending_input, PendingInput::Leader)
+    pub fn is_leader_popup_visible(&self) -> bool {
+        matches!(
+            self.pending_input,
+            PendingInput::Leader
+                | PendingInput::LeaderHelp
+                | PendingInput::LeaderExpand
+                | PendingInput::ShowKeybinds
+        )
+    }
+
+    pub fn leader_popup_title(&self) -> &'static str {
+        match self.pending_input {
+            PendingInput::LeaderExpand => "Leader x",
+            PendingInput::ShowKeybinds => "Keybinds",
+            _ => "Leader",
+        }
     }
 
     pub fn is_dired_goto_pending(&self) -> bool {
         matches!(self.pending_input, PendingInput::DiredGoto)
+    }
+
+    pub fn leader_popup_entries(&self) -> Vec<&'static str> {
+        if matches!(self.pending_input, PendingInput::LeaderExpand) {
+            return vec![
+                "f            expand function",
+                "a            expand argument",
+                "c            expand class",
+                "Esc          cancel",
+            ];
+        }
+        let mut entries = vec![
+            "?            show this help",
+            "%            select whole buffer",
+            "a / k        agenda / capture",
+            "n / N        new-note / lines",
+            "c / C-c      find-file / buffers",
+            "r            ripgrep",
+            "C-v          query-replace",
+            "l            goto-line",
+            "x            expand-region submenu",
+            "h / v        split h / v",
+        ];
+        if self.editor.current().is_text_mode() {
+            entries.extend([
+                "s / S        regex-cursor / line-cursors",
+                "C-z          definition",
+                "C-A-Left     prev word end",
+                "C-A-Right    next word end",
+                "Home         text-start",
+                "PgUp/PgDn    top / end",
+            ]);
+        } else if self.editor.current().is_dired_mode() {
+            entries.extend([
+                "s            sort files",
+                "g            dired goto",
+                ". / t        dotfiles / details",
+                "Space        mark entry",
+                "Preview      right-side preview",
+            ]);
+        } else if self.editor.current().is_agenda_mode() {
+            entries.extend([
+                "Enter        open source task",
+                "x            toggle done",
+                "g            refresh agenda",
+            ]);
+        } else if self.editor.current().is_terminal_mode() {
+            entries.extend([
+                "F7           new terminal",
+                "C-S-v        paste clipboard",
+                "h / v        split h / v",
+            ]);
+        }
+        entries
+    }
+
+    pub fn query_replace_matches(&self) -> &[(usize, usize)] {
+        self.pending_query_replace
+            .as_ref()
+            .map(|pending| pending.matches.as_slice())
+            .unwrap_or(&[])
     }
 
     pub fn minibuffer_has_completions(&self) -> bool {
@@ -1147,6 +1289,8 @@ impl App {
         self.pending_confirm = None;
         self.pending_dired = None;
         self.pending_agenda = None;
+        self.pending_new_note = None;
+        self.pending_query_replace = None;
         self.dired_filter_preview_origin = None;
         self.quit_unsaved_queue.clear();
         self.kill_buffer_queue.clear();
@@ -1309,6 +1453,29 @@ impl App {
             | MinibufferMode::AgendaEditDueDate
             | MinibufferMode::AgendaEditCategory => {
                 self.resolve_agenda_edit_submit();
+            }
+            MinibufferMode::NewNoteTitle => {
+                self.resolve_new_note_title_submit();
+            }
+            MinibufferMode::QueryReplaceSearch => {
+                let search = self.minibuffer.input.clone();
+                if search.is_empty() {
+                    self.status = "Expected search text".to_string();
+                } else {
+                    self.open_query_replace_replace_prompt(search);
+                }
+            }
+            MinibufferMode::QueryReplaceReplace => {
+                if let Some(pending) = &mut self.pending_query_replace {
+                    pending.replace = self.minibuffer.input.clone();
+                    self.open_query_replace_confirm_prompt();
+                } else {
+                    self.status = "No pending query replace".to_string();
+                    self.focus = Focus::Editor;
+                }
+            }
+            MinibufferMode::QueryReplaceConfirm => {
+                self.status = "Type y or n".to_string();
             }
             MinibufferMode::JumpCharTarget => {
                 if let Some(ch) = self.minibuffer.input.chars().next() {
@@ -1486,6 +1653,22 @@ impl App {
             CommandId::ExpandRegion => {
                 self.expand_region();
             }
+            CommandId::ExpandRegionFunction => {
+                self.expand_region_semantic(SemanticExpandTarget::Function);
+            }
+            CommandId::ExpandRegionArgument => {
+                self.expand_region_semantic(SemanticExpandTarget::Argument);
+            }
+            CommandId::ExpandRegionClass => {
+                self.expand_region_semantic(SemanticExpandTarget::Class);
+            }
+            CommandId::QueryReplace => {
+                self.open_query_replace_search_prompt();
+            }
+            CommandId::ShowKeybinds => {
+                self.pending_input = PendingInput::ShowKeybinds;
+                self.status = "Keybindings".to_string();
+            }
             CommandId::Quit => {
                 self.request_quit();
             }
@@ -1602,7 +1785,11 @@ impl App {
             | MinibufferMode::AgendaEditDescription
             | MinibufferMode::AgendaEditDueDate
             | MinibufferMode::JumpCharTarget
-            | MinibufferMode::JumpCharHint => Vec::new(),
+            | MinibufferMode::JumpCharHint
+            | MinibufferMode::NewNoteTitle
+            | MinibufferMode::QueryReplaceSearch
+            | MinibufferMode::QueryReplaceReplace
+            | MinibufferMode::QueryReplaceConfirm => Vec::new(),
         };
 
         if !input.is_empty() && !matches!(mode, MinibufferMode::Ripgrep) {
@@ -1701,8 +1888,11 @@ impl App {
 
     fn open_terminal(&mut self, command: TerminalCommand, cwd: PathBuf) -> Result<()> {
         let id = self.editor.alloc_id();
-        let name = default_terminal_title();
-        let buffer = Buffer::terminal(id, name.clone());
+        let launch = terminal_launch_info(&command);
+        let mut buffer = Buffer::terminal(id, launch.title.clone());
+        if let MajorMode::Terminal(state) = &mut buffer.major_mode {
+            state.shell_name = launch.shell_name;
+        }
         let rows = self.viewport_rows.max(1) as u16;
         let cols = self.active_viewport_cols().max(1) as u16;
         let session = TerminalSession::spawn(command, &cwd, rows, cols)?;
@@ -2829,6 +3019,116 @@ impl App {
         self.status = format!("Expanded region to {} chars", end.saturating_sub(start));
     }
 
+    fn expand_region_semantic(&mut self, target: SemanticExpandTarget) {
+        let extension = self
+            .editor
+            .current()
+            .path
+            .as_ref()
+            .and_then(|path| path.extension())
+            .and_then(|ext| ext.to_str());
+        let cursor = self.editor.current().cursor;
+        let kind = match target {
+            SemanticExpandTarget::Function => crate::syntax::SemanticRegionKind::Function,
+            SemanticExpandTarget::Argument => crate::syntax::SemanticRegionKind::Argument,
+            SemanticExpandTarget::Class => crate::syntax::SemanticRegionKind::Class,
+        };
+        let Some((start, end)) = self
+            .syntax
+            .semantic_region(self.editor.current(), extension, cursor, kind)
+        else {
+            self.status = match target {
+                SemanticExpandTarget::Function => {
+                    "No treesitter function region at cursor".to_string()
+                }
+                SemanticExpandTarget::Argument => {
+                    "No treesitter argument region at cursor".to_string()
+                }
+                SemanticExpandTarget::Class => {
+                    "No treesitter class region at cursor".to_string()
+                }
+            };
+            return;
+        };
+        self.editor.current_mut().set_primary_selection(start, end);
+        self.ensure_cursor_visible();
+        self.status = match target {
+            SemanticExpandTarget::Function => "Expanded region to function".to_string(),
+            SemanticExpandTarget::Argument => "Expanded region to argument".to_string(),
+            SemanticExpandTarget::Class => "Expanded region to class".to_string(),
+        };
+    }
+
+    fn open_query_replace_search_prompt(&mut self) {
+        if !self.editor.current().is_text_mode() {
+            self.status = "Query replace works in text buffers only".to_string();
+            return;
+        }
+        self.pending_query_replace = None;
+        self.focus = Focus::Minibuffer(MinibufferMode::QueryReplaceSearch);
+        self.minibuffer.prompt = "query-replace search ".to_string();
+        self.minibuffer.input.clear();
+        self.minibuffer.candidates.clear();
+        self.minibuffer.selected = 0;
+        self.status = "Type the text to replace".to_string();
+    }
+
+    fn open_query_replace_replace_prompt(&mut self, search: String) {
+        self.pending_query_replace = Some(PendingQueryReplace {
+            search,
+            replace: String::new(),
+            matches: Vec::new(),
+        });
+        self.focus = Focus::Minibuffer(MinibufferMode::QueryReplaceReplace);
+        self.minibuffer.prompt = "query-replace with ".to_string();
+        self.minibuffer.input.clear();
+        self.minibuffer.candidates.clear();
+        self.minibuffer.selected = 0;
+        self.status = "Type replacement text".to_string();
+    }
+
+    fn open_query_replace_confirm_prompt(&mut self) {
+        let Some(pending) = &mut self.pending_query_replace else {
+            self.status = "No pending query replace".to_string();
+            self.focus = Focus::Editor;
+            return;
+        };
+        pending.matches = find_literal_matches(self.editor.current(), &pending.search);
+        let count = pending.matches.len();
+        self.focus = Focus::Minibuffer(MinibufferMode::QueryReplaceConfirm);
+        self.minibuffer.prompt = format!("Replace {count} matches? (y/n) ");
+        self.minibuffer.input.clear();
+        self.minibuffer.candidates.clear();
+        self.minibuffer.selected = 0;
+        self.status = format!("Found {count} matches");
+    }
+
+    fn resolve_query_replace_confirm(&mut self, confirm: bool) {
+        let Some(pending) = self.pending_query_replace.take() else {
+            self.status = "No pending query replace".to_string();
+            self.focus = Focus::Editor;
+            return;
+        };
+        if !confirm {
+            self.status = "Query replace cancelled".to_string();
+            self.focus = Focus::Editor;
+            return;
+        }
+        if pending.matches.is_empty() {
+            self.status = "No matches to replace".to_string();
+            self.focus = Focus::Editor;
+            return;
+        }
+        let buffer = self.editor.current_mut();
+        for (start, end) in pending.matches.iter().rev().copied() {
+            buffer.replace_range(start, end, &pending.replace);
+        }
+        self.on_current_buffer_changed();
+        self.ensure_cursor_visible();
+        self.status = format!("Replaced {} matches", pending.matches.len());
+        self.focus = Focus::Editor;
+    }
+
     pub fn selection_ranges(&self) -> Vec<(usize, usize)> {
         self.editor.current().selection_ranges()
     }
@@ -2902,10 +3202,34 @@ impl App {
             self.status = "Home directory is not available".to_string();
             return;
         };
-        let path = notes_dir.join(crate::app::agenda::current_note_filename());
-        self.pending_confirm = Some(PendingConfirm::CreateNote(path.clone()));
+        self.pending_new_note = Some(PendingNewNote {
+            path: notes_dir.join(crate::app::agenda::note_filename_with_title(None)),
+            title: None,
+            created_at: crate::app::agenda::current_note_created_at(),
+        });
+        self.focus = Focus::Minibuffer(MinibufferMode::NewNoteTitle);
+        self.minibuffer.prompt = "new-note title (optional) ".to_string();
+        self.minibuffer.input.clear();
+        self.minibuffer.candidates.clear();
+        self.minibuffer.selected = 0;
+        self.status = "Type an optional note title and press Enter".to_string();
+    }
+
+    fn resolve_new_note_title_submit(&mut self) {
+        let Some(pending) = &mut self.pending_new_note else {
+            self.status = "No pending note path".to_string();
+            self.focus = Focus::Editor;
+            return;
+        };
+        let title = self.minibuffer.input.trim();
+        pending.title = (!title.is_empty()).then(|| title.to_string());
+        if let Some(notes_dir) = crate::app::agenda::notes_directory() {
+            pending.path =
+                notes_dir.join(crate::app::agenda::note_filename_with_title(pending.title.as_deref()));
+        }
+        self.pending_confirm = Some(PendingConfirm::CreateNote(pending.path.clone()));
         self.focus = Focus::Minibuffer(MinibufferMode::ConfirmCreateNote);
-        self.minibuffer.prompt = format!("Create new note {}? (y/n) ", path.display());
+        self.minibuffer.prompt = format!("Create new note {}? (y/n) ", pending.path.display());
         self.minibuffer.input.clear();
         self.minibuffer.candidates.clear();
         self.minibuffer.selected = 0;
@@ -2923,6 +3247,7 @@ impl App {
             self.focus = Focus::Editor;
             return;
         }
+        let existed_before = path.exists();
         if let Some(parent) = path.parent()
             && let Err(err) = self.fs.create_dir_all(parent)
         {
@@ -2936,6 +3261,19 @@ impl App {
             self.status = format!("Failed to create {}: {err}", path.display());
             self.focus = Focus::Editor;
             return;
+        }
+        if let Some(pending) = self.pending_new_note.take()
+            && !existed_before
+        {
+            let template =
+                crate::app::agenda::new_note_template(pending.title.as_deref(), &pending.created_at);
+            if self.editor.find_buffer_by_path(&path).is_none()
+                && let Err(err) = fs::write(&path, template)
+            {
+                self.status = format!("Failed to initialize {}: {err}", path.display());
+                self.focus = Focus::Editor;
+                return;
+            }
         }
         let _ = self.open_path(path);
     }
@@ -3224,6 +3562,24 @@ fn comment_tokens_for_path(path: Option<&Path>) -> (&'static str, &'static str) 
         Some("tex" | "cls" | "sty") => ("% ", ""),
         _ => ("# ", ""),
     }
+}
+
+fn find_literal_matches(buffer: &Buffer, needle: &str) -> Vec<(usize, usize)> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let haystack = buffer.text.to_string();
+    let mut out = Vec::new();
+    let mut byte_start = 0usize;
+    while let Some(rel) = haystack[byte_start..].find(needle) {
+        let start_byte = byte_start + rel;
+        let end_byte = start_byte + needle.len();
+        let start = haystack[..start_byte].chars().count();
+        let end = haystack[..end_byte].chars().count();
+        out.push((start, end));
+        byte_start = end_byte;
+    }
+    out
 }
 
 fn restore_terminal(mut terminal: Terminal<CrosstermBackend<Stdout>>) -> Result<()> {

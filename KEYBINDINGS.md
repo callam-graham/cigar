@@ -17,17 +17,18 @@
 ## Major Modes
 - `Text` mode: Existing editing keybindings and text operations
 - Markdown files do not auto-pair single quotes
-- In markdown files, pressing `Enter` on a `-` list item continues the list; pressing `Enter` on an empty `-` item exits the list
+- In markdown files, pressing `Enter` on a `-` list item continues the list; `- [ ]` and `- [x]` continue as a new `- [ ]` todo item; pressing `Enter` on an empty `-` item exits the list
 - `Dired` mode: Directory browser as a normal text buffer
-- `Agenda` mode: Markdown-backed task summary sourced from `~/Notes/agenda.md`
+- `Agenda` mode: Markdown-backed task summary sourced from `~/Documents/agenda.md` on Linux and `~/Notes/agenda.md` on Windows
 - `Terminal` mode: Built-in shell buffer backed by a PTY on Linux and ConPTY on Windows
 - Universal bindings in all major modes: `F2`, `F3`, `F4`, `F5`, plus consult flows (`consult-buffer`, `consult-find`, `consult-ripgrep`, `consult-line`, `consult-mark`)
-- `M-x new-note`: Create and open a timestamped markdown note in `~/Notes`
+- `M-x new-note`: Create and open a timestamped markdown note in `~/Documents/Notes` on Linux and `~/Notes` on Windows, with an optional title appended to the filename and front matter added to the file
 
 ## Navigation and Selection
 - `Left` / `Right` / `Up` / `Down`: Move cursor
 - `Shift` + movement key: Extend selection
 - `Ctrl+Left` / `Ctrl+Right`: Move by word
+- `Ctrl+Alt+Left` / `Ctrl+Alt+Right`: Move to the end of the previous / next word
 - `Home` / `End`: Move to line start/end
 - `PageUp` / `PageDown`: Move by half page
 - `F3`: Center screen on current cursor line
@@ -41,6 +42,7 @@
 - `Shift+C`: Copy selected full path(s) to clipboard text
 - `.`: Toggle hidden dotfiles visibility
 - `t`: Toggle details columns (size + last modified date)
+- `s`: Toggle file sort between modified-date order and alphabetical order; directories stay first and stay alphabetized
 - `Ctrl+C`: Stage marked entries (or current entry) for copy
 - `Ctrl+X`: Stage marked entries (or current entry) for move
 - `Ctrl+V`: Paste staged entries into current dired directory
@@ -57,18 +59,21 @@
   - `g .`: `~/.dotfiles`
   - `g p`: `~/Projects`
   - `g d`: `~/Documents`
+  - `g n`: `~/Documents/Notes`
   - `g o`: `~/Documents/Obsidian`
   - `g h`: `~`
   - `g s`: `/mnt/ssd1`
-  - `g n`: `/mnt/data1`
+  - `g Shift+N`: `/mnt/data1`
   - `g Shift+D`: `~/Downloads`
   - `g c`: `~/Projects/cigar`
   - `g t`: `~/Projects/project`
 - Only one dired buffer is kept open at a time (opening another reuses it)
+- Dired shows a preview pane on the right for the highlighted file or directory contents
+- Very large files and common binary/archive/media files are skipped by the preview pane
 - `consult-ripgrep` / `consult-find` run relative to the current dired directory
 
 ## Agenda Mode
-- Tasks are read from `~/Notes/agenda.md`
+- Tasks are read from `~/Documents/agenda.md` on Linux and `~/Notes/agenda.md` on Windows
 - If the agenda file does not exist, opening/capturing prompts to create it
 - The agenda summary is grouped by category with a header for each category
 - Refreshing agenda (`g`) rebuilds the summary from pending tasks in `agenda.md`
@@ -108,6 +113,9 @@
 - `Alt+Up` / `Alt+Down`: Add cursor above / below (repeat to keep extending)
 - `Ctrl+Alt+L`: Clear secondary cursors
 - `Ctrl+Alt+N`: Expand region
+- `M-x expand-region-function`: Expand selection to the current treesitter function when supported
+- `M-x expand-region-argument`: Expand selection to the current treesitter argument when supported
+- `M-x expand-region-class`: Expand selection to the current treesitter class/struct when supported
 
 ## Macros
 - `Ctrl+Alt+V`: Toggle macro recording (start/stop)
@@ -115,15 +123,21 @@
 
 ## Leader Chord
 Press `Ctrl+Alt+C`, then one of:
+- `?`: Show the leader help popup for the current buffer
+- `%`: Select the whole buffer
 - `a`: Open agenda summary
 - `k`: Capture agenda task
-- `n`: Create a new timestamped markdown note in `~/Notes`
+- `n`: Create a new timestamped markdown note in `~/Documents/Notes` on Linux and `~/Notes` on Windows
 - `Ctrl+Alt+C`: Buffer picker (`consult-buffer`)
 - `c`: Find file (`consult-find`)
 - `r`: Ripgrep picker (`consult-ripgrep`)
+- `q`: Quit
+- `Ctrl+V`: Query replace
 - `s`: Regex multi-cursor prompt
 - `Shift+S`: Add cursors on each line in current selection
 - `l`: Goto-line number prompt
+- `x`: Open the expand-region submenu
+- After `x`: `f` function, `a` argument, `c` class
 - `Shift+N`: Toggle line numbers (`off` -> `relative` -> `absolute`)
 - `Home`: Move to first non-whitespace column on the current line
 - `h`: Horizontal split
@@ -137,8 +151,10 @@ Press `Ctrl+Alt+C`, then one of:
 
 ## Commands
 - `M-x agenda`: Open agenda summary
-- `M-x agenda-capture`: Capture a task into `~/Notes/agenda.md`
-- `M-x new-note`: Create and open a timestamped markdown note in `~/Notes`
+- `M-x agenda-capture`: Capture a task into `~/Documents/agenda.md` on Linux and `~/Notes/agenda.md` on Windows
+- `M-x new-note`: Prompt for an optional title, create a timestamped markdown note in `~/Documents/Notes` on Linux and `~/Notes` on Windows, and add note metadata/front matter
+- `M-x query-replace`: Prompt for search text and replacement text, preview all matches in the current file, then confirm before replacing
+- `M-x show-keybinds`: Show the current-buffer keybinding popup
 - `M-x terminal`: Open a terminal buffer using the default shell
 
 ## Minibuffer

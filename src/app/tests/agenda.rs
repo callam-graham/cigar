@@ -21,6 +21,14 @@ impl EnvGuard {
         }
         Self { key, previous }
     }
+
+    fn remove(key: &'static str) -> Self {
+        let previous = std::env::var_os(key);
+        unsafe {
+            std::env::remove_var(key);
+        }
+        Self { key, previous }
+    }
 }
 
 impl Drop for EnvGuard {
@@ -157,9 +165,15 @@ fn leader_n_creates_timestamped_note_in_notes_directory() {
     ));
     app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
 
+    assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::NewNoteTitle));
+
+    for ch in "Meeting Notes".chars() {
+        app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
     assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::ConfirmCreateNote));
-    assert!(app.minibuffer.prompt.contains("Create new note"));
-    assert!(app.minibuffer.prompt.contains(".md"));
+    assert!(app.minibuffer.prompt.contains("meeting-notes.md"));
 
     app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
 
@@ -172,6 +186,44 @@ fn leader_n_creates_timestamped_note_in_notes_directory() {
     assert!(current_path.starts_with(&notes_dir));
     assert_eq!(current_path.extension().and_then(|ext| ext.to_str()), Some("md"));
     assert!(current_path.exists());
+    assert!(
+        current_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .contains("meeting-notes")
+    );
+    let note_text = fs::read_to_string(&current_path).expect("read note");
+    assert!(note_text.contains("title: Meeting Notes"));
+    assert!(note_text.contains("created: "));
+
+    let _ = fs::remove_dir_all(home);
+}
+
+#[test]
+#[cfg(not(windows))]
+fn agenda_path_defaults_to_documents_on_linux() {
+    let _lock = lock_agenda_env();
+    let home = unique_tmp_dir();
+    let _home_guard = EnvGuard::set("HOME", &home);
+    let _agenda_guard = EnvGuard::remove("CIGAR_AGENDA_PATH");
+
+    let path = crate::app::agenda::agenda_file_path().expect("agenda path");
+    assert_eq!(path, home.join("Documents").join("agenda.md"));
+
+    let _ = fs::remove_dir_all(home);
+}
+
+#[test]
+#[cfg(not(windows))]
+fn notes_directory_defaults_to_documents_notes_on_linux() {
+    let _lock = lock_agenda_env();
+    let home = unique_tmp_dir();
+    let _home_guard = EnvGuard::set("HOME", &home);
+    let _notes_guard = EnvGuard::remove("CIGAR_NOTES_DIR");
+
+    let path = crate::app::agenda::notes_directory().expect("notes dir");
+    assert_eq!(path, home.join("Documents").join("Notes"));
 
     let _ = fs::remove_dir_all(home);
 }

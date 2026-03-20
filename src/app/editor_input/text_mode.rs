@@ -57,6 +57,16 @@ pub(super) fn classify(
         {
             EditorAction::AddCursorBelow
         }
+        (KeyCode::Left, m)
+            if m.contains(KeyModifiers::CONTROL) && m.contains(KeyModifiers::ALT) =>
+        {
+            EditorAction::MoveWordEndLeft { selecting }
+        }
+        (KeyCode::Right, m)
+            if m.contains(KeyModifiers::CONTROL) && m.contains(KeyModifiers::ALT) =>
+        {
+            EditorAction::MoveWordEndRight { selecting }
+        }
         (KeyCode::Left, m) if m.contains(KeyModifiers::CONTROL) => {
             EditorAction::MoveWordLeft { selecting }
         }

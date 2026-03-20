@@ -96,14 +96,28 @@ pub(super) fn notes_directory() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("CIGAR_NOTES_DIR") {
         return Some(PathBuf::from(path));
     }
-    agenda_home_dir().map(|home| home.join("Notes"))
+    #[cfg(windows)]
+    {
+        agenda_home_dir().map(|home| home.join("Notes"))
+    }
+    #[cfg(not(windows))]
+    {
+        agenda_home_dir().map(|home| home.join("Documents").join("Notes"))
+    }
 }
 
 pub(super) fn agenda_file_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("CIGAR_AGENDA_PATH") {
         return Some(PathBuf::from(path));
     }
-    notes_directory().map(|dir| dir.join(AGENDA_FILE_NAME))
+    #[cfg(windows)]
+    {
+        notes_directory().map(|dir| dir.join(AGENDA_FILE_NAME))
+    }
+    #[cfg(not(windows))]
+    {
+        agenda_home_dir().map(|home| home.join("Documents").join(AGENDA_FILE_NAME))
+    }
 }
 
 pub(super) fn agenda_priority_sort_key(priority: AgendaPriority) -> usize {
@@ -337,6 +351,66 @@ pub(super) fn current_note_filename() -> String {
         now.minute(),
         now.second()
     )
+}
+
+pub(super) fn current_note_created_at() -> String {
+    let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        now.year(),
+        now.month() as u8,
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second()
+    )
+}
+
+pub(super) fn note_filename_with_title(title: Option<&str>) -> String {
+    let base = current_note_filename();
+    let stem = base.strip_suffix(".md").unwrap_or(base.as_str());
+    let suffix = title
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .map(slugify_note_title)
+        .filter(|slug| !slug.is_empty());
+    match suffix {
+        Some(slug) => format!("{stem}-{slug}.md"),
+        None => format!("{stem}.md"),
+    }
+}
+
+pub(super) fn new_note_template(title: Option<&str>, created_at: &str) -> String {
+    let mut lines = vec![
+        "---".to_string(),
+        format!("created: {created_at}"),
+    ];
+    if let Some(title) = title.map(str::trim).filter(|title| !title.is_empty()) {
+        lines.push(format!("title: {title}"));
+    }
+    lines.push("tags: []".to_string());
+    lines.push("---".to_string());
+    lines.push(String::new());
+    if let Some(title) = title.map(str::trim).filter(|title| !title.is_empty()) {
+        lines.push(format!("# {title}"));
+        lines.push(String::new());
+    }
+    lines.join("\n")
+}
+
+fn slugify_note_title(title: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    slug.trim_matches('-').to_string()
 }
 
 pub(super) fn current_local_date() -> Date {

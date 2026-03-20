@@ -1,9 +1,17 @@
 use ratatui::style::Style;
 use ratatui::text::{Line, Span, Text};
+use tree_sitter::{Language, Parser};
 use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter};
 
 use crate::editor::Buffer;
 use crate::theme::Theme;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SemanticRegionKind {
+    Function,
+    Argument,
+    Class,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct HighlightCacheKey {
@@ -70,6 +78,35 @@ impl SyntaxEngine {
         self.cache_key = Some(key);
         self.cache_text = highlighted.clone();
         highlighted
+    }
+
+    pub fn semantic_region(
+        &self,
+        buffer: &Buffer,
+        extension: Option<&str>,
+        cursor: usize,
+        kind: SemanticRegionKind,
+    ) -> Option<(usize, usize)> {
+        let language = parser_language(extension)?;
+        let mut parser = Parser::new();
+        parser.set_language(&language).ok()?;
+        let source = buffer.text.to_string();
+        let tree = parser.parse(&source, None)?;
+        let cursor_byte = char_to_byte_idx(&source, cursor);
+        let mut node = tree
+            .root_node()
+            .descendant_for_byte_range(cursor_byte, cursor_byte)?;
+
+        loop {
+            if matches_semantic_node(node.kind(), kind) {
+                let start = source[..node.start_byte()].chars().count();
+                let end = source[..node.end_byte()].chars().count();
+                if start < end {
+                    return Some((start, end));
+                }
+            }
+            node = node.parent()?;
+        }
     }
 
     fn highlight_source(&self, source: &str, language_key: Option<&str>) -> Text<'static> {
@@ -161,6 +198,50 @@ fn language_key(extension: Option<&str>) -> Option<&'static str> {
         return Some("json");
     }
     None
+}
+
+fn parser_language(extension: Option<&str>) -> Option<Language> {
+    match language_key(extension)? {
+        "rust" => Some(tree_sitter_rust::LANGUAGE.into()),
+        "python" => Some(tree_sitter_python::LANGUAGE.into()),
+        "javascript" => Some(tree_sitter_javascript::LANGUAGE.into()),
+        "html" => Some(tree_sitter_html::LANGUAGE.into()),
+        "xml" => Some(tree_sitter_xml::LANGUAGE_XML.into()),
+        "toml" => Some(tree_sitter_toml_ng::LANGUAGE.into()),
+        "yaml" => Some(tree_sitter_yaml::LANGUAGE.into()),
+        "json" => Some(tree_sitter_json::LANGUAGE.into()),
+        _ => None,
+    }
+}
+
+fn matches_semantic_node(kind_name: &str, kind: SemanticRegionKind) -> bool {
+    match kind {
+        SemanticRegionKind::Function => {
+            kind_name.contains("function")
+                || kind_name.contains("method")
+                || kind_name == "function_definition"
+                || kind_name == "method_definition"
+        }
+        SemanticRegionKind::Argument => {
+            kind_name.contains("argument")
+                || kind_name == "arguments"
+                || kind_name == "parameter"
+                || kind_name == "parameters"
+        }
+        SemanticRegionKind::Class => {
+            kind_name.contains("class")
+                || kind_name == "struct_item"
+                || kind_name == "impl_item"
+        }
+    }
+}
+
+fn char_to_byte_idx(source: &str, char_idx: usize) -> usize {
+    source
+        .char_indices()
+        .nth(char_idx)
+        .map(|(idx, _)| idx)
+        .unwrap_or(source.len())
 }
 
 fn setup_rust_config() -> Option<HighlightConfiguration> {

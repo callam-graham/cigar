@@ -130,6 +130,37 @@ fn dired_dotfiles_toggle_controls_visibility() {
 }
 
 #[test]
+fn dired_sort_toggle_keeps_directories_first_and_reorders_files() {
+    let tmp = unique_tmp_dir();
+    let dir = tmp.join("dir");
+    let subdir = dir.join("aaa");
+    fs::create_dir_all(&subdir).expect("mkdir");
+    fs::write(dir.join("z-last.txt"), "z\n").expect("write z");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    fs::write(dir.join("a-first.txt"), "a\n").expect("write a");
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    let initial = app.editor.current().text.to_string();
+    let dir_pos = initial.find("aaa/").expect("dir row");
+    let newer_file_pos = initial.find("a-first.txt").expect("newer file row");
+    let older_file_pos = initial.find("z-last.txt").expect("older file row");
+    assert!(dir_pos < newer_file_pos);
+    assert!(newer_file_pos < older_file_pos);
+
+    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::NONE));
+
+    let sorted = app.editor.current().text.to_string();
+    let dir_pos = sorted.find("aaa/").expect("dir row");
+    let alpha_a = sorted.find("a-first.txt").expect("a row");
+    let alpha_z = sorted.find("z-last.txt").expect("z row");
+    assert!(dir_pos < alpha_a);
+    assert!(alpha_a < alpha_z);
+    assert!(app.status.contains("files A-Z"));
+
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
 fn dired_details_toggle_changes_rendered_line() {
     let tmp = unique_tmp_dir();
     let dir = tmp.join("dir");
