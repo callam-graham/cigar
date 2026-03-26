@@ -11,6 +11,7 @@ pub(super) struct PaneState {
     pub(super) buffer_id: usize,
     pub(super) viewport_top: usize,
     pub(super) viewport_left: usize,
+    pub(super) viewport_rows: usize,
     pub(super) viewport_cols: usize,
 }
 
@@ -93,16 +94,24 @@ impl App {
 
     pub(crate) fn update_pane_viewport_size(&mut self, pane: usize, rows: usize, cols: usize) {
         let buffer_id = self.pane_state(pane).map(|state| state.buffer_id);
+        let rows = rows.max(1);
+        let cols = cols.max(1);
+        let size_changed = self
+            .pane_state(pane)
+            .map(|state| state.viewport_rows != rows || state.viewport_cols != cols)
+            .unwrap_or(false);
         if pane == self.active_pane {
-            self.viewport_rows = rows.max(1);
+            self.viewport_rows = rows;
         }
         if let Some(state) = self.pane_state_mut(pane) {
-            state.viewport_cols = cols.max(1);
+            state.viewport_rows = rows;
+            state.viewport_cols = cols;
         }
-        if let Some(buffer_id) = buffer_id
+        if size_changed
+            && let Some(buffer_id) = buffer_id
             && let Some(session) = self.terminal_sessions.get_mut(&buffer_id)
         {
-            session.resize(rows.max(1) as u16, cols.max(1) as u16);
+            session.resize(rows as u16, cols as u16);
         }
         if pane == self.active_pane {
             self.ensure_cursor_visible();
@@ -204,6 +213,7 @@ impl App {
                 buffer_id,
                 viewport_top: self.active_viewport_top(),
                 viewport_left: self.active_viewport_left(),
+                viewport_rows: self.viewport_rows.max(1),
                 viewport_cols: self.active_viewport_cols(),
             });
         }

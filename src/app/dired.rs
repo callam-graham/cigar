@@ -20,6 +20,21 @@ use super::*;
 use crate::editor::{Buffer, DiredEntry, DiredState, MajorMode};
 
 const DIRED_PREVIEW_MAX_BYTES: u64 = 2 * 1024 * 1024;
+const IMAGE_EXTENSIONS: &[&str] = &[
+    "avif", "bmp", "gif", "jpeg", "jpg", "png", "svg", "tif", "tiff", "webp",
+];
+const VIDEO_EXTENSIONS: &[&str] = &["avi", "m4v", "mkv", "mov", "mp4", "mpeg", "mpg", "webm"];
+
+fn external_media_program(path: &Path) -> Option<&'static str> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    if IMAGE_EXTENSIONS.contains(&extension.as_str()) {
+        Some("feh")
+    } else if VIDEO_EXTENSIONS.contains(&extension.as_str()) {
+        Some("mpv")
+    } else {
+        None
+    }
+}
 
 fn sort_dired_entries(entries: &mut [DiredEntry], mode: DiredSortMode) {
     entries.sort_by(|a, b| match (a.is_dir, b.is_dir) {
@@ -879,7 +894,28 @@ impl App {
             self.dired_prompt_extract_confirmation(path, format);
             return;
         }
+        if !is_dir && let Some(program) = external_media_program(&path) {
+            self.open_external_path(program, &path);
+            return;
+        }
         let _ = self.open_path(path);
+    }
+
+    fn open_external_path(&mut self, program: &str, path: &Path) {
+        match self.external_launcher.open(program, path) {
+            Ok(()) => {
+                self.status_info(format!("Opened {} in {program}", path.display()));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                self.status_error(format!("{program} is not installed"));
+            }
+            Err(err) => {
+                self.status_error(format!(
+                    "Failed to open {} in {program}: {err}",
+                    path.display()
+                ));
+            }
+        }
     }
 
     fn dired_selected_paths(&self) -> Vec<PathBuf> {

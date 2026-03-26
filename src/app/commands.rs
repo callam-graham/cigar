@@ -320,6 +320,22 @@ pub(super) const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         spec: CommandSpec {
+            id: CommandId::CopyToSystemClipboard,
+            name: "copy-to-system-clipboard",
+            annotation: "Copy selected text to the OS clipboard",
+        },
+        handler: copy_to_system_clipboard,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::PasteFromSystemClipboard,
+            name: "paste-from-system-clipboard",
+            annotation: "Paste text from the OS clipboard",
+        },
+        handler: paste_from_system_clipboard,
+    },
+    CommandEntry {
+        spec: CommandSpec {
             id: CommandId::Quit,
             name: "quit",
             annotation: "Exit editor",
@@ -401,4 +417,12 @@ fn expand_region_class(app: &mut App) {
 fn show_keybinds(app: &mut App) {
     app.pending_input = PendingInput::ShowKeybinds;
     app.status = "Keybindings".to_string();
+}
+
+fn copy_to_system_clipboard(app: &mut App) {
+    app.copy_to_system_clipboard();
+}
+
+fn paste_from_system_clipboard(app: &mut App) {
+    app.paste_from_system_clipboard();
 }

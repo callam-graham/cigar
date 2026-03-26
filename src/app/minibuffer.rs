@@ -87,8 +87,7 @@ impl MinibufferController {
             | MinibufferMode::GotoLine
             | MinibufferMode::MarkPicker
             | MinibufferMode::ThemePicker
-            | MinibufferMode::Ripgrep
-            | MinibufferMode::LspCompletion => {
+            | MinibufferMode::Ripgrep => {
                 let action = app.selected_minibuffer_candidate_action(mode);
                 if let Some(action) = action {
                     app.execute_candidate(action);
@@ -315,7 +314,6 @@ impl MinibufferController {
             MinibufferMode::ThemePicker => app.theme_candidates(),
             MinibufferMode::FindFile => app.find_file_candidates(),
             MinibufferMode::Ripgrep => app.ripgrep_candidates(),
-            MinibufferMode::LspCompletion => app.lsp_completion_candidates(),
             MinibufferMode::AgendaCaptureCategory | MinibufferMode::AgendaEditCategory => {
                 app.agenda_categories_candidates()
             }

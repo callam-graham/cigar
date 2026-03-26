@@ -2,11 +2,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, Stdout};
 use std::path::{Path, PathBuf};
-use std::process::Command as ProcessCommand;
+use std::process::{Command as ProcessCommand, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::editor::{Buffer, EditorState, MajorMode};
-use crate::lsp::{CompletionItemData, DiagnosticItem, LspManager};
+use crate::lsp::{CompletionItemData, DiagnosticItem, InlayHintItem, LspManager};
 use crate::syntax::SyntaxEngine;
 use crate::text_metrics::char_col_to_screen_col;
 use crate::theme::{THEMES, Theme, default_theme, find_theme};
@@ -55,6 +55,7 @@ const MAX_CANDIDATES: usize = 200;
 const JUMP_ALPHABET: &str = "123456789";
 const RIPGREP_DEBOUNCE_MS: u64 = 120;
 const LSP_CHANGE_DEBOUNCE_MS: u64 = 200;
+const INLINE_HINT_DEBOUNCE_MS: u64 = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Focus {
@@ -84,7 +85,6 @@ pub enum MinibufferMode {
     ConfirmDiredArchive,
     ConfirmDiredExtract,
     Ripgrep,
-    LspCompletion,
     JumpCharTarget,
     JumpCharHint,
     RegexMultiCursor,
@@ -157,6 +157,8 @@ pub enum CommandId {
     ExpandRegionClass,
     QueryReplace,
     ShowKeybinds,
+    CopyToSystemClipboard,
+    PasteFromSystemClipboard,
     Quit,
 }
 
@@ -180,7 +182,6 @@ pub enum CandidateAction {
         col: usize,
     },
     Theme(String),
-    Completion(CompletionItemData),
 }
 
 #[derive(Clone, Debug)]
@@ -324,6 +325,24 @@ struct PendingQueryReplace {
 }
 
 #[derive(Clone, Debug)]
+struct CompletionPopupState {
+    items: Vec<CompletionItemData>,
+    selected: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct InlineLspState {
+    path: Option<PathBuf>,
+    text_revision: u64,
+    diagnostics: Vec<DiagnosticItem>,
+    inlay_hints: Vec<InlayHintItem>,
+    last_hint_request: Option<Instant>,
+    pending_hint_request_id: Option<i64>,
+    pending_hint_path: Option<PathBuf>,
+    pending_hint_revision: u64,
+}
+
+#[derive(Clone, Debug)]
 enum PendingDiredAction {
     Rename { source: PathBuf },
     Add { cwd: PathBuf },
@@ -337,6 +356,136 @@ enum PendingAgendaState {
     Create(PendingAgendaAction),
     Capture(PendingAgendaCapture),
     Edit(PendingAgendaEdit),
+}
+
+trait ExternalLauncher {
+    fn open(&self, program: &str, path: &Path) -> io::Result<()>;
+}
+
+#[derive(Default)]
+struct ProcessExternalLauncher;
+
+impl ExternalLauncher for ProcessExternalLauncher {
+    fn open(&self, program: &str, path: &Path) -> io::Result<()> {
+        ProcessCommand::new(program)
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+    }
+}
+
+trait SystemClipboard {
+    fn write_text(&self, text: &str) -> io::Result<()>;
+    fn read_text(&self) -> io::Result<String>;
+}
+
+#[derive(Default)]
+struct ProcessSystemClipboard;
+
+impl ProcessSystemClipboard {
+    #[cfg(target_os = "macos")]
+    fn write_candidates() -> &'static [(&'static str, &'static [&'static str])] {
+        &[("pbcopy", &[])]
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn write_candidates() -> &'static [(&'static str, &'static [&'static str])] {
+        &[
+            ("wl-copy", &[]),
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+        ]
+    }
+
+    #[cfg(windows)]
+    fn write_candidates() -> &'static [(&'static str, &'static [&'static str])] {
+        &[("clip", &[])]
+    }
+
+    #[cfg(target_os = "macos")]
+    fn read_candidates() -> &'static [(&'static str, &'static [&'static str])] {
+        &[("pbpaste", &[])]
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn read_candidates() -> &'static [(&'static str, &'static [&'static str])] {
+        &[
+            ("wl-paste", &["--no-newline"]),
+            ("xclip", &["-selection", "clipboard", "-o"]),
+            ("xsel", &["--clipboard", "--output"]),
+        ]
+    }
+
+    #[cfg(windows)]
+    fn read_candidates() -> &'static [(&'static str, &'static [&'static str])] {
+        &[(
+            "powershell",
+            &["-NoProfile", "-Command", "Get-Clipboard -Raw"],
+        )]
+    }
+}
+
+impl SystemClipboard for ProcessSystemClipboard {
+    fn write_text(&self, text: &str) -> io::Result<()> {
+        let mut last_err = None;
+        for (program, args) in Self::write_candidates() {
+            let mut child = match ProcessCommand::new(program)
+                .args(*args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(child) => child,
+                Err(err) => {
+                    last_err = Some(err);
+                    continue;
+                }
+            };
+            if let Some(stdin) = child.stdin.as_mut() {
+                use std::io::Write as _;
+                if let Err(err) = stdin.write_all(text.as_bytes()) {
+                    last_err = Some(err);
+                    let _ = child.kill();
+                    continue;
+                }
+            }
+            match child.wait() {
+                Ok(status) if status.success() => return Ok(()),
+                Ok(status) => {
+                    last_err = Some(io::Error::other(format!(
+                        "{program} exited with status {status}"
+                    )))
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err
+            .unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "clipboard tool not found")))
+    }
+
+    fn read_text(&self) -> io::Result<String> {
+        let mut last_err = None;
+        for (program, args) in Self::read_candidates() {
+            match ProcessCommand::new(program).args(*args).output() {
+                Ok(output) if output.status.success() => {
+                    return Ok(String::from_utf8_lossy(&output.stdout).to_string());
+                }
+                Ok(output) => {
+                    last_err = Some(io::Error::other(format!(
+                        "{program} exited with status {}",
+                        output.status
+                    )));
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err
+            .unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "clipboard tool not found")))
+    }
 }
 
 pub struct App {
@@ -358,7 +507,6 @@ pub struct App {
     dired_sort_mode: DiredSortMode,
     git_branch: Option<String>,
     pub lsp: LspManager,
-    lsp_completion_cache: Vec<Candidate>,
     viewport_rows: usize,
     pending_input: PendingInput,
     split_orientation: Option<SplitOrientation>,
@@ -389,8 +537,12 @@ pub struct App {
     ripgrep_cache_results: Vec<Candidate>,
     ripgrep_last_compute: Option<Instant>,
     pending_lsp_change: Option<PendingLspChange>,
+    completion_popup: Option<CompletionPopupState>,
+    inline_lsp: InlineLspState,
     terminal_sessions: HashMap<usize, TerminalSession>,
     fs: Box<dyn FileSystem>,
+    external_launcher: Box<dyn ExternalLauncher>,
+    system_clipboard: Box<dyn SystemClipboard>,
 }
 
 impl App {
@@ -423,7 +575,6 @@ impl App {
             dired_sort_mode: DiredSortMode::ModifiedDesc,
             git_branch,
             lsp: LspManager::default(),
-            lsp_completion_cache: Vec::new(),
             viewport_rows: 1,
             pending_input: PendingInput::None,
             split_orientation: None,
@@ -431,6 +582,7 @@ impl App {
                 buffer_id: initial_buffer_id,
                 viewport_top: 0,
                 viewport_left: 0,
+                viewport_rows: 1,
                 viewport_cols: 1,
             },
             secondary_pane: None,
@@ -459,8 +611,12 @@ impl App {
             ripgrep_cache_results: Vec::new(),
             ripgrep_last_compute: None,
             pending_lsp_change: None,
+            completion_popup: None,
+            inline_lsp: InlineLspState::default(),
             terminal_sessions: HashMap::new(),
             fs: Box::new(RealFileSystem),
+            external_launcher: Box::new(ProcessExternalLauncher),
+            system_clipboard: Box::new(ProcessSystemClipboard),
         };
         if let Some(path) = initial_path {
             app.open_path(path)?;
@@ -476,16 +632,31 @@ impl App {
     }
 
     fn run_loop(&mut self, terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
+        let mut needs_redraw = true;
         while self.running {
-            self.poll_terminal_sessions();
+            let terminal_changed = self.poll_terminal_sessions();
             self.flush_pending_lsp_changes(false);
-            self.lsp.poll();
-            terminal.draw(|frame| crate::ui::draw(frame, self))?;
+            let lsp_changed = self.lsp.poll();
+            let inline_changed = if self.editor.current().is_text_mode()
+                || self.inline_lsp.pending_hint_request_id.is_some()
+                || !self.inline_lsp.diagnostics.is_empty()
+                || !self.inline_lsp.inlay_hints.is_empty()
+            {
+                self.refresh_inline_lsp_state(false)
+            } else {
+                false
+            };
+            needs_redraw |= terminal_changed || lsp_changed || inline_changed;
+            if needs_redraw {
+                terminal.draw(|frame| crate::ui::draw(frame, self))?;
+                needs_redraw = false;
+            }
             if event::poll(Duration::from_millis(POLL_MS))?
                 && let Event::Key(key) = event::read()?
                 && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
             {
                 self.handle_key(key);
+                needs_redraw = true;
             }
         }
         Ok(())
@@ -722,6 +893,31 @@ impl App {
         self.line_number_mode
     }
 
+    pub fn completion_popup(&self) -> Option<&[CompletionItemData]> {
+        self.completion_popup
+            .as_ref()
+            .map(|popup| popup.items.as_slice())
+    }
+
+    pub fn completion_popup_selected(&self) -> usize {
+        self.completion_popup
+            .as_ref()
+            .map(|popup| popup.selected)
+            .unwrap_or(0)
+    }
+
+    pub fn completion_popup_is_visible(&self) -> bool {
+        self.completion_popup.is_some()
+    }
+
+    pub fn current_inline_diagnostics(&self) -> &[DiagnosticItem] {
+        &self.inline_lsp.diagnostics
+    }
+
+    pub fn current_inline_inlay_hints(&self) -> &[InlayHintItem] {
+        &self.inline_lsp.inlay_hints
+    }
+
     fn mode_has_completions(mode: MinibufferMode) -> bool {
         matches!(
             mode,
@@ -733,7 +929,6 @@ impl App {
                 | MinibufferMode::ThemePicker
                 | MinibufferMode::FindFile
                 | MinibufferMode::Ripgrep
-                | MinibufferMode::LspCompletion
                 | MinibufferMode::DiredFilter
                 | MinibufferMode::AgendaCaptureCategory
                 | MinibufferMode::AgendaCapturePriority
@@ -1252,11 +1447,6 @@ impl App {
                 self.apply_theme(&name, true);
                 self.focus = Focus::Editor;
             }
-            CandidateAction::Completion(item) => {
-                self.apply_completion(item);
-                self.on_current_buffer_changed();
-                self.focus = Focus::Editor;
-            }
         }
     }
 
@@ -1351,8 +1541,9 @@ impl App {
         Ok(())
     }
 
-    fn poll_terminal_sessions(&mut self) {
+    fn poll_terminal_sessions(&mut self) -> bool {
         let buffer_ids = self.terminal_sessions.keys().copied().collect::<Vec<_>>();
+        let mut changed = false;
         let mut active_updated = false;
         let mut exited_names = Vec::new();
         for buffer_id in buffer_ids {
@@ -1362,6 +1553,7 @@ impl App {
             if !session.poll() {
                 continue;
             }
+            changed = true;
             let Some(idx) = self.editor.find_buffer_index_by_id(buffer_id) else {
                 continue;
             };
@@ -1379,6 +1571,7 @@ impl App {
         if let Some(name) = exited_names.into_iter().last() {
             self.status = format!("Terminal exited: {name}");
         }
+        changed
     }
 
     fn terminal_session_for_current_buffer(&mut self) -> Option<&mut TerminalSession> {
@@ -1390,6 +1583,17 @@ impl App {
         self.terminal_sessions
             .get(&buffer_id)
             .map(TerminalSession::view)
+    }
+
+    pub(crate) fn terminal_lines_for_buffer(
+        &self,
+        buffer_id: usize,
+        start: usize,
+        count: usize,
+    ) -> Option<Vec<ratatui::text::Line<'static>>> {
+        self.terminal_sessions
+            .get(&buffer_id)
+            .map(|session| session.render_lines(start, count))
     }
 
     pub(crate) fn terminal_cursor_for_buffer(&self, buffer_id: usize) -> Option<(usize, usize)> {
@@ -1756,6 +1960,7 @@ impl App {
 
     fn on_current_buffer_changed(&mut self) {
         self.invalidate_ripgrep_cache();
+        self.invalidate_inline_lsp_state();
         if !self.editor.current().is_text_mode() {
             return;
         }
@@ -1770,6 +1975,17 @@ impl App {
         }
     }
 
+    fn invalidate_inline_lsp_state(&mut self) {
+        self.inline_lsp.path = self.editor.current().path.clone();
+        self.inline_lsp.text_revision = 0;
+        self.inline_lsp.last_hint_request = None;
+        self.inline_lsp.inlay_hints.clear();
+        self.inline_lsp.diagnostics.clear();
+        self.inline_lsp.pending_hint_request_id = None;
+        self.inline_lsp.pending_hint_path = None;
+        self.inline_lsp.pending_hint_revision = 0;
+    }
+
     fn sync_current_lsp_open(&mut self) {
         if !self.editor.current().is_text_mode() {
             return;
@@ -1780,6 +1996,94 @@ impl App {
         self.ensure_lsp_for_current_path();
         let text = self.editor.current().text.to_string();
         self.lsp.did_open(&path, language_id_for_path(&path), text);
+        self.inline_lsp.path = Some(path);
+    }
+
+    fn refresh_inline_lsp_state(&mut self, force_hints: bool) -> bool {
+        let previous = self.inline_lsp.clone();
+        if !self.editor.current().is_text_mode() {
+            self.inline_lsp = InlineLspState::default();
+            return self.inline_lsp != previous;
+        }
+        let Some(path) = self.editor.current().path.clone() else {
+            self.inline_lsp = InlineLspState::default();
+            return self.inline_lsp != previous;
+        };
+        let buffer = self.editor.current();
+        let path_changed = self.inline_lsp.path.as_deref() != Some(path.as_path());
+        let text_revision = buffer.text_revision;
+
+        self.inline_lsp.path = Some(path.clone());
+        self.inline_lsp.text_revision = text_revision;
+        self.inline_lsp.diagnostics = self.lsp.diagnostics_for_path(&path);
+        for diag in &mut self.inline_lsp.diagnostics {
+            diag.col = utf16_col_to_char_col(&buffer.text, diag.line, diag.col);
+        }
+        if self.lsp.current_command().is_none() {
+            self.inline_lsp.inlay_hints.clear();
+            self.inline_lsp.last_hint_request = None;
+            self.inline_lsp.pending_hint_request_id = None;
+            self.inline_lsp.pending_hint_path = None;
+            self.inline_lsp.pending_hint_revision = 0;
+            return self.inline_lsp != previous;
+        }
+
+        if let Some(request_id) = self.inline_lsp.pending_hint_request_id {
+            if let Some(result) = self.lsp.poll_inlay_hint_request(request_id) {
+                self.inline_lsp.pending_hint_request_id = None;
+                let request_matches = self.inline_lsp.pending_hint_path.as_deref()
+                    == Some(path.as_path())
+                    && self.inline_lsp.pending_hint_revision == text_revision;
+                self.inline_lsp.pending_hint_path = None;
+                self.inline_lsp.pending_hint_revision = 0;
+                if request_matches {
+                    match result {
+                        Ok(mut hints) => {
+                            for hint in &mut hints {
+                                hint.col = utf16_col_to_char_col(&buffer.text, hint.line, hint.col);
+                            }
+                            self.inline_lsp.inlay_hints = hints;
+                        }
+                        Err(_) => {
+                            self.inline_lsp.inlay_hints.clear();
+                        }
+                    }
+                    self.inline_lsp.last_hint_request = Some(Instant::now());
+                }
+            }
+        }
+
+        let can_request_hints =
+            force_hints || path_changed || self.inline_lsp.inlay_hints.is_empty();
+        let debounce_elapsed = self
+            .inline_lsp
+            .last_hint_request
+            .map(|instant| instant.elapsed() >= Duration::from_millis(INLINE_HINT_DEBOUNCE_MS))
+            .unwrap_or(true);
+        if !can_request_hints && !debounce_elapsed {
+            return self.inline_lsp != previous;
+        }
+        if self.inline_lsp.pending_hint_request_id.is_some() {
+            return self.inline_lsp != previous;
+        }
+        if !force_hints && self.pending_lsp_change.is_some() {
+            return self.inline_lsp != previous;
+        }
+
+        let last_line = buffer.line_count().saturating_sub(1);
+        let end_col = buffer.text.line(last_line).len_chars();
+        match self.lsp.request_inlay_hints(&path, last_line, end_col) {
+            Ok(request_id) => {
+                self.inline_lsp.pending_hint_request_id = Some(request_id);
+                self.inline_lsp.pending_hint_path = Some(path);
+                self.inline_lsp.pending_hint_revision = text_revision;
+            }
+            Err(_) => {
+                self.inline_lsp.last_hint_request = Some(Instant::now());
+                self.inline_lsp.inlay_hints.clear();
+            }
+        }
+        self.inline_lsp != previous
     }
 
     fn flush_pending_lsp_changes(&mut self, force: bool) {
@@ -1865,36 +2169,25 @@ impl App {
         match self.lsp.completion(&path, line, utf16_col) {
             Ok(items) => {
                 if items.is_empty() {
+                    self.completion_popup = None;
                     self.status = "No completion candidates".to_string();
                     self.focus = Focus::Editor;
                     return;
                 }
-                self.lsp_completion_cache = items
-                    .into_iter()
-                    .map(|item| Candidate {
-                        label: item.label.clone(),
-                        annotation: item.detail.clone(),
-                        action: CandidateAction::Completion(item),
-                    })
-                    .collect();
-                self.focus = Focus::Minibuffer(MinibufferMode::LspCompletion);
-                self.minibuffer.prompt = "lsp-complete ".to_string();
-                self.minibuffer.input.clear();
-                self.refresh_minibuffer_state(MinibufferMode::LspCompletion);
+                self.completion_popup = Some(CompletionPopupState { items, selected: 0 });
                 self.status = "LSP completion".to_string();
+                self.focus = Focus::Editor;
             }
             Err(err) => {
+                self.completion_popup = None;
                 self.status = err;
                 self.focus = Focus::Editor;
             }
         }
     }
 
-    fn lsp_completion_candidates(&self) -> Vec<Candidate> {
-        self.lsp_completion_cache.clone()
-    }
-
     fn apply_completion(&mut self, item: CompletionItemData) {
+        self.completion_popup = None;
         self.delete_selection_if_any();
         let edit = item.edit;
         let buffer = self.editor.current_mut();
@@ -1909,6 +2202,66 @@ impl App {
         }
         self.on_current_buffer_changed();
         self.ensure_cursor_visible();
+        self.refresh_inline_lsp_state(true);
+    }
+
+    fn completion_popup_select_prev(&mut self) {
+        let Some(popup) = &mut self.completion_popup else {
+            return;
+        };
+        popup.selected = popup.selected.saturating_sub(1);
+    }
+
+    fn completion_popup_select_next(&mut self) {
+        let Some(popup) = &mut self.completion_popup else {
+            return;
+        };
+        if popup.selected + 1 < popup.items.len() {
+            popup.selected += 1;
+        }
+    }
+
+    fn accept_completion_popup(&mut self) {
+        let Some(item) = self
+            .completion_popup
+            .as_ref()
+            .and_then(|popup| popup.items.get(popup.selected))
+            .cloned()
+        else {
+            self.completion_popup = None;
+            return;
+        };
+        self.apply_completion(item);
+    }
+
+    fn close_completion_popup(&mut self) {
+        if self.completion_popup.take().is_some() {
+            self.status = "Completion cancelled".to_string();
+        }
+    }
+
+    fn refresh_completion_popup_if_visible(&mut self) {
+        if self.completion_popup.is_some() && self.lsp.current_command().is_some() {
+            self.lsp_complete();
+        }
+    }
+
+    fn maybe_trigger_completion_popup(&mut self, ch: Option<char>) {
+        let Some(ch) = ch else {
+            return;
+        };
+        if !self.editor.current().is_text_mode() || self.editor.current().path.is_none() {
+            return;
+        }
+        if self.lsp.current_command().is_none() {
+            self.completion_popup = None;
+            return;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
+            self.lsp_complete();
+        } else {
+            self.completion_popup = None;
+        }
     }
 
     fn lsp_diag_jump(&mut self, forward: bool) {
@@ -2438,6 +2791,7 @@ impl App {
 
     fn insert_newline(&mut self) {
         self.delete_selection_if_any();
+        self.completion_popup = None;
         let use_smart_indent =
             current_path_uses_smart_indent(self.editor.current().path.as_deref());
         let preferred_indent_unit =
@@ -2733,6 +3087,7 @@ impl App {
             .map(|(start, end)| self.editor.current().text_range(start, end))
             .collect::<Vec<_>>()
             .join("\n");
+        let _ = self.system_clipboard.write_text(&self.clipboard.text.text);
         self.status = format!("Copied {} chars", self.clipboard.text.text.chars().count());
     }
 
@@ -2747,6 +3102,7 @@ impl App {
             .map(|(start, end)| self.editor.current().text_range(start, end))
             .collect::<Vec<_>>()
             .join("\n");
+        let _ = self.system_clipboard.write_text(&self.clipboard.text.text);
         self.editor.current_mut().delete_selections();
         self.on_current_buffer_changed();
         self.ensure_cursor_visible();
@@ -2764,6 +3120,60 @@ impl App {
         self.on_current_buffer_changed();
         self.ensure_cursor_visible();
         self.status = format!("Pasted {} chars", clip.chars().count());
+    }
+
+    fn copy_to_system_clipboard(&mut self) {
+        let ranges = self.selection_ranges();
+        let text = if ranges.is_empty() {
+            self.editor.current().text.to_string()
+        } else {
+            ranges
+                .into_iter()
+                .map(|(start, end)| self.editor.current().text_range(start, end))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        match self.system_clipboard.write_text(&text) {
+            Ok(()) => {
+                self.clipboard.text.text = text;
+                self.status = format!(
+                    "Copied {} chars to system clipboard",
+                    self.clipboard.text.text.chars().count()
+                );
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                self.status = "System clipboard tool not found".to_string();
+            }
+            Err(err) => {
+                self.status = format!("System clipboard copy failed: {err}");
+            }
+        }
+    }
+
+    fn paste_from_system_clipboard(&mut self) {
+        match self.system_clipboard.read_text() {
+            Ok(text) => {
+                if text.is_empty() {
+                    self.status = "System clipboard is empty".to_string();
+                    return;
+                }
+                self.clipboard.text.text = text.clone();
+                self.delete_selection_if_any();
+                self.editor.current_mut().insert_str(&text);
+                self.on_current_buffer_changed();
+                self.ensure_cursor_visible();
+                self.status = format!(
+                    "Pasted {} chars from system clipboard",
+                    text.chars().count()
+                );
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                self.status = "System clipboard tool not found".to_string();
+            }
+            Err(err) => {
+                self.status = format!("System clipboard paste failed: {err}");
+            }
+        }
     }
 
     fn undo_edit(&mut self) {

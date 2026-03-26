@@ -1,12 +1,31 @@
 use super::*;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
-use std::io::Write;
+use std::cell::RefCell;
+use std::io::{self, Write};
+use std::rc::Rc;
 use tar::Archive as TarArchive;
 use tar::Builder as TarBuilder;
 use zip::CompressionMethod;
 use zip::ZipArchive;
 use zip::write::{ExtendedFileOptions, FileOptions, ZipWriter};
+
+struct StubExternalLauncher {
+    launches: Rc<RefCell<Vec<(String, PathBuf)>>>,
+    result: io::Result<()>,
+}
+
+impl ExternalLauncher for StubExternalLauncher {
+    fn open(&self, program: &str, path: &Path) -> io::Result<()> {
+        self.launches
+            .borrow_mut()
+            .push((program.to_string(), path.to_path_buf()));
+        self.result
+            .as_ref()
+            .map(|_| ())
+            .map_err(|err| io::Error::new(err.kind(), err.to_string()))
+    }
+}
 
 fn test_home_dir() -> PathBuf {
     #[cfg(windows)]
@@ -385,6 +404,97 @@ fn enter_on_tar_gz_archive_prompts_and_extracts() {
         "hello tar\n"
     );
     assert_eq!(app.focus, Focus::Editor);
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn enter_on_image_launches_feh() {
+    let tmp = unique_tmp_dir();
+    let dir = tmp.join("dir");
+    fs::create_dir_all(&dir).expect("mkdir");
+    let image = dir.join("photo.PNG");
+    fs::write(&image, "not really an image").expect("write image");
+
+    let launches = Rc::new(RefCell::new(Vec::new()));
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.external_launcher = Box::new(StubExternalLauncher {
+        launches: launches.clone(),
+        result: Ok(()),
+    });
+
+    move_cursor_to_dired_path(&mut app, &image);
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    assert_eq!(
+        launches.borrow().as_slice(),
+        &[("feh".to_string(), image.clone())]
+    );
+    assert!(matches!(
+        app.editor.current().major_mode,
+        MajorMode::Dired(_)
+    ));
+    assert_eq!(app.editor.current().path.as_deref(), Some(dir.as_path()));
+    assert_eq!(app.status, format!("Opened {} in feh", image.display()));
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn enter_on_video_launches_mpv() {
+    let tmp = unique_tmp_dir();
+    let dir = tmp.join("dir");
+    fs::create_dir_all(&dir).expect("mkdir");
+    let video = dir.join("clip.mkv");
+    fs::write(&video, "not really a video").expect("write video");
+
+    let launches = Rc::new(RefCell::new(Vec::new()));
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.external_launcher = Box::new(StubExternalLauncher {
+        launches: launches.clone(),
+        result: Ok(()),
+    });
+
+    move_cursor_to_dired_path(&mut app, &video);
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    assert_eq!(
+        launches.borrow().as_slice(),
+        &[("mpv".to_string(), video.clone())]
+    );
+    assert!(matches!(
+        app.editor.current().major_mode,
+        MajorMode::Dired(_)
+    ));
+    assert_eq!(app.status, format!("Opened {} in mpv", video.display()));
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn enter_on_image_reports_missing_feh() {
+    let tmp = unique_tmp_dir();
+    let dir = tmp.join("dir");
+    fs::create_dir_all(&dir).expect("mkdir");
+    let image = dir.join("photo.png");
+    fs::write(&image, "not really an image").expect("write image");
+
+    let launches = Rc::new(RefCell::new(Vec::new()));
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.external_launcher = Box::new(StubExternalLauncher {
+        launches: launches.clone(),
+        result: Err(io::Error::new(io::ErrorKind::NotFound, "missing")),
+    });
+
+    move_cursor_to_dired_path(&mut app, &image);
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    assert_eq!(
+        launches.borrow().as_slice(),
+        &[("feh".to_string(), image.clone())]
+    );
+    assert!(matches!(
+        app.editor.current().major_mode,
+        MajorMode::Dired(_)
+    ));
+    assert_eq!(app.status, "feh is not installed");
     let _ = fs::remove_dir_all(tmp);
 }
 

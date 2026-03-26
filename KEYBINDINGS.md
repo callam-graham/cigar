@@ -4,6 +4,8 @@
 - `Ctrl+Q`: Quit (prompts for unsaved buffers)
 - `Ctrl+S`: Save current buffer
 - `Ctrl+X` / `Ctrl+C` / `Ctrl+V`: Cut / copy / paste
+- `M-x copy-to-system-clipboard`: Copy the current selection to the OS clipboard
+- `M-x paste-from-system-clipboard`: Paste from the OS clipboard at point
 - `Ctrl+Z`: Undo
 - `Ctrl+Shift+Z`: Redo
 - `Alt+X` or `F4`: Open command minibuffer
@@ -103,9 +105,11 @@
 
 ## LSP and Diagnostics
 - `Alt+.`: Go to definition
-- `Alt+/`: Completion
+- `Alt+/`: Cursor-anchored completion popup
 - `Alt+K`: Hover
 - `Alt+N` / `Alt+P`: Next / previous diagnostic
+- Diagnostics are also shown inline in programming buffers, with an end-of-line message for the first visible issue on a line
+- Inlay hints are requested from the active LSP server and shown inline as dim virtual text when supported
 
 ## Marks and Multi-cursor
 - `Ctrl+Space`: Push mark

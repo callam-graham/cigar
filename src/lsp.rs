@@ -68,12 +68,21 @@ pub struct CompletionItemData {
     pub edit: CompletionEdit,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiagnosticItem {
     pub line: usize,
     pub col: usize,
     pub severity: u8,
     pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlayHintItem {
+    pub line: usize,
+    pub col: usize,
+    pub label: String,
+    pub padding_left: bool,
+    pub padding_right: bool,
 }
 
 impl LspManager {
@@ -219,14 +228,17 @@ impl LspManager {
         "LSP: stopped".to_string()
     }
 
-    pub fn poll(&mut self) {
+    pub fn poll(&mut self) -> bool {
+        let mut changed = false;
         if let Some(session) = &mut self.session {
             while let Ok(err) = session.error_rx.try_recv() {
                 self.last_error = Some(err);
+                changed = true;
             }
         }
         while let Some(message) = self.notification_backlog.pop_front() {
             self.process_incoming(message);
+            changed = true;
         }
         let mut inbox = Vec::new();
         if let Some(session) = &mut self.session {
@@ -236,7 +248,9 @@ impl LspManager {
         }
         for message in inbox {
             self.process_incoming(message);
+            changed = true;
         }
+        changed
     }
 
     pub fn did_open(&mut self, path: &Path, language_id: &str, text: String) {
@@ -469,6 +483,56 @@ impl LspManager {
     pub fn diagnostics_for_path(&self, path: &Path) -> Vec<DiagnosticItem> {
         let uri = path_to_uri(path);
         self.diagnostics.get(&uri).cloned().unwrap_or_default()
+    }
+
+    pub fn request_inlay_hints(
+        &mut self,
+        path: &Path,
+        end_line: usize,
+        end_col: usize,
+    ) -> Result<i64, String> {
+        let Some(session) = self.session.as_mut() else {
+            return Err("LSP is not running".to_string());
+        };
+        let uri = path_to_uri(path);
+        if !session.open_docs.contains(&uri) {
+            return Err("Current file not opened with LSP".to_string());
+        }
+
+        let id = session.next_id;
+        session.next_id += 1;
+        send_request(
+            &session.tx,
+            id,
+            "textDocument/inlayHint",
+            json!({
+                "textDocument": { "uri": uri },
+                "range": {
+                    "start": { "line": 0, "character": 0 },
+                    "end": { "line": end_line, "character": end_col }
+                }
+            }),
+        )?;
+        Ok(id)
+    }
+
+    pub fn poll_inlay_hint_request(
+        &mut self,
+        request_id: i64,
+    ) -> Option<Result<Vec<InlayHintItem>, String>> {
+        let idx = self
+            .response_backlog
+            .iter()
+            .position(|msg| msg.get("id").and_then(Value::as_i64) == Some(request_id))?;
+        let message = self.response_backlog.remove(idx)?;
+        if let Some(err) = message.get("error") {
+            return Some(Err(format!("LSP request failed: {err}")));
+        }
+        let result = message
+            .get("result")
+            .map(parse_inlay_hint_result)
+            .unwrap_or_default();
+        Some(Ok(result))
     }
 
     fn process_incoming(&mut self, message: Value) {
@@ -946,9 +1010,62 @@ fn parse_diagnostic(value: &Value) -> Option<DiagnosticItem> {
     })
 }
 
+fn parse_inlay_hint_result(result: &Value) -> Vec<InlayHintItem> {
+    let Some(items) = result.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(position) = item.get("position") else {
+            continue;
+        };
+        let Some(line) = position.get("line").and_then(Value::as_u64) else {
+            continue;
+        };
+        let Some(col) = position.get("character").and_then(Value::as_u64) else {
+            continue;
+        };
+        let label = parse_inlay_hint_label(item.get("label"));
+        if label.is_empty() {
+            continue;
+        }
+        out.push(InlayHintItem {
+            line: line as usize,
+            col: col as usize,
+            label,
+            padding_left: item
+                .get("paddingLeft")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            padding_right: item
+                .get("paddingRight")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        });
+    }
+    out
+}
+
+fn parse_inlay_hint_label(label: Option<&Value>) -> String {
+    let Some(label) = label else {
+        return String::new();
+    };
+    if let Some(text) = label.as_str() {
+        return text.to_string();
+    }
+    if let Some(parts) = label.as_array() {
+        return parts
+            .iter()
+            .filter_map(|part| part.get("value").and_then(Value::as_str))
+            .collect::<String>();
+    }
+    String::new()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{path_to_uri, uri_to_path};
+    use super::{parse_inlay_hint_result, path_to_uri, uri_to_path};
+    use serde_json::json;
 
     #[test]
     fn file_uri_roundtrip_with_spaces() {
@@ -956,5 +1073,37 @@ mod tests {
         let uri = path_to_uri(&path);
         let back = uri_to_path(&uri).expect("uri should convert back to path");
         assert_eq!(back, path);
+    }
+
+    #[test]
+    fn parse_inlay_hints_supports_string_and_part_labels() {
+        let parsed = parse_inlay_hint_result(&json!([
+            {
+                "position": { "line": 2, "character": 8 },
+                "label": ": i32",
+                "paddingLeft": true,
+                "paddingRight": false
+            },
+            {
+                "position": { "line": 4, "character": 3 },
+                "label": [
+                    { "value": "name" },
+                    { "value": ": " },
+                    { "value": "&str" }
+                ],
+                "paddingLeft": false,
+                "paddingRight": true
+            }
+        ]));
+
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].line, 2);
+        assert_eq!(parsed[0].col, 8);
+        assert_eq!(parsed[0].label, ": i32");
+        assert!(parsed[0].padding_left);
+        assert!(!parsed[0].padding_right);
+        assert_eq!(parsed[1].label, "name: &str");
+        assert!(!parsed[1].padding_left);
+        assert!(parsed[1].padding_right);
     }
 }

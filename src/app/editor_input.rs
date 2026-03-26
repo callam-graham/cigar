@@ -117,6 +117,9 @@ impl App {
     }
 
     fn handle_editor_key(&mut self, key: KeyEvent) {
+        if self.handle_completion_popup_key(key) {
+            return;
+        }
         if matches!(self.pending_input, PendingInput::DiredGoto) {
             self.pending_input = PendingInput::None;
             self.dired_goto_from_leader_key(key);
@@ -193,6 +196,31 @@ impl App {
         };
         if let Some(action) = action {
             self.execute_editor_action(action);
+        }
+    }
+
+    fn handle_completion_popup_key(&mut self, key: KeyEvent) -> bool {
+        if !self.completion_popup_is_visible() {
+            return false;
+        }
+        match key.code {
+            KeyCode::Esc => {
+                self.close_completion_popup();
+                true
+            }
+            KeyCode::Up => {
+                self.completion_popup_select_prev();
+                true
+            }
+            KeyCode::Down => {
+                self.completion_popup_select_next();
+                true
+            }
+            KeyCode::Tab | KeyCode::Enter => {
+                self.accept_completion_popup();
+                true
+            }
+            _ => false,
         }
     }
 
@@ -328,10 +356,12 @@ impl App {
             EditorAction::MoveLeft { selecting } => {
                 self.editor.current_mut().move_left(selecting);
                 self.ensure_cursor_visible();
+                self.refresh_completion_popup_if_visible();
             }
             EditorAction::MoveRight { selecting } => {
                 self.editor.current_mut().move_right(selecting);
                 self.ensure_cursor_visible();
+                self.refresh_completion_popup_if_visible();
             }
             EditorAction::MoveVertical {
                 direction,
@@ -354,6 +384,7 @@ impl App {
                 }
                 self.on_current_buffer_changed();
                 self.ensure_cursor_visible();
+                self.refresh_completion_popup_if_visible();
             }
             EditorAction::DeleteForward => {
                 if !self.delete_selection_if_any() {
@@ -361,6 +392,7 @@ impl App {
                 }
                 self.on_current_buffer_changed();
                 self.ensure_cursor_visible();
+                self.refresh_completion_popup_if_visible();
             }
             EditorAction::InsertNewline => self.insert_newline(),
             EditorAction::InsertChar(ch) => {
@@ -368,6 +400,7 @@ impl App {
                 self.editor.current_mut().insert_char(ch);
                 self.on_current_buffer_changed();
                 self.ensure_cursor_visible();
+                self.maybe_trigger_completion_popup(Some(ch));
             }
             EditorAction::InsertPairedDelimiter { opening, closing } => {
                 if opening == '\''
@@ -382,6 +415,7 @@ impl App {
                 }
                 self.on_current_buffer_changed();
                 self.ensure_cursor_visible();
+                self.maybe_trigger_completion_popup(Some(opening));
             }
             EditorAction::DiredMoveParent => self.dired_move_to_parent(),
             EditorAction::DiredOpenEntry => self.dired_open_current_entry(),

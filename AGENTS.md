@@ -177,7 +177,10 @@ Syntax highlighting engine.
 - File operations requiring confirmation are confirmation-gated in minibuffer (`y/n`), including delete and archive.
 - `Ctrl+V` clears staged dired file clipboard for both copy and cut flows after paste.
 - Dired regex filtering is live while the minibuffer is open; `Enter` keeps the filter and `Esc` restores the previous filter.
+- `Enter` on image files launches `feh`; `Enter` on video files launches `mpv`; missing programs surface an error in the status line.
 - Dired goto leader paths that depend on home should be derived from `$HOME` (e.g. `g t` -> `~/Projects/project`).
+- Text buffers show a cursor-anchored LSP completion popup, inline diagnostics, and dim inlay hints when the active server supports them.
+- The editor maintains both an internal text clipboard and OS clipboard commands (`copy-to-system-clipboard`, `paste-from-system-clipboard`).
 
 ## AI Contributor Checklist
 - If you change keybindings, update `KEYBINDINGS.md` in the same patch.

@@ -35,7 +35,6 @@ enum TerminalEvent {
 
 #[derive(Clone, Debug)]
 pub struct TerminalView {
-    pub lines: Vec<Line<'static>>,
     pub cursor_row: usize,
     pub cursor_col: usize,
     pub line_count: usize,
@@ -82,6 +81,8 @@ struct ScreenState {
     cells: Vec<Vec<TerminalCell>>,
     cursor_row: usize,
     cursor_col: usize,
+    scroll_top: usize,
+    scroll_bottom: usize,
 }
 
 enum ParseState {
@@ -115,6 +116,8 @@ impl ScreenState {
             cells: blank_rows(rows, cols),
             cursor_row: 0,
             cursor_col: 0,
+            scroll_top: 0,
+            scroll_bottom: rows.saturating_sub(1) as usize,
         }
     }
 
@@ -127,6 +130,10 @@ impl ScreenState {
         }
         self.cursor_row = self.cursor_row.min(rows.saturating_sub(1) as usize);
         self.cursor_col = self.cursor_col.min(cols.saturating_sub(1) as usize);
+        self.scroll_top = self.scroll_top.min(rows.saturating_sub(1) as usize);
+        self.scroll_bottom = self
+            .scroll_bottom
+            .clamp(self.scroll_top, rows.saturating_sub(1) as usize);
     }
 }
 
@@ -169,6 +176,7 @@ impl TerminalScreen {
                     }
                     b'\n' => {
                         self.flush_text(&mut pending);
+                        self.current_mut().cursor_col = 0;
                         self.linefeed();
                     }
                     0x08 => {
@@ -259,42 +267,70 @@ impl TerminalScreen {
         responses
     }
 
-    fn view(&self) -> TerminalView {
+    fn visible_end(&self) -> usize {
         let current = self.current();
-        let visible_rows = current
+        let last_non_empty = current
             .cells
-            .iter()
-            .map(|row| trim_row_cells(row))
-            .collect::<Vec<_>>();
-        let last_non_empty = visible_rows
             .iter()
             .rposition(|row| row.iter().any(|cell| cell.ch != ' '))
             .unwrap_or(0);
-        let visible_end = last_non_empty.max(current.cursor_row) + 1;
+        last_non_empty.max(current.cursor_row) + 1
+    }
 
-        let mut all_rows = if self.alternate_active {
-            Vec::new()
-        } else {
-            self.scrollback.clone()
-        };
-        all_rows.extend(visible_rows.into_iter().take(visible_end));
-        let line_count = all_rows.len().max(1);
-
+    fn view(&self) -> TerminalView {
+        let visible_end = self.visible_end();
         let cursor_row = if self.alternate_active {
-            current.cursor_row
+            self.current().cursor_row
         } else {
-            self.scrollback.len() + current.cursor_row
+            self.scrollback.len() + self.current().cursor_row
         };
+        let line_count = if self.alternate_active {
+            visible_end
+        } else {
+            self.scrollback.len() + visible_end
+        }
+        .max(1);
 
         TerminalView {
-            lines: all_rows
-                .into_iter()
-                .map(|row| render_terminal_row(&row))
-                .collect(),
             cursor_row,
-            cursor_col: current.cursor_col,
+            cursor_col: self.current().cursor_col,
             line_count,
         }
+    }
+
+    fn render_lines(&self, start: usize, count: usize) -> Vec<Line<'static>> {
+        if count == 0 {
+            return Vec::new();
+        }
+
+        let visible_end = self.visible_end();
+        let end = start.saturating_add(count);
+        let mut lines = Vec::new();
+
+        if !self.alternate_active {
+            let scrollback_end = end.min(self.scrollback.len());
+            for row in self
+                .scrollback
+                .iter()
+                .skip(start.min(self.scrollback.len()))
+                .take(scrollback_end.saturating_sub(start))
+            {
+                lines.push(render_terminal_row(row));
+            }
+        }
+
+        let visible_start = start.saturating_sub(self.scrollback.len());
+        let visible_end_idx = end
+            .saturating_sub(self.scrollback.len())
+            .min(visible_end);
+        if visible_start < visible_end_idx {
+            let current = self.current();
+            for row_idx in visible_start..visible_end_idx {
+                lines.push(render_terminal_row(trim_row_cells(&current.cells[row_idx]).as_slice()));
+            }
+        }
+
+        lines
     }
 
     fn current(&self) -> &ScreenState {
@@ -340,9 +376,12 @@ impl TerminalScreen {
     }
 
     fn linefeed(&mut self) {
-        let rows = self.rows as usize;
-        if self.current().cursor_row + 1 >= rows {
-            self.scroll_up();
+        let (scroll_top, scroll_bottom, cursor_row) = {
+            let current = self.current();
+            (current.scroll_top, current.scroll_bottom, current.cursor_row)
+        };
+        if cursor_row >= scroll_bottom {
+            self.scroll_up_region(scroll_top, scroll_bottom);
         } else {
             self.current_mut().cursor_row += 1;
         }
@@ -357,24 +396,45 @@ impl TerminalScreen {
         self.current_mut().cursor_col = next.min(self.cols.saturating_sub(1) as usize);
     }
 
-    fn scroll_up(&mut self) {
+    fn scroll_up_region(&mut self, top: usize, bottom: usize) {
         let cols = self.cols as usize;
+        if top > bottom {
+            return;
+        }
         if self.alternate_active {
             let current = self.current_mut();
-            if !current.cells.is_empty() {
-                current.cells.remove(0);
-                current.cells.push(vec![TerminalCell::default(); cols]);
-                current.cursor_row = current.cursor_row.saturating_sub(1);
+            if bottom < current.cells.len() {
+                current.cells.remove(top);
+                current.cells
+                    .insert(bottom, vec![TerminalCell::default(); cols]);
+                current.cursor_row = current.cursor_row.clamp(top, bottom);
             }
             return;
         }
 
-        if !self.main.cells.is_empty() {
-            self.scrollback.push(trim_row_cells(&self.main.cells[0]));
-            self.trim_scrollback();
-            self.main.cells.remove(0);
-            self.main.cells.push(vec![TerminalCell::default(); cols]);
-            self.main.cursor_row = self.main.cursor_row.saturating_sub(1);
+        if bottom < self.main.cells.len() {
+            if top == 0 {
+                self.scrollback.push(trim_row_cells(&self.main.cells[0]));
+                self.trim_scrollback();
+            }
+            self.main.cells.remove(top);
+            self.main
+                .cells
+                .insert(bottom, vec![TerminalCell::default(); cols]);
+            self.main.cursor_row = self.main.cursor_row.clamp(top, bottom);
+        }
+    }
+
+    fn scroll_down_region(&mut self, top: usize, bottom: usize) {
+        let cols = self.cols as usize;
+        if top > bottom {
+            return;
+        }
+        let current = self.current_mut();
+        if bottom < current.cells.len() {
+            current.cells.remove(bottom);
+            current.cells.insert(top, vec![TerminalCell::default(); cols]);
+            current.cursor_row = current.cursor_row.clamp(top, bottom);
         }
     }
 
@@ -424,10 +484,13 @@ impl TerminalScreen {
             '@' => self.insert_blank_chars(first_param(params).unwrap_or(1) as usize),
             'L' => self.insert_lines(first_param(params).unwrap_or(1) as usize),
             'M' => self.delete_lines(first_param(params).unwrap_or(1) as usize),
+            'S' => self.scroll_up_n(first_param(params).unwrap_or(1) as usize),
+            'T' => self.scroll_down_n(first_param(params).unwrap_or(1) as usize),
             'd' => {
                 self.current_mut().cursor_row =
                     first_param(params).unwrap_or(1).saturating_sub(1) as usize;
             }
+            'r' => self.set_scroll_region(params),
             'm' => self.apply_sgr(params),
             's' => {
                 let current = self.current();
@@ -508,11 +571,38 @@ impl TerminalScreen {
     }
 
     fn handle_private_mode(&mut self, params: &str, enabled: bool) {
-        if params == "?1049" || params == "?1047" {
-            self.alternate_active = enabled;
-            if enabled {
-                self.alternate = ScreenState::new(self.rows, self.cols);
+        match params {
+            "?1048" => {
+                if enabled {
+                    let current = self.current();
+                    self.saved_cursor = (current.cursor_row, current.cursor_col);
+                } else {
+                    let (row, col) = self.saved_cursor;
+                    let current = self.current_mut();
+                    current.cursor_row = row;
+                    current.cursor_col = col;
+                }
             }
+            "?1049" => {
+                if enabled {
+                    let current = self.current();
+                    self.saved_cursor = (current.cursor_row, current.cursor_col);
+                    self.alternate_active = true;
+                    self.alternate = ScreenState::new(self.rows, self.cols);
+                } else {
+                    self.alternate_active = false;
+                    let (row, col) = self.saved_cursor;
+                    self.main.cursor_row = row;
+                    self.main.cursor_col = col;
+                }
+            }
+            "?1047" => {
+                self.alternate_active = enabled;
+                if enabled {
+                    self.alternate = ScreenState::new(self.rows, self.cols);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -621,28 +711,74 @@ impl TerminalScreen {
     }
 
     fn insert_lines(&mut self, count: usize) {
-        let rows = self.rows as usize;
         let cols = self.cols as usize;
-        let current = self.current_mut();
-        let row = current.cursor_row.min(rows.saturating_sub(1));
-        let count = count.min(rows.saturating_sub(row));
-        for _ in 0..count {
-            current
-                .cells
-                .insert(row, vec![TerminalCell::default(); cols]);
+        let (row, scroll_bottom) = {
+            let current = self.current();
+            (current.cursor_row, current.scroll_bottom)
+        };
+        if row > scroll_bottom {
+            return;
         }
-        current.cells.truncate(rows);
+        let count = count.min(scroll_bottom.saturating_sub(row) + 1);
+        let current = self.current_mut();
+        for _ in 0..count {
+            current.cells.insert(row, vec![TerminalCell::default(); cols]);
+            current.cells.remove(scroll_bottom + 1);
+        }
     }
 
     fn delete_lines(&mut self, count: usize) {
-        let rows = self.rows as usize;
         let cols = self.cols as usize;
+        let (row, scroll_bottom) = {
+            let current = self.current();
+            (current.cursor_row, current.scroll_bottom)
+        };
+        if row > scroll_bottom {
+            return;
+        }
+        let count = count.min(scroll_bottom.saturating_sub(row) + 1);
         let current = self.current_mut();
-        let row = current.cursor_row.min(rows.saturating_sub(1));
-        let count = count.min(rows.saturating_sub(row));
         for _ in 0..count {
             current.cells.remove(row);
-            current.cells.push(vec![TerminalCell::default(); cols]);
+            current
+                .cells
+                .insert(scroll_bottom, vec![TerminalCell::default(); cols]);
+        }
+    }
+
+    fn set_scroll_region(&mut self, params: &str) {
+        let rows = self.rows.saturating_sub(1) as usize;
+        let (mut top, mut bottom) = two_params(params);
+        top = top.saturating_sub(1);
+        bottom = bottom.saturating_sub(1).min(rows);
+        if top >= bottom {
+            top = 0;
+            bottom = rows;
+        }
+        let current = self.current_mut();
+        current.scroll_top = top.min(rows);
+        current.scroll_bottom = bottom;
+        current.cursor_row = current.scroll_top;
+        current.cursor_col = 0;
+    }
+
+    fn scroll_up_n(&mut self, count: usize) {
+        let (top, bottom) = {
+            let current = self.current();
+            (current.scroll_top, current.scroll_bottom)
+        };
+        for _ in 0..count.max(1) {
+            self.scroll_up_region(top, bottom);
+        }
+    }
+
+    fn scroll_down_n(&mut self, count: usize) {
+        let (top, bottom) = {
+            let current = self.current();
+            (current.scroll_top, current.scroll_bottom)
+        };
+        for _ in 0..count.max(1) {
+            self.scroll_down_region(top, bottom);
         }
     }
 
@@ -732,6 +868,9 @@ impl TerminalSession {
     pub fn resize(&mut self, rows: u16, cols: u16) {
         let rows = rows.max(1);
         let cols = cols.max(1);
+        if self.screen.rows == rows && self.screen.cols == cols {
+            return;
+        }
         let _ = self.master.resize(PtySize {
             rows,
             cols,
@@ -791,6 +930,10 @@ impl TerminalSession {
 
     pub fn view(&self) -> &TerminalView {
         &self.last_view
+    }
+
+    pub fn render_lines(&self, start: usize, count: usize) -> Vec<Line<'static>> {
+        self.screen.render_lines(start, count)
     }
 
     pub fn exited(&self) -> bool {
@@ -1119,7 +1262,8 @@ mod tests {
         let mut screen = TerminalScreen::new(4, 8);
         screen.process(b"hello\rxy");
         let view = screen.view();
-        assert_eq!(view.lines[0].spans[0].content.as_ref(), "xyllo");
+        let lines = screen.render_lines(0, 1);
+        assert_eq!(lines[0].spans[0].content.as_ref(), "xyllo");
         assert_eq!((view.cursor_row, view.cursor_col), (0, 2));
     }
 
@@ -1127,16 +1271,16 @@ mod tests {
     fn terminal_screen_switches_alternate_buffer() {
         let mut screen = TerminalScreen::new(4, 8);
         screen.process(b"main\x1b[?1049halt\x1b[?1049l");
-        let view = screen.view();
-        assert_eq!(view.lines[0].spans[0].content.as_ref(), "main");
+        let lines = screen.render_lines(0, 1);
+        assert_eq!(lines[0].spans[0].content.as_ref(), "main");
     }
 
     #[test]
     fn osc_sequences_terminated_by_st_do_not_render_backslashes() {
         let mut screen = TerminalScreen::new(4, 12);
         screen.process(b"\x1b]0;title\x1b\\prompt");
-        let view = screen.view();
-        assert_eq!(view.lines[0].spans[0].content.as_ref(), "prompt");
+        let lines = screen.render_lines(0, 1);
+        assert_eq!(lines[0].spans[0].content.as_ref(), "prompt");
     }
 
     #[test]
@@ -1160,10 +1304,59 @@ mod tests {
     fn sgr_colors_are_retained_in_rendered_lines() {
         let mut screen = TerminalScreen::new(4, 12);
         screen.process(b"\x1b[31mred\x1b[0m plain");
+        let lines = screen.render_lines(0, 1);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].spans[0].content.as_ref(), "red");
+        assert_eq!(lines[0].spans[0].style.fg, Some(Color::Red));
+    }
+
+    #[test]
+    fn terminal_screen_renders_only_requested_viewport_rows() {
+        let mut screen = TerminalScreen::new(4, 12);
+        screen.process(b"one\ntwo\nthree");
+        let lines = screen.render_lines(1, 2);
+
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].spans[0].content.as_ref(), "two");
+        assert_eq!(lines[1].spans[0].content.as_ref(), "three");
+    }
+
+    #[test]
+    fn terminal_screen_newline_resets_column() {
+        let mut screen = TerminalScreen::new(4, 12);
+        screen.process(b"one\ntwo");
+
         let view = screen.view();
-        assert_eq!(view.lines.len(), 1);
-        assert_eq!(view.lines[0].spans[0].content.as_ref(), "red");
-        assert_eq!(view.lines[0].spans[0].style.fg, Some(Color::Red));
+        let lines = screen.render_lines(0, 2);
+        assert_eq!((view.cursor_row, view.cursor_col), (1, 3));
+        assert_eq!(lines[0].spans[0].content.as_ref(), "one");
+        assert_eq!(lines[1].spans[0].content.as_ref(), "two");
+    }
+
+    #[test]
+    fn terminal_screen_scroll_region_limits_bottom_scroll() {
+        let mut screen = TerminalScreen::new(5, 12);
+        screen.process(b"top1\ntop2\ntop3\ntop4\ntop5");
+        screen.process(b"\x1b[2;5r");
+        screen.process(b"\x1b[5;1H");
+        screen.process(b"\n");
+
+        let lines = screen.render_lines(0, 5);
+        assert_eq!(lines[0].spans[0].content.as_ref(), "top1");
+        assert_eq!(lines[1].spans[0].content.as_ref(), "top3");
+        assert_eq!(lines[2].spans[0].content.as_ref(), "top4");
+        assert_eq!(lines[3].spans[0].content.as_ref(), "top5");
+    }
+
+    #[test]
+    fn terminal_screen_private_1048_restores_cursor() {
+        let mut screen = TerminalScreen::new(4, 12);
+        screen.process(b"\x1b[?1048h");
+        screen.process(b"\x1b[3;4H");
+        screen.process(b"\x1b[?1048l");
+
+        let view = screen.view();
+        assert_eq!((view.cursor_row, view.cursor_col), (0, 0));
     }
 
     #[test]

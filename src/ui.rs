@@ -168,31 +168,37 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         );
         let viewport_top = app.pane_viewport_top(pane_idx);
         let viewport_left = app.pane_viewport_left(pane_idx);
-        let highlighted = {
+        let text_lines = {
             let buffer = &app.editor.buffers[buffer_idx];
             match &buffer.major_mode {
-                MajorMode::Dired(state) => dired_text(app, &state.entries, cursor_line),
-                MajorMode::Agenda(state) => agenda_text(app, &state.rows, cursor_line),
                 MajorMode::Terminal(_) => app
-                    .terminal_view_for_buffer(buffer_id)
-                    .map(|view| Text::from(view.lines.clone()))
-                    .unwrap_or_else(|| Text::from(Line::default())),
-                MajorMode::Text => app.syntax.highlight_buffer(buffer, extension.as_deref()),
+                    .terminal_lines_for_buffer(buffer_id, viewport_top, content_area.height as usize)
+                    .unwrap_or_else(|| vec![Line::default()]),
+                _ => {
+                    let highlighted = match &buffer.major_mode {
+                        MajorMode::Dired(state) => dired_text(app, &state.entries, cursor_line),
+                        MajorMode::Agenda(state) => agenda_text(app, &state.rows, cursor_line),
+                        MajorMode::Text => {
+                            app.syntax.highlight_buffer(buffer, extension.as_deref())
+                        }
+                        MajorMode::Terminal(_) => unreachable!(),
+                    };
+                    let mut text_lines = Vec::new();
+                    for visual_row in 0..(content_area.height as usize) {
+                        let line_idx = viewport_top + visual_row;
+                        if line_idx >= total_lines {
+                            break;
+                        }
+                        if let Some(line) = highlighted.lines.get(line_idx) {
+                            text_lines.push(line.clone());
+                        } else {
+                            text_lines.push(Line::default());
+                        }
+                    }
+                    text_lines
+                }
             }
         };
-
-        let mut text_lines = Vec::new();
-        for visual_row in 0..(content_area.height as usize) {
-            let line_idx = viewport_top + visual_row;
-            if line_idx >= total_lines {
-                break;
-            }
-            if let Some(line) = highlighted.lines.get(line_idx) {
-                text_lines.push(line.clone());
-            } else {
-                text_lines.push(Line::default());
-            }
-        }
 
         if show_line_numbers {
             let gutter_width = total_lines.to_string().len().max(2) as u16 + 1;
@@ -265,6 +271,16 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 app.theme.ui.secondary_cursor_bg,
                 app.theme.ui.secondary_cursor_fg,
             );
+            if buffer.is_text_mode() && buffer.id == app.editor.current().id {
+                draw_inline_lsp_annotations(
+                    frame,
+                    app,
+                    buffer,
+                    viewport_top,
+                    viewport_left,
+                    text_area,
+                );
+            }
             if app.jump.is_some() && pane_idx == active_pane {
                 let gutter_area = if show_line_numbers {
                     cols[0]
@@ -494,6 +510,20 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     if let Some(lines) = &app.hover_overlay {
         draw_hover_overlay(frame, lines);
+    }
+    if app.completion_popup_is_visible() {
+        if let Some(idx) = active_buffer_index.and_then(|idx| app.editor.buffers.get(idx)) {
+            draw_completion_popup(
+                frame,
+                app,
+                idx,
+                active_text_area,
+                active_cursor_line,
+                active_cursor_col,
+                active_viewport_top,
+                active_viewport_left,
+            );
+        }
     }
     if app.is_leader_popup_visible() {
         draw_leader_popup(frame, app);
@@ -1044,6 +1074,226 @@ fn draw_hover_overlay(frame: &mut Frame, lines: &[String]) {
         .map(|line| ListItem::new(line.clone()))
         .collect::<Vec<_>>();
     frame.render_widget(List::new(items), inner);
+}
+
+fn draw_inline_lsp_annotations(
+    frame: &mut Frame,
+    app: &App,
+    buffer: &Buffer,
+    viewport_top: usize,
+    viewport_left: usize,
+    text_area: Rect,
+) {
+    let buf = frame.buffer_mut();
+    for diag in app.current_inline_diagnostics() {
+        if diag.line < viewport_top {
+            continue;
+        }
+        let y_off = diag.line - viewport_top;
+        if y_off as u16 >= text_area.height {
+            continue;
+        }
+        let line_char_len = visible_line_char_len(buffer, diag.line);
+        let start_col = diag.col.min(line_char_len);
+        let end_col = start_col
+            .saturating_add(1)
+            .min(line_char_len.saturating_add(1));
+        let start_visual = char_col_to_screen_col(buffer, diag.line, start_col);
+        let end_visual = char_col_to_screen_col(buffer, diag.line, end_col).max(start_visual + 1);
+        let severity_color = match diag.severity {
+            1 => app.theme.syntax.keyword,
+            2 => app.theme.syntax.number,
+            _ => app.theme.ui.gutter_other,
+        };
+        for col in start_visual.max(viewport_left)..end_visual {
+            let visible_col = col - viewport_left;
+            if visible_col as u16 >= text_area.width {
+                break;
+            }
+            if let Some(cell) =
+                buf.cell_mut((text_area.x + visible_col as u16, text_area.y + y_off as u16))
+            {
+                cell.set_style(
+                    Style::default()
+                        .fg(severity_color)
+                        .add_modifier(Modifier::UNDERLINED),
+                );
+            }
+        }
+    }
+
+    let mut line_notes = Vec::new();
+    for diag in app.current_inline_diagnostics() {
+        line_notes.push((
+            diag.line,
+            format!(
+                "{} {}",
+                match diag.severity {
+                    1 => "E",
+                    2 => "W",
+                    3 => "I",
+                    _ => "H",
+                },
+                diag.message
+            ),
+            match diag.severity {
+                1 => app.theme.syntax.keyword,
+                2 => app.theme.syntax.number,
+                _ => app.theme.ui.gutter_other,
+            },
+        ));
+    }
+    for hint in app.current_inline_inlay_hints() {
+        let mut label = String::new();
+        if hint.padding_left {
+            label.push(' ');
+        }
+        label.push_str(&hint.label);
+        if hint.padding_right {
+            label.push(' ');
+        }
+        line_notes.push((hint.line, label, app.theme.ui.gutter_other));
+    }
+
+    line_notes.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut rendered_lines = std::collections::HashSet::new();
+    for (line, label, color) in line_notes {
+        if !rendered_lines.insert(line) || line < viewport_top {
+            continue;
+        }
+        let y_off = line - viewport_top;
+        if y_off as u16 >= text_area.height {
+            continue;
+        }
+        let line_char_len = visible_line_char_len(buffer, line);
+        let line_visual_end = char_col_to_screen_col(buffer, line, line_char_len);
+        if line_visual_end < viewport_left {
+            continue;
+        }
+        let visible_col = line_visual_end
+            .saturating_sub(viewport_left)
+            .saturating_add(1);
+        if visible_col as u16 >= text_area.width {
+            continue;
+        }
+        buf.set_stringn(
+            text_area.x + visible_col as u16,
+            text_area.y + y_off as u16,
+            label,
+            text_area.width.saturating_sub(visible_col as u16) as usize,
+            Style::default().fg(color).add_modifier(Modifier::DIM),
+        );
+    }
+}
+
+fn draw_completion_popup(
+    frame: &mut Frame,
+    app: &App,
+    buffer: &Buffer,
+    text_area: Rect,
+    cursor_line: usize,
+    cursor_col: usize,
+    viewport_top: usize,
+    viewport_left: usize,
+) {
+    let Some(items) = app.completion_popup() else {
+        return;
+    };
+    if items.is_empty() {
+        return;
+    }
+    if text_area.width < 8 || text_area.height < 3 {
+        return;
+    }
+
+    let visible_rows = items.len().min(8);
+    let selected = app
+        .completion_popup_selected()
+        .min(items.len().saturating_sub(1));
+    let start = selected.saturating_sub(visible_rows.saturating_sub(1));
+    let end = (start + visible_rows).min(items.len());
+    let popup_items = &items[start..end];
+    let max_width = text_area.width.saturating_sub(1).max(8) as usize;
+    let width = popup_items
+        .iter()
+        .map(|item| item.label.len() + item.detail.len() + 3)
+        .max()
+        .unwrap_or(16)
+        .min(max_width)
+        .max(8) as u16;
+    let height = popup_items.len() as u16 + 2;
+    let cursor_screen_col = char_col_to_screen_col(buffer, cursor_line, cursor_col)
+        .saturating_sub(viewport_left) as u16;
+    let mut x = text_area.x + cursor_screen_col.min(text_area.width.saturating_sub(1));
+    if x + width > text_area.x + text_area.width {
+        x = text_area.x + text_area.width.saturating_sub(width);
+    }
+    let cursor_screen_row = cursor_line.saturating_sub(viewport_top) as u16;
+    let below_y = text_area.y + cursor_screen_row.saturating_add(1);
+    let y = if below_y + height <= text_area.y + text_area.height {
+        below_y
+    } else {
+        text_area
+            .y
+            .saturating_add(cursor_screen_row.saturating_sub(height.saturating_sub(1)))
+    };
+    let area = Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, area);
+    let block = Block::default()
+        .title("Completion")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(app.theme.ui.gutter_other));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let lines = popup_items
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let actual_idx = start + idx;
+            let selected_style = if actual_idx == selected {
+                Style::default()
+                    .fg(app.theme.ui.minibuffer_selected_fg)
+                    .bg(app.theme.ui.minibuffer_selected_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(item.label.clone(), selected_style),
+                Span::raw(" "),
+                Span::styled(
+                    item.detail.clone(),
+                    Style::default()
+                        .fg(app.theme.ui.minibuffer_annotation)
+                        .patch(selected_style),
+                ),
+            ]))
+        })
+        .collect::<Vec<_>>();
+    frame.render_widget(List::new(lines), inner);
+}
+
+fn visible_line_char_len(buffer: &Buffer, line: usize) -> usize {
+    let mut len = buffer.text.line(line).len_chars();
+    if len > 0 {
+        let end = buffer.text.line_to_char(line) + len - 1;
+        let ch = buffer.text.char(end);
+        if ch == '\n' || ch == '\r' {
+            len -= 1;
+            if len > 0 {
+                let end = buffer.text.line_to_char(line) + len - 1;
+                if buffer.text.char(end) == '\r' {
+                    len -= 1;
+                }
+            }
+        }
+    }
+    len
 }
 
 fn draw_diagnostics_panel(frame: &mut Frame, app: &App) {

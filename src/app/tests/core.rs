@@ -1,4 +1,27 @@
 use super::*;
+use std::cell::RefCell;
+use std::io;
+use std::rc::Rc;
+
+#[derive(Clone)]
+struct StubSystemClipboard {
+    copied: Rc<RefCell<Vec<String>>>,
+    pasted: Rc<RefCell<Result<String, io::ErrorKind>>>,
+}
+
+impl SystemClipboard for StubSystemClipboard {
+    fn write_text(&self, text: &str) -> io::Result<()> {
+        self.copied.borrow_mut().push(text.to_string());
+        Ok(())
+    }
+
+    fn read_text(&self) -> io::Result<String> {
+        match &*self.pasted.borrow() {
+            Ok(text) => Ok(text.clone()),
+            Err(kind) => Err(io::Error::new(*kind, "stub clipboard error")),
+        }
+    }
+}
 
 #[test]
 fn initial_path_opens_existing_file() {
@@ -52,6 +75,128 @@ fn completion_edit_uses_utf16_columns_for_unicode_lines() {
     };
     assert_eq!(changed_path, path);
     assert_eq!(changed_text, "aXb\n");
+}
+
+#[test]
+fn completion_popup_accepts_selected_item() {
+    let mut app = App::new().expect("app");
+    app.editor.current_mut().text = Rope::from_str("pri\n");
+    app.editor.current_mut().path = Some(PathBuf::from("main.rs"));
+    app.editor.current_mut().set_cursor_line_col(0, 3);
+    app.completion_popup = Some(CompletionPopupState {
+        items: vec![
+            CompletionItemData {
+                label: "print".to_string(),
+                detail: "fn".to_string(),
+                edit: CompletionEdit {
+                    insert_text: "println!".to_string(),
+                    start_line: 0,
+                    start_col: 0,
+                    end_line: 0,
+                    end_col: 3,
+                },
+            },
+            CompletionItemData {
+                label: "private".to_string(),
+                detail: "kw".to_string(),
+                edit: CompletionEdit {
+                    insert_text: "private".to_string(),
+                    start_line: 0,
+                    start_col: 0,
+                    end_line: 0,
+                    end_col: 3,
+                },
+            },
+        ],
+        selected: 0,
+    });
+
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    assert_eq!(app.editor.current().text.to_string(), "private\n");
+    assert!(!app.completion_popup_is_visible());
+}
+
+#[test]
+fn copy_to_system_clipboard_command_uses_selection() {
+    let copied = Rc::new(RefCell::new(Vec::new()));
+    let pasted = Rc::new(RefCell::new(Ok(String::new())));
+    let mut app = App::new().expect("app");
+    app.system_clipboard = Box::new(StubSystemClipboard {
+        copied: copied.clone(),
+        pasted,
+    });
+    app.editor.current_mut().text = Rope::from_str("hello world");
+    app.editor.current_mut().set_primary_selection(0, 5);
+
+    app.run_command(CommandId::CopyToSystemClipboard);
+
+    assert_eq!(copied.borrow().as_slice(), &[String::from("hello")]);
+    assert_eq!(app.clipboard.text.text, "hello");
+}
+
+#[test]
+fn paste_from_system_clipboard_command_inserts_text() {
+    let copied = Rc::new(RefCell::new(Vec::new()));
+    let pasted = Rc::new(RefCell::new(Ok(String::from("from-system"))));
+    let mut app = App::new().expect("app");
+    app.system_clipboard = Box::new(StubSystemClipboard { copied, pasted });
+    app.editor.current_mut().text = Rope::from_str("abc");
+    app.editor.current_mut().set_cursor_line_col(0, 3);
+
+    app.run_command(CommandId::PasteFromSystemClipboard);
+
+    assert_eq!(app.editor.current().text.to_string(), "abcfrom-system");
+    assert_eq!(app.clipboard.text.text, "from-system");
+}
+
+#[test]
+fn terminal_buffer_skips_inline_lsp_refresh_work() {
+    let mut app = App::new().expect("app");
+    app.inline_lsp.path = Some(PathBuf::from("main.rs"));
+    app.inline_lsp.diagnostics = vec![DiagnosticItem {
+        line: 0,
+        col: 0,
+        severity: 1,
+        message: "stale".to_string(),
+    }];
+    app.editor.current_mut().major_mode = MajorMode::Terminal(crate::editor::TerminalState {
+        shell_name: "sh".to_string(),
+        exited: false,
+        last_update: None,
+    });
+
+    let should_refresh = app.editor.current().is_text_mode()
+        || app.inline_lsp.pending_hint_request_id.is_some()
+        || !app.inline_lsp.diagnostics.is_empty()
+        || !app.inline_lsp.inlay_hints.is_empty();
+
+    assert!(should_refresh);
+    app.refresh_inline_lsp_state(false);
+    assert!(app.inline_lsp.diagnostics.is_empty());
+
+    let should_refresh = app.editor.current().is_text_mode()
+        || app.inline_lsp.pending_hint_request_id.is_some()
+        || !app.inline_lsp.diagnostics.is_empty()
+        || !app.inline_lsp.inlay_hints.is_empty();
+
+    assert!(!should_refresh);
+}
+
+#[test]
+fn updating_pane_viewport_size_avoids_redundant_state_changes() {
+    let mut app = App::new().expect("app");
+    app.update_pane_viewport_size(0, 12, 40);
+
+    assert_eq!(app.viewport_rows, 12);
+    assert_eq!(app.primary_pane.viewport_rows, 12);
+    assert_eq!(app.primary_pane.viewport_cols, 40);
+
+    app.update_pane_viewport_size(0, 12, 40);
+
+    assert_eq!(app.primary_pane.viewport_rows, 12);
+    assert_eq!(app.primary_pane.viewport_cols, 40);
 }
 
 #[test]
