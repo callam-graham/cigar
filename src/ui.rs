@@ -533,21 +533,20 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     match app.focus {
         Focus::Editor => {
-            let active_shows_editor_cursor = active_buffer_index
-                .and_then(|idx| app.editor.buffers.get(idx))
-                .map(Buffer::shows_editor_cursor)
-                .unwrap_or(false);
-            if !active_shows_editor_cursor {
+            let Some(buffer) = active_buffer_index.and_then(|idx| app.editor.buffers.get(idx)) else {
+                return;
+            };
+            let shows_cursor = buffer.shows_editor_cursor() || buffer.is_terminal_mode();
+            if !shows_cursor {
                 return;
             }
             let clamped_line = active_cursor_line.saturating_sub(active_viewport_top) as u16;
-            let col = active_buffer_index
-                .and_then(|idx| app.editor.buffers.get(idx))
-                .map(|buffer| {
-                    char_col_to_screen_col(buffer, active_cursor_line, active_cursor_col)
-                        .saturating_sub(active_viewport_left)
-                })
-                .unwrap_or(0) as u16;
+            let col = if buffer.is_terminal_mode() {
+                active_cursor_col.saturating_sub(active_viewport_left)
+            } else {
+                char_col_to_screen_col(buffer, active_cursor_line, active_cursor_col)
+                    .saturating_sub(active_viewport_left)
+            } as u16;
             let x = active_text_area
                 .x
                 .saturating_add(col.min(active_text_area.width.saturating_sub(1)));

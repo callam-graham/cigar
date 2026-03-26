@@ -83,6 +83,7 @@ struct ScreenState {
     cursor_col: usize,
     scroll_top: usize,
     scroll_bottom: usize,
+    last_non_empty_row: Option<usize>,
 }
 
 enum ParseState {
@@ -118,6 +119,7 @@ impl ScreenState {
             cursor_col: 0,
             scroll_top: 0,
             scroll_bottom: rows.saturating_sub(1) as usize,
+            last_non_empty_row: None,
         }
     }
 
@@ -134,6 +136,29 @@ impl ScreenState {
         self.scroll_bottom = self
             .scroll_bottom
             .clamp(self.scroll_top, rows.saturating_sub(1) as usize);
+        self.recompute_last_non_empty_row();
+    }
+
+    fn row_has_content(&self, row: usize) -> bool {
+        self.cells
+            .get(row)
+            .map(|cells| cells.iter().any(|cell| cell.ch != ' '))
+            .unwrap_or(false)
+    }
+
+    fn note_row_changed(&mut self, row: usize) {
+        if self.row_has_content(row) {
+            self.last_non_empty_row = Some(self.last_non_empty_row.map_or(row, |last| last.max(row)));
+        } else if self.last_non_empty_row == Some(row) {
+            self.recompute_last_non_empty_row();
+        }
+    }
+
+    fn recompute_last_non_empty_row(&mut self) {
+        self.last_non_empty_row = self
+            .cells
+            .iter()
+            .rposition(|row| row.iter().any(|cell| cell.ch != ' '));
     }
 }
 
@@ -269,12 +294,11 @@ impl TerminalScreen {
 
     fn visible_end(&self) -> usize {
         let current = self.current();
-        let last_non_empty = current
-            .cells
-            .iter()
-            .rposition(|row| row.iter().any(|cell| cell.ch != ' '))
-            .unwrap_or(0);
-        last_non_empty.max(current.cursor_row) + 1
+        current
+            .last_non_empty_row
+            .unwrap_or(0)
+            .max(current.cursor_row)
+            + 1
     }
 
     fn view(&self) -> TerminalView {
@@ -326,7 +350,8 @@ impl TerminalScreen {
         if visible_start < visible_end_idx {
             let current = self.current();
             for row_idx in visible_start..visible_end_idx {
-                lines.push(render_terminal_row(trim_row_cells(&current.cells[row_idx]).as_slice()));
+                let row = &current.cells[row_idx];
+                lines.push(render_terminal_row(&row[..trimmed_row_len(row)]));
             }
         }
 
@@ -371,8 +396,10 @@ impl TerminalScreen {
         let current = self.current_mut();
         current.cursor_row = current.cursor_row.min(rows.saturating_sub(1));
         current.cursor_col = current.cursor_col.min(cols.saturating_sub(1));
-        current.cells[current.cursor_row][current.cursor_col] = TerminalCell { ch, style: pen };
+        let row = current.cursor_row;
+        current.cells[row][current.cursor_col] = TerminalCell { ch, style: pen };
         current.cursor_col += 1;
+        current.note_row_changed(row);
     }
 
     fn linefeed(&mut self) {
@@ -408,13 +435,14 @@ impl TerminalScreen {
                 current.cells
                     .insert(bottom, vec![TerminalCell::default(); cols]);
                 current.cursor_row = current.cursor_row.clamp(top, bottom);
+                current.recompute_last_non_empty_row();
             }
             return;
         }
 
         if bottom < self.main.cells.len() {
             if top == 0 {
-                self.scrollback.push(trim_row_cells(&self.main.cells[0]));
+                self.scrollback.push(trim_row_cells_owned(&self.main.cells[0]));
                 self.trim_scrollback();
             }
             self.main.cells.remove(top);
@@ -422,6 +450,7 @@ impl TerminalScreen {
                 .cells
                 .insert(bottom, vec![TerminalCell::default(); cols]);
             self.main.cursor_row = self.main.cursor_row.clamp(top, bottom);
+            self.main.recompute_last_non_empty_row();
         }
     }
 
@@ -435,6 +464,7 @@ impl TerminalScreen {
             current.cells.remove(bottom);
             current.cells.insert(top, vec![TerminalCell::default(); cols]);
             current.cursor_row = current.cursor_row.clamp(top, bottom);
+            current.recompute_last_non_empty_row();
         }
     }
 
@@ -637,6 +667,7 @@ impl TerminalScreen {
             }
             2 => {
                 current.cells = blank_rows(rows as u16, cols as u16);
+                current.last_non_empty_row = None;
             }
             _ => {
                 for row in current.cursor_row.min(rows.saturating_sub(1))..rows {
@@ -651,6 +682,7 @@ impl TerminalScreen {
                 }
             }
         }
+        current.recompute_last_non_empty_row();
     }
 
     fn erase_in_line(&mut self, mode: usize) {
@@ -679,6 +711,7 @@ impl TerminalScreen {
                 }
             }
         }
+        current.note_row_changed(row);
     }
 
     fn insert_blank_chars(&mut self, count: usize) {
@@ -694,6 +727,7 @@ impl TerminalScreen {
             std::iter::repeat_n(TerminalCell::default(), count),
         );
         current.cells[row].truncate(cols);
+        current.note_row_changed(row);
     }
 
     fn delete_chars(&mut self, count: usize) {
@@ -708,6 +742,7 @@ impl TerminalScreen {
             current.cells[row].remove(col);
             current.cells[row].push(TerminalCell::default());
         }
+        current.note_row_changed(row);
     }
 
     fn insert_lines(&mut self, count: usize) {
@@ -725,6 +760,7 @@ impl TerminalScreen {
             current.cells.insert(row, vec![TerminalCell::default(); cols]);
             current.cells.remove(scroll_bottom + 1);
         }
+        current.recompute_last_non_empty_row();
     }
 
     fn delete_lines(&mut self, count: usize) {
@@ -744,6 +780,7 @@ impl TerminalScreen {
                 .cells
                 .insert(scroll_bottom, vec![TerminalCell::default(); cols]);
         }
+        current.recompute_last_non_empty_row();
     }
 
     fn set_scroll_region(&mut self, params: &str) {
@@ -1101,13 +1138,15 @@ fn blank_rows(rows: u16, cols: u16) -> Vec<Vec<TerminalCell>> {
         .collect()
 }
 
-fn trim_row_cells(row: &[TerminalCell]) -> Vec<TerminalCell> {
-    let end = row
-        .iter()
+fn trimmed_row_len(row: &[TerminalCell]) -> usize {
+    row.iter()
         .rposition(|cell| cell.ch != ' ')
         .map(|idx| idx + 1)
-        .unwrap_or(0);
-    row[..end].to_vec()
+        .unwrap_or(0)
+}
+
+fn trim_row_cells_owned(row: &[TerminalCell]) -> Vec<TerminalCell> {
+    row[..trimmed_row_len(row)].to_vec()
 }
 
 fn render_terminal_row(row: &[TerminalCell]) -> Line<'static> {
