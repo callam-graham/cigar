@@ -51,6 +51,8 @@ use self::terminal::{
 };
 
 const POLL_MS: u64 = 16;
+const IDLE_TERMINAL_POLL_MS: u64 = 48;
+const RECENT_TERMINAL_ACTIVITY_MS: u64 = 250;
 const MAX_CANDIDATES: usize = 200;
 const JUMP_ALPHABET: &str = "123456789";
 const RIPGREP_DEBOUNCE_MS: u64 = 120;
@@ -540,6 +542,7 @@ pub struct App {
     completion_popup: Option<CompletionPopupState>,
     inline_lsp: InlineLspState,
     terminal_sessions: HashMap<usize, TerminalSession>,
+    last_terminal_activity: Option<Instant>,
     fs: Box<dyn FileSystem>,
     external_launcher: Box<dyn ExternalLauncher>,
     system_clipboard: Box<dyn SystemClipboard>,
@@ -614,6 +617,7 @@ impl App {
             completion_popup: None,
             inline_lsp: InlineLspState::default(),
             terminal_sessions: HashMap::new(),
+            last_terminal_activity: None,
             fs: Box::new(RealFileSystem),
             external_launcher: Box::new(ProcessExternalLauncher),
             system_clipboard: Box::new(ProcessSystemClipboard),
@@ -651,7 +655,7 @@ impl App {
                 terminal.draw(|frame| crate::ui::draw(frame, self))?;
                 needs_redraw = false;
             }
-            if event::poll(Duration::from_millis(POLL_MS))?
+            if event::poll(Duration::from_millis(self.event_poll_ms()))?
                 && let Event::Key(key) = event::read()?
                 && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
             {
@@ -1568,10 +1572,29 @@ impl App {
         if active_updated {
             self.ensure_cursor_visible();
         }
+        if changed {
+            self.last_terminal_activity = Some(Instant::now());
+        }
         if let Some(name) = exited_names.into_iter().last() {
             self.status = format!("Terminal exited: {name}");
         }
         changed
+    }
+
+    fn event_poll_ms(&self) -> u64 {
+        if self
+            .terminal_sessions
+            .values()
+            .any(|session| !session.exited())
+            && self
+                .last_terminal_activity
+                .map(|last| last.elapsed() >= Duration::from_millis(RECENT_TERMINAL_ACTIVITY_MS))
+                .unwrap_or(true)
+        {
+            IDLE_TERMINAL_POLL_MS
+        } else {
+            POLL_MS
+        }
     }
 
     fn terminal_session_for_current_buffer(&mut self) -> Option<&mut TerminalSession> {

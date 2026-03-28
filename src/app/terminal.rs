@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
@@ -72,13 +74,14 @@ struct TerminalScreen {
     main: ScreenState,
     alternate: ScreenState,
     alternate_active: bool,
-    scrollback: Vec<Vec<TerminalCell>>,
+    scrollback: VecDeque<Line<'static>>,
     saved_cursor: (usize, usize),
     pen: TerminalStyleState,
 }
 
 struct ScreenState {
     cells: Vec<Vec<TerminalCell>>,
+    render_cache: RefCell<Vec<Option<Line<'static>>>>,
     cursor_row: usize,
     cursor_col: usize,
     scroll_top: usize,
@@ -115,6 +118,7 @@ impl ScreenState {
     fn new(rows: u16, cols: u16) -> Self {
         Self {
             cells: blank_rows(rows, cols),
+            render_cache: RefCell::new(vec![None; rows as usize]),
             cursor_row: 0,
             cursor_col: 0,
             scroll_top: 0,
@@ -130,12 +134,16 @@ impl ScreenState {
         for row in &mut self.cells {
             row.resize(cols as usize, TerminalCell::default());
         }
+        self.render_cache
+            .borrow_mut()
+            .resize(rows as usize, None);
         self.cursor_row = self.cursor_row.min(rows.saturating_sub(1) as usize);
         self.cursor_col = self.cursor_col.min(cols.saturating_sub(1) as usize);
         self.scroll_top = self.scroll_top.min(rows.saturating_sub(1) as usize);
         self.scroll_bottom = self
             .scroll_bottom
             .clamp(self.scroll_top, rows.saturating_sub(1) as usize);
+        self.clear_render_cache();
         self.recompute_last_non_empty_row();
     }
 
@@ -147,6 +155,7 @@ impl ScreenState {
     }
 
     fn note_row_changed(&mut self, row: usize) {
+        self.invalidate_rendered_row(row);
         if self.row_has_content(row) {
             self.last_non_empty_row = Some(self.last_non_empty_row.map_or(row, |last| last.max(row)));
         } else if self.last_non_empty_row == Some(row) {
@@ -160,6 +169,40 @@ impl ScreenState {
             .iter()
             .rposition(|row| row.iter().any(|cell| cell.ch != ' '));
     }
+
+    fn invalidate_rendered_row(&self, row: usize) {
+        if let Some(slot) = self.render_cache.borrow_mut().get_mut(row) {
+            *slot = None;
+        }
+    }
+
+    fn clear_render_cache(&self) {
+        for cached in self.render_cache.borrow_mut().iter_mut() {
+            *cached = None;
+        }
+    }
+
+    fn rendered_row(&self, row: usize) -> Line<'static> {
+        if let Some(line) = self
+            .render_cache
+            .borrow()
+            .get(row)
+            .and_then(|line| line.clone())
+        {
+            return line;
+        }
+
+        let cells = self
+            .cells
+            .get(row)
+            .map(|row| &row[..trimmed_row_len(row)])
+            .unwrap_or(&[]);
+        let line = render_terminal_row(cells);
+        if let Some(slot) = self.render_cache.borrow_mut().get_mut(row) {
+            *slot = Some(line.clone());
+        }
+        line
+    }
 }
 
 impl TerminalScreen {
@@ -170,7 +213,7 @@ impl TerminalScreen {
             main: ScreenState::new(rows, cols),
             alternate: ScreenState::new(rows, cols),
             alternate_active: false,
-            scrollback: Vec::new(),
+            scrollback: VecDeque::new(),
             saved_cursor: (0, 0),
             pen: TerminalStyleState::default(),
         }
@@ -339,7 +382,7 @@ impl TerminalScreen {
                 .skip(start.min(self.scrollback.len()))
                 .take(scrollback_end.saturating_sub(start))
             {
-                lines.push(render_terminal_row(row));
+                lines.push(row.clone());
             }
         }
 
@@ -350,8 +393,7 @@ impl TerminalScreen {
         if visible_start < visible_end_idx {
             let current = self.current();
             for row_idx in visible_start..visible_end_idx {
-                let row = &current.cells[row_idx];
-                lines.push(render_terminal_row(&row[..trimmed_row_len(row)]));
+                lines.push(current.rendered_row(row_idx));
             }
         }
 
@@ -431,10 +473,10 @@ impl TerminalScreen {
         if self.alternate_active {
             let current = self.current_mut();
             if bottom < current.cells.len() {
-                current.cells.remove(top);
-                current.cells
-                    .insert(bottom, vec![TerminalCell::default(); cols]);
+                current.cells[top..=bottom].rotate_left(1);
+                current.cells[bottom] = vec![TerminalCell::default(); cols];
                 current.cursor_row = current.cursor_row.clamp(top, bottom);
+                current.clear_render_cache();
                 current.recompute_last_non_empty_row();
             }
             return;
@@ -442,14 +484,15 @@ impl TerminalScreen {
 
         if bottom < self.main.cells.len() {
             if top == 0 {
-                self.scrollback.push(trim_row_cells_owned(&self.main.cells[0]));
+                let row = &self.main.cells[0];
+                self.scrollback
+                    .push_back(render_terminal_row(&row[..trimmed_row_len(row)]));
                 self.trim_scrollback();
             }
-            self.main.cells.remove(top);
-            self.main
-                .cells
-                .insert(bottom, vec![TerminalCell::default(); cols]);
+            self.main.cells[top..=bottom].rotate_left(1);
+            self.main.cells[bottom] = vec![TerminalCell::default(); cols];
             self.main.cursor_row = self.main.cursor_row.clamp(top, bottom);
+            self.main.clear_render_cache();
             self.main.recompute_last_non_empty_row();
         }
     }
@@ -461,9 +504,10 @@ impl TerminalScreen {
         }
         let current = self.current_mut();
         if bottom < current.cells.len() {
-            current.cells.remove(bottom);
-            current.cells.insert(top, vec![TerminalCell::default(); cols]);
+            current.cells[top..=bottom].rotate_right(1);
+            current.cells[top] = vec![TerminalCell::default(); cols];
             current.cursor_row = current.cursor_row.clamp(top, bottom);
+            current.clear_render_cache();
             current.recompute_last_non_empty_row();
         }
     }
@@ -471,7 +515,7 @@ impl TerminalScreen {
     fn trim_scrollback(&mut self) {
         if self.scrollback.len() > TERMINAL_SCROLLBACK {
             let drop_n = self.scrollback.len() - TERMINAL_SCROLLBACK;
-            self.scrollback.drain(0..drop_n);
+            self.scrollback.drain(..drop_n);
         }
     }
 
@@ -667,6 +711,7 @@ impl TerminalScreen {
             }
             2 => {
                 current.cells = blank_rows(rows as u16, cols as u16);
+                current.render_cache = RefCell::new(vec![None; rows]);
                 current.last_non_empty_row = None;
             }
             _ => {
@@ -722,11 +767,12 @@ impl TerminalScreen {
             .min(current.cells.len().saturating_sub(1));
         let col = current.cursor_col.min(cols.saturating_sub(1));
         let count = count.min(cols.saturating_sub(col));
-        current.cells[row].splice(
-            col..col,
-            std::iter::repeat_n(TerminalCell::default(), count),
-        );
-        current.cells[row].truncate(cols);
+        if count == 0 {
+            return;
+        }
+        let row_cells = &mut current.cells[row];
+        row_cells.copy_within(col..cols - count, col + count);
+        row_cells[col..col + count].fill(TerminalCell::default());
         current.note_row_changed(row);
     }
 
@@ -738,10 +784,12 @@ impl TerminalScreen {
             .min(current.cells.len().saturating_sub(1));
         let col = current.cursor_col.min(cols.saturating_sub(1));
         let count = count.min(cols.saturating_sub(col));
-        for _ in 0..count {
-            current.cells[row].remove(col);
-            current.cells[row].push(TerminalCell::default());
+        if count == 0 {
+            return;
         }
+        let row_cells = &mut current.cells[row];
+        row_cells.copy_within(col + count..cols, col);
+        row_cells[cols - count..cols].fill(TerminalCell::default());
         current.note_row_changed(row);
     }
 
@@ -756,10 +804,14 @@ impl TerminalScreen {
         }
         let count = count.min(scroll_bottom.saturating_sub(row) + 1);
         let current = self.current_mut();
-        for _ in 0..count {
-            current.cells.insert(row, vec![TerminalCell::default(); cols]);
-            current.cells.remove(scroll_bottom + 1);
+        if count == 0 {
+            return;
         }
+        current.cells[row..=scroll_bottom].rotate_right(count);
+        for idx in row..row + count {
+            current.cells[idx] = vec![TerminalCell::default(); cols];
+        }
+        current.clear_render_cache();
         current.recompute_last_non_empty_row();
     }
 
@@ -774,12 +826,14 @@ impl TerminalScreen {
         }
         let count = count.min(scroll_bottom.saturating_sub(row) + 1);
         let current = self.current_mut();
-        for _ in 0..count {
-            current.cells.remove(row);
-            current
-                .cells
-                .insert(scroll_bottom, vec![TerminalCell::default(); cols]);
+        if count == 0 {
+            return;
         }
+        current.cells[row..=scroll_bottom].rotate_left(count);
+        for idx in (scroll_bottom + 1).saturating_sub(count)..=scroll_bottom {
+            current.cells[idx] = vec![TerminalCell::default(); cols];
+        }
+        current.clear_render_cache();
         current.recompute_last_non_empty_row();
     }
 
@@ -926,7 +980,6 @@ impl TerminalSession {
         self.writer
             .write_all(&bytes)
             .context("failed to write to terminal")?;
-        self.writer.flush().context("failed to flush terminal")?;
         Ok(())
     }
 
@@ -937,7 +990,6 @@ impl TerminalSession {
         self.writer
             .write_all(text.as_bytes())
             .context("failed to paste into terminal")?;
-        self.writer.flush().context("failed to flush terminal")?;
         Ok(())
     }
 
@@ -948,10 +1000,15 @@ impl TerminalSession {
             match event {
                 TerminalEvent::Output(bytes) => {
                     let responses = self.screen.process(&bytes);
+                    let mut wrote_response = false;
                     for response in responses {
-                        let _ = self.writer.write_all(&response);
+                        if self.writer.write_all(&response).is_ok() {
+                            wrote_response = true;
+                        }
                     }
-                    let _ = self.writer.flush();
+                    if wrote_response {
+                        let _ = self.writer.flush();
+                    }
                 }
                 TerminalEvent::Exited => self.exited = true,
             }
@@ -1143,10 +1200,6 @@ fn trimmed_row_len(row: &[TerminalCell]) -> usize {
         .rposition(|cell| cell.ch != ' ')
         .map(|idx| idx + 1)
         .unwrap_or(0)
-}
-
-fn trim_row_cells_owned(row: &[TerminalCell]) -> Vec<TerminalCell> {
-    row[..trimmed_row_len(row)].to_vec()
 }
 
 fn render_terminal_row(row: &[TerminalCell]) -> Line<'static> {
