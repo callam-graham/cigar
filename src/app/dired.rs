@@ -60,6 +60,7 @@ pub enum PendingInput {
     ShowKeybinds,
     GitCommitPopup,
     GitBranchPopup,
+    GitRemotePopup,
     DiredGoto,
 }
 

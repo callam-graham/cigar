@@ -98,8 +98,10 @@ enum EditorAction {
     GitStatusNextSection,
     GitStatusPrevSection,
     OpenModeHelp,
+    OpenFileAtPoint,
     OpenGitCommitPopup,
     OpenGitBranchPopup,
+    OpenGitRemotePopup,
     GitDiffNextHunk,
     GitDiffPrevHunk,
     GitDiffRefresh,
@@ -173,6 +175,11 @@ impl App {
             self.handle_git_branch_popup_key(key);
             return;
         }
+        if matches!(self.pending_input, PendingInput::GitRemotePopup) {
+            self.pending_input = PendingInput::None;
+            self.handle_git_remote_popup_key(key);
+            return;
+        }
         if matches!(self.pending_input, PendingInput::ShowKeybinds) {
             self.pending_input = PendingInput::None;
             if key.code == KeyCode::Esc {
@@ -192,7 +199,7 @@ impl App {
         {
             self.pending_input = PendingInput::Leader;
             self.status =
-                "Leader active: a agenda, k capture-task, n new-note, N line-numbers, Ctrl+Alt+C buffer, c find, r ripgrep, s regex-cursors, S line-cursors, l goto-line, Home text-start, h split-h, v split-v"
+                "Leader active: a agenda, k capture-task, n new-note, C-A-n file-at-point, N line-numbers, C-A-c buffer, c find, r ripgrep, s regex-cursors, S line-cursors, l goto-line, Home text-start, h split-h, v split-v"
                     .to_string();
             return;
         }
@@ -521,8 +528,10 @@ impl App {
                 self.pending_input = PendingInput::LeaderHelp;
                 self.status = "Leader help".to_string();
             }
+            EditorAction::OpenFileAtPoint => self.open_file_at_point(),
             EditorAction::OpenGitCommitPopup => self.open_git_commit_popup(),
             EditorAction::OpenGitBranchPopup => self.open_git_branch_popup(),
+            EditorAction::OpenGitRemotePopup => self.open_git_remote_popup(),
             EditorAction::GitDiffNextHunk => self.jump_git_diff_hunk(true),
             EditorAction::GitDiffPrevHunk => self.jump_git_diff_hunk(false),
             EditorAction::GitDiffRefresh => self.refresh_git_diff_current_item(),
@@ -598,6 +607,12 @@ impl App {
                 if m.contains(KeyModifiers::SHIFT) && ch.eq_ignore_ascii_case(&'n') =>
             {
                 self.toggle_line_number_mode();
+            }
+            (KeyCode::Char('n'), m)
+                if m.contains(KeyModifiers::CONTROL) && m.contains(KeyModifiers::ALT) =>
+            {
+                self.clear_selection();
+                self.execute_editor_action(EditorAction::OpenFileAtPoint);
             }
             (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'n') => {
                 self.new_note_command();
@@ -723,8 +738,18 @@ impl App {
             }
             KeyCode::Char('p') => self.checkout_previous_branch_from_git_status(),
             KeyCode::Char('k') => self.delete_branch_from_git_status(),
+            KeyCode::Char('m') => self.merge_selected_branch_from_git_status(),
             KeyCode::Esc => self.status = "Git branch popup closed".to_string(),
             _ => self.status = "Unknown git branch action".to_string(),
+        }
+    }
+
+    fn handle_git_remote_popup_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('p') => self.push_current_branch_from_git_status(),
+            KeyCode::Char('l') => self.pull_current_branch_from_git_status(),
+            KeyCode::Esc => self.status = "Git remote popup closed".to_string(),
+            _ => self.status = "Unknown git remote action".to_string(),
         }
     }
 

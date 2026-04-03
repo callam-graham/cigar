@@ -93,11 +93,7 @@ impl LspManager {
     }
 
     pub fn health_check(&self) -> String {
-        let checks = [
-            ("Rust", "rust-analyzer"),
-            ("Python", "pylsp"),
-            ("Markdown", "markdown-oxide"),
-        ];
+        let checks = [("Rust", "rust-analyzer"), ("Python", "pylsp")];
         let mut lines = Vec::new();
         for (lang, cmd) in checks {
             lines.push(command_health_line(lang, cmd));

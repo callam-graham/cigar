@@ -41,6 +41,7 @@
 - `Left`: Move to parent directory
 - `Right` or `Enter`: Open selected file, or enter selected directory
 - `Up` / `Down` / `PageUp` / `PageDown`: Move between dired rows
+- `?`: Open the dired mode help popup
 - `Space`: Toggle mark on selected entry
 - `c`: Copy selected filename(s) to clipboard text
 - `Shift+C`: Copy selected full path(s) to clipboard text
@@ -91,6 +92,7 @@
 - `l`: Follow the task link, if present
 - `g`: Refresh the agenda summary
 - `a`: Start task capture from agenda mode
+- `?`: Open the agenda mode help popup
 
 ## Terminal Mode
 - `M-x terminal`: Open a shell in the current working directory
@@ -118,11 +120,16 @@
 - `Shift+C`: Open the git commit actions popup
 - `A`: Amend `HEAD` from the selected latest commit row
 - `b`: Open the git branch actions popup
+- `Shift+P`: Open the git remote actions popup
 - Branch popup:
   - `b`: Checkout the selected branch row
   - `n`: Create a branch from `HEAD` and check it out
+  - `m`: Merge the selected branch into the current branch
   - `p`: Checkout the previous branch from `HEAD` reflog history
   - `k`: Delete the selected non-current branch, with confirmation
+- Remote popup:
+  - `p`: Push the current branch using the configured upstream
+  - `l`: Pull the current branch from upstream using `git pull --ff-only`
 - `z`: Start a stash flow on file rows, or pop `stash@{0}` on the selected top stash row
 - `d`: Preview a diff for the current change, stash row, or commit-like row
 - Recent branches are shown from `HEAD` reflog history and can be checked out like normal branch rows
@@ -174,6 +181,7 @@ Press `Ctrl+Alt+C`, then one of:
 - `a`: Open agenda summary
 - `k`: Capture agenda task
 - `n`: Create a new timestamped markdown note in `~/Documents/Notes` on Linux and `~/Notes` on Windows
+- `Ctrl+Alt+N`: Open the file path under the cursor
 - `Ctrl+Alt+C`: Buffer picker (`consult-buffer`)
 - `c`: Find file (`consult-find`)
 - `r`: Ripgrep picker (`consult-ripgrep`)
@@ -200,6 +208,7 @@ Press `Ctrl+Alt+C`, then one of:
 - `M-x agenda-capture`: Capture a task into `~/Documents/agenda.md` on Linux and `~/Notes/agenda.md` on Windows
 - `M-x new-note`: Prompt for an optional title, create a timestamped markdown note in `~/Documents/Notes` on Linux and `~/Notes` on Windows, and add note metadata/front matter
 - `M-x query-replace`: Prompt for search text and replacement text, preview all matches in the current file, then confirm before replacing
+- `M-x find-file-at-point`: Open the file path under the cursor
 - `M-x show-keybinds`: Show the current-buffer keybinding popup
 - `M-x terminal`: Open a terminal buffer using the default shell
 - `M-x git-status`: Open a Magit-style git status buffer for the current repository

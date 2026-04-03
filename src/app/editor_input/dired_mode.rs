@@ -4,6 +4,7 @@ use super::EditorAction;
 
 pub(super) fn classify(key: KeyEvent, viewport_rows: usize) -> Option<EditorAction> {
     let action = match (key.code, key.modifiers) {
+        (KeyCode::Char('?'), _) => EditorAction::OpenModeHelp,
         (KeyCode::Left, KeyModifiers::NONE) => EditorAction::DiredMoveParent,
         (KeyCode::Right, KeyModifiers::NONE) | (KeyCode::Enter, KeyModifiers::NONE) => {
             EditorAction::DiredOpenEntry

@@ -107,6 +107,29 @@ fn ctrl_alt_shift_d_from_file_opens_parent_directory() {
 }
 
 #[test]
+fn dired_question_opens_mode_help_popup() {
+    let tmp = unique_tmp_dir();
+    fs::write(tmp.join("a.txt"), "x\n").expect("write");
+
+    let mut app = App::new_with_initial_path(Some(tmp.clone())).expect("app");
+    app.handle_key(key(KeyCode::Char('?'), KeyModifiers::NONE));
+
+    assert!(app.is_leader_popup_visible());
+    assert!(
+        app.leader_popup_entries()
+            .iter()
+            .any(|entry| entry.contains("dotfiles"))
+    );
+    assert!(
+        app.leader_popup_entries()
+            .iter()
+            .any(|entry| entry.contains("dired goto"))
+    );
+
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
 fn dired_reuses_single_dired_buffer() {
     let tmp = unique_tmp_dir();
     let dir_a = tmp.join("a");

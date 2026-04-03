@@ -4,6 +4,7 @@ use super::EditorAction;
 
 pub(super) fn classify(key: KeyEvent, viewport_rows: usize) -> Option<EditorAction> {
     let action = match (key.code, key.modifiers) {
+        (KeyCode::Char('?'), _) => EditorAction::OpenModeHelp,
         (KeyCode::Enter, KeyModifiers::NONE) => EditorAction::AgendaOpenSource,
         (KeyCode::Char('t'), KeyModifiers::NONE) => EditorAction::AgendaToggleDone,
         (KeyCode::Char('d'), KeyModifiers::NONE) => EditorAction::AgendaEditDueDate,

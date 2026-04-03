@@ -5,6 +5,7 @@ use gix::refs::{FullName, Target};
 use gix::status::Item;
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use super::App;
 use crate::editor::{Buffer, GitChangeKind, GitStatusRow, GitTarget, MajorMode};
@@ -514,6 +515,30 @@ pub(crate) fn delete_branch_repo(repo_root: &Path, name: &str) -> Result<()> {
     let full_name = format!("refs/heads/{name}");
     repo.find_reference(full_name.as_str())?.delete()?;
     Ok(())
+}
+
+pub(crate) fn merge_branch_repo(repo_root: &Path, name: &str) -> Result<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(anyhow!("Expected branch name"));
+    }
+    run_git_cli(
+        repo_root,
+        &["merge", "--no-edit", name],
+        format!("Merged {name} into current branch"),
+    )
+}
+
+pub(crate) fn push_current_branch_repo(repo_root: &Path) -> Result<String> {
+    run_git_cli(repo_root, &["push"], "Pushed current branch".to_string())
+}
+
+pub(crate) fn pull_current_branch_repo(repo_root: &Path) -> Result<String> {
+    run_git_cli(
+        repo_root,
+        &["pull", "--ff-only"],
+        "Pulled current branch".to_string(),
+    )
 }
 
 pub(crate) fn stash_push_repo(
@@ -1073,6 +1098,34 @@ fn stash_entry(repo: &gix::Repository, index: usize) -> Result<StashEntry> {
         .into_iter()
         .find(|entry| entry.index == index)
         .ok_or_else(|| anyhow!("stash@{{{index}}} not found"))
+}
+
+fn run_git_cli(repo_root: &Path, args: &[&str], success_message: String) -> Result<String> {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(repo_root)
+        .output()?;
+    if output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if stdout.is_empty() {
+            Ok(success_message)
+        } else {
+            Ok(stdout)
+        }
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        Err(anyhow!(
+            "{}",
+            if !stderr.is_empty() {
+                stderr
+            } else if !stdout.is_empty() {
+                stdout
+            } else {
+                format!("git {:?} exited with {}", args, output.status)
+            }
+        ))
+    }
 }
 
 fn write_tree_from_index(

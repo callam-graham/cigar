@@ -184,6 +184,14 @@ pub(super) const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         spec: CommandSpec {
+            id: CommandId::FindFileAtPoint,
+            name: "find-file-at-point",
+            annotation: "Open the file path under the cursor",
+        },
+        handler: App::open_file_at_point,
+    },
+    CommandEntry {
+        spec: CommandSpec {
             id: CommandId::SaveBuffer,
             name: "save-buffer",
             annotation: "Write current buffer",

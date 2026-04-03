@@ -15,6 +15,7 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 use ratatui::buffer::Buffer as FrameBuffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
+#[cfg(test)]
 use ratatui::text::{Line, Span};
 
 use crate::app::AppEvent;
@@ -201,6 +202,7 @@ impl ScreenState {
         self.note_row_changed(row);
     }
 
+    #[cfg(test)]
     fn rendered_row(&self, row: usize) -> Line<'static> {
         let cells = self
             .cells
@@ -371,6 +373,7 @@ impl TerminalScreen {
         }
     }
 
+    #[cfg(test)]
     fn render_lines(&self, start: usize, count: usize) -> Vec<Line<'static>> {
         if count == 0 {
             return Vec::new();
@@ -1294,6 +1297,7 @@ fn trimmed_row_len(row: &[TerminalCell]) -> usize {
         .unwrap_or(0)
 }
 
+#[cfg(test)]
 fn render_terminal_row(row: &[TerminalCell]) -> Line<'static> {
     if row.is_empty() {
         return Line::default();

@@ -137,6 +137,32 @@ fn agenda_capture_writes_markdown_task_with_selection_link() {
 }
 
 #[test]
+fn agenda_capture_category_can_be_left_blank() {
+    let _lock = lock_agenda_env();
+    let home = unique_tmp_dir();
+    let _guard = set_agenda_path(&agenda_path_for(&home));
+    let agenda_path = agenda_path_for(&home);
+    fs::create_dir_all(agenda_path.parent().expect("agenda parent")).expect("mkdir notes");
+    fs::write(&agenda_path, "").expect("write agenda");
+
+    let mut app = App::new().expect("app");
+    app.capture_agenda_command();
+
+    app.minibuffer.input = "Review draft".to_string();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.minibuffer.input.clear();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.minibuffer.input = "neutral".to_string();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    let agenda = fs::read_to_string(&agenda_path).expect("read agenda");
+    assert!(agenda.contains("category:-"));
+
+    let _ = fs::remove_dir_all(home);
+}
+
+#[test]
 fn leader_k_starts_agenda_capture() {
     let _lock = lock_agenda_env();
     let home = unique_tmp_dir();
@@ -211,6 +237,29 @@ fn leader_n_creates_timestamped_note_in_notes_directory() {
     let note_text = fs::read_to_string(&current_path).expect("read note");
     assert!(note_text.contains("title: Meeting Notes"));
     assert!(note_text.contains("created: "));
+
+    let _ = fs::remove_dir_all(home);
+}
+
+#[test]
+fn agenda_question_opens_mode_help_popup() {
+    let _lock = lock_agenda_env();
+    let home = unique_tmp_dir();
+    let _guard = set_agenda_path(&agenda_path_for(&home));
+    let agenda_path = agenda_path_for(&home);
+    fs::create_dir_all(agenda_path.parent().expect("agenda parent")).expect("mkdir notes");
+    fs::write(&agenda_path, "- [ ] Review draft | category:Work\n").expect("write agenda");
+
+    let mut app = App::new().expect("app");
+    app.open_agenda_command();
+    app.handle_key(key(KeyCode::Char('?'), KeyModifiers::NONE));
+
+    assert!(app.is_leader_popup_visible());
+    assert!(
+        app.leader_popup_entries()
+            .iter()
+            .any(|entry| entry.contains("toggle done"))
+    );
 
     let _ = fs::remove_dir_all(home);
 }

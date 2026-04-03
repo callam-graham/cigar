@@ -133,6 +133,11 @@ pub(super) fn agenda_priority_sort_key(priority: AgendaPriority) -> usize {
 pub(super) fn render_agenda_summary_line(task: &AgendaTask) -> String {
     let due = task.due_date.as_deref().unwrap_or("-");
     let priority = agenda_priority_label(task.priority);
+    let category = if task.category.is_empty() {
+        "-"
+    } else {
+        task.category.as_str()
+    };
     let link = task
         .link
         .as_ref()
@@ -141,7 +146,7 @@ pub(super) fn render_agenda_summary_line(task: &AgendaTask) -> String {
     let status = if task.done { "[x]" } else { "[ ]" };
     format!(
         "{status} {due:<10}  {priority:<7}  {:<13}  {}  [{}]",
-        task.category, task.description, link
+        category, task.description, link
     )
 }
 
@@ -183,7 +188,7 @@ fn parse_agenda_task_line(line_idx: usize, line: &str) -> Option<AgendaTask> {
 
     let mut created_at = String::new();
     let mut due_date = None;
-    let mut category = "General".to_string();
+    let mut category = String::new();
     let mut priority = AgendaPriority::Neutral;
     let mut link = None;
 
@@ -196,7 +201,7 @@ fn parse_agenda_task_line(line_idx: usize, line: &str) -> Option<AgendaTask> {
         match key.as_str() {
             "created" => created_at = value,
             "due" if !value.is_empty() && value != "-" => due_date = Some(value),
-            "category" if !value.is_empty() => category = value,
+            "category" if !value.is_empty() && value != "-" => category = value,
             "priority" => {
                 if let Some(parsed) = parse_agenda_priority(&value) {
                     priority = parsed;
@@ -224,6 +229,11 @@ fn parse_agenda_task_line(line_idx: usize, line: &str) -> Option<AgendaTask> {
 pub(super) fn serialize_agenda_task(task: &AgendaTask) -> String {
     let status = if task.done { 'x' } else { ' ' };
     let due = task.due_date.as_deref().unwrap_or("-");
+    let category = if task.category.is_empty() {
+        "-"
+    } else {
+        task.category.as_str()
+    };
     let link = task
         .link
         .as_ref()
@@ -234,7 +244,7 @@ pub(super) fn serialize_agenda_task(task: &AgendaTask) -> String {
         escape_agenda_field(&task.description),
         escape_agenda_field(&task.created_at),
         escape_agenda_field(due),
-        escape_agenda_field(&task.category),
+        escape_agenda_field(category),
         agenda_priority_label(task.priority),
         escape_agenda_field(&link)
     )
@@ -967,7 +977,7 @@ impl App {
         self.pending_agenda = Some(PendingAgendaState::Capture(PendingAgendaCapture {
             description: String::new(),
             due_date: None,
-            category: "General".to_string(),
+            category: String::new(),
             priority: AgendaPriority::Neutral,
             link: self.selection_link_for_capture(),
         }));
@@ -1005,15 +1015,18 @@ impl App {
     pub(super) fn resolve_agenda_capture_category(&mut self) {
         let category = self.minibuffer.input.trim();
         let value = if category.is_empty() {
-            self.minibuffer
-                .candidates
-                .get(self.minibuffer.selected)
-                .map(|candidate| candidate.label.clone())
+            Some(String::new())
         } else {
             agenda_categories()
                 .iter()
                 .find(|item| item.eq_ignore_ascii_case(category))
                 .map(|item| (*item).to_string())
+                .or_else(|| {
+                    self.minibuffer
+                        .candidates
+                        .get(self.minibuffer.selected)
+                        .map(|candidate| candidate.label.clone())
+                })
         };
         let Some(value) = value else {
             self.status = "Choose a valid agenda category".to_string();
@@ -1151,7 +1164,7 @@ impl App {
             .iter()
             .position(|candidate| candidate.label == self.minibuffer.input)
             .unwrap_or(0);
-        self.status = "Choose a category".to_string();
+        self.status = "Choose a category or leave blank".to_string();
     }
 
     pub(super) fn resolve_agenda_edit_submit(&mut self) {

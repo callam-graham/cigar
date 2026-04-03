@@ -48,10 +48,12 @@ use self::git_status::{
     create_branch_and_checkout_repo as git_create_branch_and_checkout_repo,
     current_row as current_git_status_row, delete_branch_repo as git_delete_branch_repo,
     diff_for_target as git_diff_for_target, discard_hunk as git_discard_hunk,
-    discard_path as git_discard_path, open_status_buffer, render_rows as render_git_status_rows,
-    stage_hunk as git_stage_hunk, stage_path as git_stage_path, status_snapshot,
-    target_for_row as git_target_for_row, unstage_hunk as git_unstage_hunk,
-    unstage_path as git_unstage_path,
+    discard_path as git_discard_path, merge_branch_repo as git_merge_branch_repo,
+    open_status_buffer, pull_current_branch_repo as git_pull_current_branch_repo,
+    push_current_branch_repo as git_push_current_branch_repo,
+    render_rows as render_git_status_rows, stage_hunk as git_stage_hunk,
+    stage_path as git_stage_path, status_snapshot, target_for_row as git_target_for_row,
+    unstage_hunk as git_unstage_hunk, unstage_path as git_unstage_path,
 };
 use self::helpers::{
     char_col_to_utf16_col, detect_git_branch, generate_hints, language_id_for_path,
@@ -166,6 +168,7 @@ pub enum CommandId {
     GotoLine,
     FindFile,
     OpenFile,
+    FindFileAtPoint,
     SaveBuffer,
     Terminal,
     LspHealth,
@@ -904,6 +907,7 @@ impl App {
                 | PendingInput::ShowKeybinds
                 | PendingInput::GitCommitPopup
                 | PendingInput::GitBranchPopup
+                | PendingInput::GitRemotePopup
         )
     }
 
@@ -913,6 +917,7 @@ impl App {
             PendingInput::ShowKeybinds => "Keybinds",
             PendingInput::GitCommitPopup => "Git Commit",
             PendingInput::GitBranchPopup => "Git Branch",
+            PendingInput::GitRemotePopup => "Git Remote",
             _ => "Leader",
         }
     }
@@ -942,8 +947,16 @@ impl App {
             return vec![
                 "b            checkout selected branch",
                 "n            create branch from HEAD and checkout",
+                "m            merge selected branch into current",
                 "p            checkout previous branch",
                 "k            delete selected branch",
+                "Esc          cancel",
+            ];
+        }
+        if matches!(self.pending_input, PendingInput::GitRemotePopup) {
+            return vec![
+                "p            push current branch to upstream",
+                "l            pull current branch from upstream",
                 "Esc          cancel",
             ];
         }
@@ -952,6 +965,7 @@ impl App {
             "%            select whole buffer",
             "a / k        agenda / capture",
             "n / N        new-note / lines",
+            "C-A-n        file at point",
             "c / C-c      find-file / buffers",
             "r            ripgrep",
             "C-v          query-replace",
@@ -979,7 +993,7 @@ impl App {
         } else if self.editor.current().is_agenda_mode() {
             entries.extend([
                 "Enter        open source task",
-                "x            toggle done",
+                "t            toggle done",
                 "g            refresh agenda",
             ]);
         } else if self.editor.current().is_git_status_mode() {
@@ -990,8 +1004,8 @@ impl App {
                 "g / n / p    refresh / next section / prev section",
                 "s / u / k    stage / unstage|apply / discard",
                 "c / A / z    commit / amend HEAD / stash|pop",
-                "C / b        commit popup / branch popup",
-                "branch popup  checkout previous / delete branch",
+                "C / b / P    commit / branch / remote popup",
+                "branch popup  create / merge / previous / delete",
                 "d            preview diff",
             ]);
         } else if self.editor.current().is_git_diff_mode() {
@@ -1342,6 +1356,17 @@ impl App {
         self.minibuffer.input.clear();
         self.minibuffer.candidates.clear();
         self.minibuffer.selected = 0;
+    }
+
+    fn open_file_at_point(&mut self) {
+        let Some(path) = self.file_path_at_point() else {
+            self.status = "No file path at point".to_string();
+            self.focus = Focus::Editor;
+            return;
+        };
+        if let Err(err) = self.open_path(path) {
+            self.status = format!("Failed to open file at point: {err}");
+        }
     }
 
     fn open_lsp_start_prompt(&mut self) {
@@ -1864,6 +1889,11 @@ impl App {
         self.status = "Git branch actions".to_string();
     }
 
+    fn open_git_remote_popup(&mut self) {
+        self.pending_input = PendingInput::GitRemotePopup;
+        self.status = "Git remote actions".to_string();
+    }
+
     fn checkout_previous_branch_from_git_status(&mut self) {
         let Some(repo_root) = self.current_git_status_repo_root() else {
             self.status = "No active repository".to_string();
@@ -1901,6 +1931,56 @@ impl App {
         self.minibuffer.candidates.clear();
         self.minibuffer.selected = 0;
         self.status = format!("Delete branch {name}? Type y or n");
+    }
+
+    fn merge_selected_branch_from_git_status(&mut self) {
+        let Some(repo_root) = self.current_git_status_repo_root() else {
+            self.status = "No active repository".to_string();
+            return;
+        };
+        let Some(GitTarget::Branch { name, current }) = self.current_git_status_target() else {
+            self.status = "Select a branch row to merge".to_string();
+            return;
+        };
+        if current {
+            self.status = "Cannot merge the current branch into itself".to_string();
+            return;
+        }
+        match git_merge_branch_repo(&repo_root, &name) {
+            Ok(summary) => {
+                self.refresh_git_status();
+                self.status = summary;
+            }
+            Err(err) => self.status = format!("Merge failed: {err}"),
+        }
+    }
+
+    fn push_current_branch_from_git_status(&mut self) {
+        let Some(repo_root) = self.current_git_status_repo_root() else {
+            self.status = "No active repository".to_string();
+            return;
+        };
+        match git_push_current_branch_repo(&repo_root) {
+            Ok(summary) => {
+                self.refresh_git_status();
+                self.status = summary;
+            }
+            Err(err) => self.status = format!("Push failed: {err}"),
+        }
+    }
+
+    fn pull_current_branch_from_git_status(&mut self) {
+        let Some(repo_root) = self.current_git_status_repo_root() else {
+            self.status = "No active repository".to_string();
+            return;
+        };
+        match git_pull_current_branch_repo(&repo_root) {
+            Ok(summary) => {
+                self.refresh_git_status();
+                self.status = summary;
+            }
+            Err(err) => self.status = format!("Pull failed: {err}"),
+        }
     }
 
     fn current_git_status_repo_root(&self) -> Option<PathBuf> {
@@ -4190,7 +4270,6 @@ impl App {
         match path.extension().and_then(|ext| ext.to_str()) {
             Some("rs") => Some("rust-analyzer"),
             Some("py") => Some("pylsp"),
-            Some("md") | Some("markdown") => Some("markdown-oxide"),
             _ => None,
         }
     }
@@ -4215,6 +4294,121 @@ impl App {
                 }
             }
         }
+    }
+
+    fn file_path_at_point(&self) -> Option<PathBuf> {
+        let buffer = self.editor.current();
+        let (line_idx, col) = buffer.line_col();
+        let mut line = buffer.text.line(line_idx).to_string();
+        while matches!(line.chars().last(), Some('\n' | '\r')) {
+            line.pop();
+        }
+        if line.is_empty() {
+            return None;
+        }
+
+        let chars: Vec<char> = line.chars().collect();
+        let mut idx = col.min(chars.len().saturating_sub(1));
+        if !is_file_path_char(chars[idx]) {
+            if idx > 0 && is_file_path_char(chars[idx - 1]) {
+                idx -= 1;
+            } else {
+                return None;
+            }
+        }
+
+        let mut start = idx;
+        while start > 0 && is_file_path_char(chars[start - 1]) {
+            start -= 1;
+        }
+        let mut end = idx + 1;
+        while end < chars.len() && is_file_path_char(chars[end]) {
+            end += 1;
+        }
+        let token: String = chars[start..end].iter().collect();
+        self.resolve_file_token_at_point(token.trim_matches('.'))
+    }
+
+    fn resolve_file_token_at_point(&self, token: &str) -> Option<PathBuf> {
+        let token = token.trim();
+        if token.is_empty() {
+            return None;
+        }
+
+        let mut raw_candidates = vec![token.to_string()];
+        if let Some((prefix, suffix)) = token.rsplit_once(':')
+            && !prefix.is_empty()
+            && !suffix.is_empty()
+            && suffix.chars().all(|ch| ch.is_ascii_digit())
+        {
+            raw_candidates.push(prefix.to_string());
+        }
+
+        let mut bases = Vec::new();
+        if let Some(parent) = self.editor.current().path.as_deref().and_then(Path::parent) {
+            bases.push(parent.to_path_buf());
+        }
+        if !bases.iter().any(|base| base == &self.root_dir) {
+            bases.push(self.root_dir.clone());
+        }
+
+        for raw in raw_candidates {
+            let expanded = expand_home_path(&raw);
+            if expanded.is_absolute() {
+                if expanded.exists() {
+                    return Some(expanded);
+                }
+                continue;
+            }
+            for base in &bases {
+                let candidate = base.join(&expanded);
+                if candidate.exists() {
+                    return Some(candidate);
+                }
+            }
+            if let Some(found) = self.absolute_suffix_search(&expanded) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn absolute_suffix_search(&self, token: &Path) -> Option<PathBuf> {
+        let mut roots = vec![self.root_dir.clone()];
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+            && !roots.iter().any(|root| root == &home)
+        {
+            roots.push(home);
+        }
+        let temp = std::env::temp_dir();
+        if !roots.iter().any(|root| root == &temp) {
+            roots.push(temp);
+        }
+
+        for root in roots {
+            for result in WalkBuilder::new(&root)
+                .hidden(false)
+                .ignore(true)
+                .parents(true)
+                .require_git(false)
+                .git_ignore(true)
+                .git_exclude(true)
+                .git_global(true)
+                .build()
+            {
+                let Ok(entry) = result else {
+                    continue;
+                };
+                let path = entry.path();
+                if is_in_git_dir(path) {
+                    continue;
+                }
+                if path.ends_with(token) {
+                    return Some(path.to_path_buf());
+                }
+            }
+        }
+        None
     }
 
     fn apply_regex_multi_cursor(&mut self, pattern: &str) {
@@ -4274,6 +4468,24 @@ impl App {
             format!("No backward '{ch}' match")
         };
     }
+}
+
+fn is_file_path_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '/' | '\\' | '.' | '_' | '-' | '~' | ':')
+}
+
+fn expand_home_path(input: &str) -> PathBuf {
+    if input == "~" {
+        return std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(input));
+    }
+    if let Some(rest) = input.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(input)
 }
 
 fn setup_terminal() -> Result<Terminal<CrosstermBackend<Stdout>>> {

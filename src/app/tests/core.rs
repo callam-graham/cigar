@@ -200,6 +200,29 @@ fn init_tracking_repo_with_local_ahead_commit() -> PathBuf {
     dir
 }
 
+fn init_tracking_repo_pair() -> (PathBuf, PathBuf) {
+    let dir = unique_tmp_dir();
+    let remote = unique_tmp_dir();
+    run_git(&remote, &["init", "--bare", "-q"]);
+    run_git(&dir, &["init", "-q"]);
+    run_git(&dir, &["config", "user.name", "Cigar Test"]);
+    run_git(&dir, &["config", "user.email", "cigar@example.com"]);
+    fs::write(dir.join("tracked.txt"), "one\n").expect("write tracked");
+    run_git(&dir, &["add", "tracked.txt"]);
+    run_git(&dir, &["commit", "-m", "initial"]);
+    run_git(
+        &dir,
+        &[
+            "remote",
+            "add",
+            "origin",
+            remote.to_str().expect("remote path"),
+        ],
+    );
+    run_git(&dir, &["push", "-u", "origin", "master"]);
+    (dir, remote)
+}
+
 #[test]
 fn f6_opens_git_status_buffer_in_repo() {
     let mut app = App::new().expect("app");
@@ -739,6 +762,128 @@ fn git_status_branch_popup_k_deletes_selected_branch_after_confirmation() {
 }
 
 #[test]
+fn git_status_branch_popup_m_merges_selected_branch() {
+    let dir = init_committed_repo();
+    run_git(&dir, &["checkout", "-b", "topic"]);
+    fs::write(dir.join("tracked.txt"), "topic\n").expect("rewrite tracked");
+    run_git(&dir, &["commit", "-am", "topic work"]);
+    run_git(&dir, &["checkout", "master"]);
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    move_cursor_to_buffer_line_containing(&mut app, "  topic");
+    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('m'), KeyModifiers::NONE));
+
+    let branch = Command::new("git")
+        .args(["branch", "--show-current"])
+        .current_dir(&dir)
+        .output()
+        .expect("git branch");
+    assert_eq!(String::from_utf8_lossy(&branch.stdout).trim(), "master");
+    assert_eq!(
+        fs::read_to_string(dir.join("tracked.txt")).expect("tracked after merge"),
+        "topic\n"
+    );
+
+    let log = Command::new("git")
+        .args(["log", "-1", "--pretty=%s"])
+        .current_dir(&dir)
+        .output()
+        .expect("git log");
+    assert_eq!(String::from_utf8_lossy(&log.stdout).trim(), "topic work");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_status_shift_p_opens_remote_popup() {
+    let (dir, remote) = init_tracking_repo_pair();
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('P'), KeyModifiers::SHIFT));
+
+    assert!(app.is_leader_popup_visible());
+    assert_eq!(app.leader_popup_title(), "Git Remote");
+    assert!(
+        app.leader_popup_entries()
+            .iter()
+            .any(|entry| entry.contains("push current branch"))
+    );
+    let _ = fs::remove_dir_all(dir);
+    let _ = fs::remove_dir_all(remote);
+}
+
+#[test]
+fn git_status_remote_popup_p_pushes_current_branch() {
+    let (dir, remote) = init_tracking_repo_pair();
+    fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
+    run_git(&dir, &["commit", "-am", "ahead"]);
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('P'), KeyModifiers::SHIFT));
+    app.handle_key(key(KeyCode::Char('p'), KeyModifiers::NONE));
+
+    let remote_log = Command::new("git")
+        .args([
+            "--git-dir",
+            remote.to_str().expect("remote path"),
+            "log",
+            "-1",
+            "--pretty=%s",
+        ])
+        .output()
+        .expect("git remote log");
+    assert_eq!(String::from_utf8_lossy(&remote_log.stdout).trim(), "ahead");
+
+    let text = app.editor.current().text.to_string();
+    assert!(text.contains("Upstream: origin/master"));
+    assert!(text.contains("up to date"));
+    let _ = fs::remove_dir_all(dir);
+    let _ = fs::remove_dir_all(remote);
+}
+
+#[test]
+fn git_status_remote_popup_l_pulls_current_branch() {
+    let (dir, remote) = init_tracking_repo_pair();
+    let peer = unique_tmp_dir();
+    run_git(
+        Path::new("."),
+        &[
+            "clone",
+            remote.to_str().expect("remote path"),
+            peer.to_str().expect("peer path"),
+        ],
+    );
+    run_git(&peer, &["config", "user.name", "Cigar Test"]);
+    run_git(&peer, &["config", "user.email", "cigar@example.com"]);
+    fs::write(peer.join("tracked.txt"), "remote\n").expect("rewrite peer tracked");
+    run_git(&peer, &["commit", "-am", "remote update"]);
+    run_git(&peer, &["push", "origin", "master"]);
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('P'), KeyModifiers::SHIFT));
+    app.handle_key(key(KeyCode::Char('l'), KeyModifiers::NONE));
+
+    assert_eq!(
+        fs::read_to_string(dir.join("tracked.txt")).expect("tracked after pull"),
+        "remote\n"
+    );
+
+    let log = Command::new("git")
+        .args(["log", "-1", "--pretty=%s"])
+        .current_dir(&dir)
+        .output()
+        .expect("git log");
+    assert_eq!(String::from_utf8_lossy(&log.stdout).trim(), "remote update");
+    let _ = fs::remove_dir_all(dir);
+    let _ = fs::remove_dir_all(remote);
+    let _ = fs::remove_dir_all(peer);
+}
+
+#[test]
 fn git_status_backtab_collapses_all_sections() {
     let dir = init_committed_repo();
     fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
@@ -1099,12 +1244,9 @@ fn markdown_single_quote_does_not_autopair() {
 }
 
 #[test]
-fn markdown_files_prefer_markdown_oxide_lsp() {
+fn markdown_files_do_not_auto_start_lsp() {
     let path = PathBuf::from("notes.md");
-    assert_eq!(
-        App::preferred_lsp_command_for_path(&path),
-        Some("markdown-oxide")
-    );
+    assert_eq!(App::preferred_lsp_command_for_path(&path), None);
 }
 
 #[test]
@@ -1145,6 +1287,62 @@ fn leader_shift_n_cycles_line_number_modes() {
     ));
     app.handle_key(key(KeyCode::Char('n'), KeyModifiers::SHIFT));
     assert_eq!(app.line_number_mode(), LineNumberMode::None);
+}
+
+#[test]
+fn leader_ctrl_alt_n_opens_file_at_point() {
+    let tmp = unique_tmp_dir();
+    let note_dir = tmp.join("notes");
+    fs::create_dir_all(&note_dir).expect("mkdir notes");
+    let current = note_dir.join("index.md");
+    let target = note_dir.join("todo.md");
+    fs::write(&current, "see todo.md next\n").expect("write current");
+    fs::write(&target, "task\n").expect("write target");
+
+    let mut app = App::new().expect("app");
+    app.open_path(&current).expect("open current");
+    app.editor.current_mut().set_cursor_line_col(0, 5);
+
+    app.handle_key(key(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ));
+    app.handle_key(key(
+        KeyCode::Char('n'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ));
+
+    assert_eq!(app.editor.current().path.as_deref(), Some(target.as_path()));
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn leader_ctrl_alt_n_falls_back_to_absolute_suffix_search() {
+    let tmp = unique_tmp_dir();
+    let current_dir = tmp.join("current");
+    let target_dir = tmp.join("archive").join("notes");
+    fs::create_dir_all(&current_dir).expect("mkdir current");
+    fs::create_dir_all(&target_dir).expect("mkdir target");
+    let current = current_dir.join("index.md");
+    let target = target_dir.join("todo.md");
+    fs::write(&current, "see todo.md later\n").expect("write current");
+    fs::write(&target, "task\n").expect("write target");
+
+    let mut app = App::new().expect("app");
+    app.open_path(&current).expect("open current");
+    app.editor.current_mut().set_cursor_line_col(0, 5);
+
+    app.handle_key(key(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ));
+    app.handle_key(key(
+        KeyCode::Char('n'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ));
+
+    assert_eq!(app.editor.current().path.as_deref(), Some(target.as_path()));
+    let _ = fs::remove_dir_all(tmp);
 }
 
 #[test]
