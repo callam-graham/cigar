@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -6,14 +5,19 @@ use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 #[cfg(target_os = "linux")]
 use std::process::Stdio;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use ratatui::buffer::Buffer as FrameBuffer;
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+
+use crate::app::AppEvent;
 
 const DEFAULT_TERMINAL_ROWS: u16 = 24;
 const DEFAULT_TERMINAL_COLS: u16 = 80;
@@ -27,12 +31,6 @@ pub enum TerminalCommand {
         program: String,
         args: Vec<String>,
     },
-}
-
-#[derive(Debug)]
-enum TerminalEvent {
-    Output(Vec<u8>),
-    Exited,
 }
 
 #[derive(Clone, Debug)]
@@ -74,14 +72,14 @@ struct TerminalScreen {
     main: ScreenState,
     alternate: ScreenState,
     alternate_active: bool,
-    scrollback: VecDeque<Line<'static>>,
+    scrollback: VecDeque<Vec<TerminalCell>>,
     saved_cursor: (usize, usize),
     pen: TerminalStyleState,
 }
 
 struct ScreenState {
     cells: Vec<Vec<TerminalCell>>,
-    render_cache: RefCell<Vec<Option<Line<'static>>>>,
+    row_occupancy: Vec<usize>,
     cursor_row: usize,
     cursor_col: usize,
     scroll_top: usize,
@@ -97,12 +95,18 @@ enum ParseState {
     OscEscape,
 }
 
+#[derive(Default)]
+struct TerminalReaderState {
+    output: Vec<u8>,
+    exited: bool,
+}
+
 pub struct TerminalSession {
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     child: Box<dyn Child + Send>,
     screen: TerminalScreen,
-    rx: Receiver<TerminalEvent>,
+    reader_state: Arc<Mutex<TerminalReaderState>>,
     last_view: TerminalView,
     exited: bool,
     reaped: bool,
@@ -118,7 +122,7 @@ impl ScreenState {
     fn new(rows: u16, cols: u16) -> Self {
         Self {
             cells: blank_rows(rows, cols),
-            render_cache: RefCell::new(vec![None; rows as usize]),
+            row_occupancy: vec![0; rows as usize],
             cursor_row: 0,
             cursor_col: 0,
             scroll_top: 0,
@@ -134,74 +138,76 @@ impl ScreenState {
         for row in &mut self.cells {
             row.resize(cols as usize, TerminalCell::default());
         }
-        self.render_cache
-            .borrow_mut()
-            .resize(rows as usize, None);
+        self.row_occupancy.resize(rows as usize, 0);
+        for row in 0..self.cells.len() {
+            self.recompute_row_occupancy(row);
+        }
         self.cursor_row = self.cursor_row.min(rows.saturating_sub(1) as usize);
         self.cursor_col = self.cursor_col.min(cols.saturating_sub(1) as usize);
         self.scroll_top = self.scroll_top.min(rows.saturating_sub(1) as usize);
         self.scroll_bottom = self
             .scroll_bottom
             .clamp(self.scroll_top, rows.saturating_sub(1) as usize);
-        self.clear_render_cache();
         self.recompute_last_non_empty_row();
     }
 
     fn row_has_content(&self, row: usize) -> bool {
-        self.cells
-            .get(row)
-            .map(|cells| cells.iter().any(|cell| cell.ch != ' '))
-            .unwrap_or(false)
+        self.row_occupancy.get(row).copied().unwrap_or(0) > 0
     }
 
     fn note_row_changed(&mut self, row: usize) {
-        self.invalidate_rendered_row(row);
         if self.row_has_content(row) {
-            self.last_non_empty_row = Some(self.last_non_empty_row.map_or(row, |last| last.max(row)));
+            self.last_non_empty_row =
+                Some(self.last_non_empty_row.map_or(row, |last| last.max(row)));
         } else if self.last_non_empty_row == Some(row) {
             self.recompute_last_non_empty_row();
         }
     }
 
     fn recompute_last_non_empty_row(&mut self) {
-        self.last_non_empty_row = self
+        self.last_non_empty_row = self.row_occupancy.iter().rposition(|&count| count > 0);
+    }
+
+    fn recompute_row_occupancy(&mut self, row: usize) {
+        let count = self
             .cells
-            .iter()
-            .rposition(|row| row.iter().any(|cell| cell.ch != ' '));
-    }
-
-    fn invalidate_rendered_row(&self, row: usize) {
-        if let Some(slot) = self.render_cache.borrow_mut().get_mut(row) {
-            *slot = None;
+            .get(row)
+            .map(|cells| cells.iter().filter(|cell| cell.ch != ' ').count())
+            .unwrap_or(0);
+        if let Some(slot) = self.row_occupancy.get_mut(row) {
+            *slot = count;
         }
     }
 
-    fn clear_render_cache(&self) {
-        for cached in self.render_cache.borrow_mut().iter_mut() {
-            *cached = None;
+    fn set_cell(&mut self, row: usize, col: usize, cell: TerminalCell) {
+        let Some(current_row) = self.cells.get_mut(row) else {
+            return;
+        };
+        let Some(existing) = current_row.get_mut(col) else {
+            return;
+        };
+        let was_content = existing.ch != ' ';
+        let is_content = cell.ch != ' ';
+        if was_content != is_content
+            && let Some(count) = self.row_occupancy.get_mut(row)
+        {
+            if is_content {
+                *count += 1;
+            } else {
+                *count = count.saturating_sub(1);
+            }
         }
+        *existing = cell;
+        self.note_row_changed(row);
     }
 
     fn rendered_row(&self, row: usize) -> Line<'static> {
-        if let Some(line) = self
-            .render_cache
-            .borrow()
-            .get(row)
-            .and_then(|line| line.clone())
-        {
-            return line;
-        }
-
         let cells = self
             .cells
             .get(row)
             .map(|row| &row[..trimmed_row_len(row)])
             .unwrap_or(&[]);
-        let line = render_terminal_row(cells);
-        if let Some(slot) = self.render_cache.borrow_mut().get_mut(row) {
-            *slot = Some(line.clone());
-        }
-        line
+        render_terminal_row(cells)
     }
 }
 
@@ -382,14 +388,12 @@ impl TerminalScreen {
                 .skip(start.min(self.scrollback.len()))
                 .take(scrollback_end.saturating_sub(start))
             {
-                lines.push(row.clone());
+                lines.push(render_terminal_row(row));
             }
         }
 
         let visible_start = start.saturating_sub(self.scrollback.len());
-        let visible_end_idx = end
-            .saturating_sub(self.scrollback.len())
-            .min(visible_end);
+        let visible_end_idx = end.saturating_sub(self.scrollback.len()).min(visible_end);
         if visible_start < visible_end_idx {
             let current = self.current();
             for row_idx in visible_start..visible_end_idx {
@@ -420,9 +424,15 @@ impl TerminalScreen {
         if pending.is_empty() {
             return;
         }
-        let text = String::from_utf8_lossy(pending);
-        for ch in text.chars() {
-            self.put_char(ch);
+        if pending.is_ascii() {
+            for &byte in pending.iter() {
+                self.put_char(byte as char);
+            }
+        } else {
+            let text = String::from_utf8_lossy(pending);
+            for ch in text.chars() {
+                self.put_char(ch);
+            }
         }
         pending.clear();
     }
@@ -439,15 +449,18 @@ impl TerminalScreen {
         current.cursor_row = current.cursor_row.min(rows.saturating_sub(1));
         current.cursor_col = current.cursor_col.min(cols.saturating_sub(1));
         let row = current.cursor_row;
-        current.cells[row][current.cursor_col] = TerminalCell { ch, style: pen };
+        current.set_cell(row, current.cursor_col, TerminalCell { ch, style: pen });
         current.cursor_col += 1;
-        current.note_row_changed(row);
     }
 
     fn linefeed(&mut self) {
         let (scroll_top, scroll_bottom, cursor_row) = {
             let current = self.current();
-            (current.scroll_top, current.scroll_bottom, current.cursor_row)
+            (
+                current.scroll_top,
+                current.scroll_bottom,
+                current.cursor_row,
+            )
         };
         if cursor_row >= scroll_bottom {
             self.scroll_up_region(scroll_top, scroll_bottom);
@@ -476,7 +489,8 @@ impl TerminalScreen {
                 current.cells[top..=bottom].rotate_left(1);
                 current.cells[bottom] = vec![TerminalCell::default(); cols];
                 current.cursor_row = current.cursor_row.clamp(top, bottom);
-                current.clear_render_cache();
+                current.row_occupancy[top..=bottom].rotate_left(1);
+                current.row_occupancy[bottom] = 0;
                 current.recompute_last_non_empty_row();
             }
             return;
@@ -486,13 +500,14 @@ impl TerminalScreen {
             if top == 0 {
                 let row = &self.main.cells[0];
                 self.scrollback
-                    .push_back(render_terminal_row(&row[..trimmed_row_len(row)]));
+                    .push_back(row[..trimmed_row_len(row)].to_vec());
                 self.trim_scrollback();
             }
             self.main.cells[top..=bottom].rotate_left(1);
             self.main.cells[bottom] = vec![TerminalCell::default(); cols];
             self.main.cursor_row = self.main.cursor_row.clamp(top, bottom);
-            self.main.clear_render_cache();
+            self.main.row_occupancy[top..=bottom].rotate_left(1);
+            self.main.row_occupancy[bottom] = 0;
             self.main.recompute_last_non_empty_row();
         }
     }
@@ -507,7 +522,8 @@ impl TerminalScreen {
             current.cells[top..=bottom].rotate_right(1);
             current.cells[top] = vec![TerminalCell::default(); cols];
             current.cursor_row = current.cursor_row.clamp(top, bottom);
-            current.clear_render_cache();
+            current.row_occupancy[top..=bottom].rotate_right(1);
+            current.row_occupancy[top] = 0;
             current.recompute_last_non_empty_row();
         }
     }
@@ -705,13 +721,13 @@ impl TerminalScreen {
                         cols.saturating_sub(1)
                     };
                     for col in 0..=end {
-                        current.cells[row][col] = TerminalCell::default();
+                        current.set_cell(row, col, TerminalCell::default());
                     }
                 }
             }
             2 => {
                 current.cells = blank_rows(rows as u16, cols as u16);
-                current.render_cache = RefCell::new(vec![None; rows]);
+                current.row_occupancy.fill(0);
                 current.last_non_empty_row = None;
             }
             _ => {
@@ -722,12 +738,11 @@ impl TerminalScreen {
                         0
                     };
                     for col in start..cols {
-                        current.cells[row][col] = TerminalCell::default();
+                        current.set_cell(row, col, TerminalCell::default());
                     }
                 }
             }
         }
-        current.recompute_last_non_empty_row();
     }
 
     fn erase_in_line(&mut self, mode: usize) {
@@ -742,21 +757,20 @@ impl TerminalScreen {
         match mode {
             1 => {
                 for col in 0..=current.cursor_col.min(cols.saturating_sub(1)) {
-                    current.cells[row][col] = TerminalCell::default();
+                    current.set_cell(row, col, TerminalCell::default());
                 }
             }
             2 => {
                 for col in 0..cols {
-                    current.cells[row][col] = TerminalCell::default();
+                    current.set_cell(row, col, TerminalCell::default());
                 }
             }
             _ => {
                 for col in current.cursor_col.min(cols.saturating_sub(1))..cols {
-                    current.cells[row][col] = TerminalCell::default();
+                    current.set_cell(row, col, TerminalCell::default());
                 }
             }
         }
-        current.note_row_changed(row);
     }
 
     fn insert_blank_chars(&mut self, count: usize) {
@@ -773,6 +787,7 @@ impl TerminalScreen {
         let row_cells = &mut current.cells[row];
         row_cells.copy_within(col..cols - count, col + count);
         row_cells[col..col + count].fill(TerminalCell::default());
+        current.recompute_row_occupancy(row);
         current.note_row_changed(row);
     }
 
@@ -790,6 +805,7 @@ impl TerminalScreen {
         let row_cells = &mut current.cells[row];
         row_cells.copy_within(col + count..cols, col);
         row_cells[cols - count..cols].fill(TerminalCell::default());
+        current.recompute_row_occupancy(row);
         current.note_row_changed(row);
     }
 
@@ -811,7 +827,10 @@ impl TerminalScreen {
         for idx in row..row + count {
             current.cells[idx] = vec![TerminalCell::default(); cols];
         }
-        current.clear_render_cache();
+        current.row_occupancy[row..=scroll_bottom].rotate_right(count);
+        for idx in row..row + count {
+            current.row_occupancy[idx] = 0;
+        }
         current.recompute_last_non_empty_row();
     }
 
@@ -833,7 +852,10 @@ impl TerminalScreen {
         for idx in (scroll_bottom + 1).saturating_sub(count)..=scroll_bottom {
             current.cells[idx] = vec![TerminalCell::default(); cols];
         }
-        current.clear_render_cache();
+        current.row_occupancy[row..=scroll_bottom].rotate_left(count);
+        for idx in (scroll_bottom + 1).saturating_sub(count)..=scroll_bottom {
+            current.row_occupancy[idx] = 0;
+        }
         current.recompute_last_non_empty_row();
     }
 
@@ -883,7 +905,13 @@ impl TerminalScreen {
 }
 
 impl TerminalSession {
-    pub fn spawn(command: TerminalCommand, cwd: &Path, rows: u16, cols: u16) -> Result<Self> {
+    pub fn spawn(
+        command: TerminalCommand,
+        cwd: &Path,
+        rows: u16,
+        cols: u16,
+        wake_tx: Sender<AppEvent>,
+    ) -> Result<Self> {
         let rows = if rows == 0 {
             DEFAULT_TERMINAL_ROWS
         } else {
@@ -920,22 +948,33 @@ impl TerminalSession {
             .master
             .try_clone_reader()
             .context("failed to open terminal reader")?;
-        let (tx, rx) = mpsc::channel();
+        let reader_state = Arc::new(Mutex::new(TerminalReaderState {
+            output: Vec::with_capacity(8192),
+            exited: false,
+        }));
+        let shared_state = Arc::clone(&reader_state);
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => {
-                        let _ = tx.send(TerminalEvent::Exited);
+                        if let Ok(mut state) = shared_state.lock() {
+                            state.exited = true;
+                        }
+                        let _ = wake_tx.send(AppEvent::TerminalWake);
                         break;
                     }
                     Ok(n) => {
-                        if tx.send(TerminalEvent::Output(buf[..n].to_vec())).is_err() {
-                            break;
+                        if let Ok(mut state) = shared_state.lock() {
+                            state.output.extend_from_slice(&buf[..n]);
                         }
+                        let _ = wake_tx.send(AppEvent::TerminalWake);
                     }
                     Err(_) => {
-                        let _ = tx.send(TerminalEvent::Exited);
+                        if let Ok(mut state) = shared_state.lock() {
+                            state.exited = true;
+                        }
+                        let _ = wake_tx.send(AppEvent::TerminalWake);
                         break;
                     }
                 }
@@ -949,7 +988,7 @@ impl TerminalSession {
             writer,
             child,
             screen,
-            rx,
+            reader_state,
             last_view,
             exited: false,
             reaped: false,
@@ -995,23 +1034,29 @@ impl TerminalSession {
 
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
-        while let Ok(event) = self.rx.try_recv() {
-            changed = true;
-            match event {
-                TerminalEvent::Output(bytes) => {
-                    let responses = self.screen.process(&bytes);
-                    let mut wrote_response = false;
-                    for response in responses {
-                        if self.writer.write_all(&response).is_ok() {
-                            wrote_response = true;
-                        }
-                    }
-                    if wrote_response {
-                        let _ = self.writer.flush();
-                    }
-                }
-                TerminalEvent::Exited => self.exited = true,
+        let mut output = Vec::new();
+        if let Ok(mut state) = self.reader_state.lock() {
+            if !state.output.is_empty() {
+                std::mem::swap(&mut output, &mut state.output);
+                changed = true;
             }
+            if state.exited && !self.exited {
+                self.exited = true;
+                changed = true;
+            }
+        }
+        let mut responses = Vec::new();
+        if !output.is_empty() {
+            responses = self.screen.process(&output);
+        }
+        let mut wrote_response = false;
+        for response in responses {
+            if self.writer.write_all(&response).is_ok() {
+                wrote_response = true;
+            }
+        }
+        if wrote_response {
+            let _ = self.writer.flush();
         }
         if self.reap_child() {
             changed = true;
@@ -1026,8 +1071,8 @@ impl TerminalSession {
         &self.last_view
     }
 
-    pub fn render_lines(&self, start: usize, count: usize) -> Vec<Line<'static>> {
-        self.screen.render_lines(start, count)
+    pub fn render_into(&self, buf: &mut FrameBuffer, area: Rect, start: usize, left: usize) {
+        self.screen.render_into(buf, area, start, left);
     }
 
     pub fn exited(&self) -> bool {
@@ -1057,6 +1102,53 @@ impl Drop for TerminalSession {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+impl TerminalScreen {
+    fn render_into(&self, buf: &mut FrameBuffer, area: Rect, start: usize, left: usize) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let visible_end = self.visible_end();
+        let scrollback_len = if self.alternate_active {
+            0
+        } else {
+            self.scrollback.len()
+        };
+        let current = self.current();
+        for y_off in 0..area.height as usize {
+            let row_index = start + y_off;
+            let terminal_row = if !self.alternate_active && row_index < scrollback_len {
+                Some(self.scrollback[row_index].as_slice())
+            } else {
+                let visible_row = row_index.saturating_sub(scrollback_len);
+                if visible_row < visible_end {
+                    current.cells.get(visible_row).map(|row| {
+                        let end = trimmed_row_len(row);
+                        &row[..end]
+                    })
+                } else {
+                    None
+                }
+            };
+            let Some(row) = terminal_row else {
+                continue;
+            };
+            for x_off in 0..area.width as usize {
+                let col = left + x_off;
+                let Some(cell) = row.get(col).copied() else {
+                    continue;
+                };
+                if cell.ch == ' ' && cell.style == TerminalStyleState::default() {
+                    continue;
+                }
+                if let Some(target) = buf.cell_mut((area.x + x_off as u16, area.y + y_off as u16)) {
+                    target.set_char(cell.ch);
+                    target.set_style(ratatui_style(cell.style));
+                }
+            }
+        }
     }
 }
 
@@ -1334,8 +1426,18 @@ fn offset_clamped(value: usize, delta: isize, max: usize) -> usize {
 mod tests {
     use super::*;
     use crate::editor::Buffer;
+    use std::fs;
+    use std::hint::black_box;
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
+
+    #[derive(Clone, Copy)]
+    enum BenchmarkWorkload {
+        Plain,
+        AnsiHeavy,
+        ScrollHeavy,
+        AlternateScreen,
+    }
 
     #[test]
     fn ctrl_c_encodes_sigint() {
@@ -1475,7 +1577,9 @@ mod tests {
             args: vec!["-lc".to_string(), "exit 0".to_string()],
         };
 
-        let mut session = TerminalSession::spawn(command, &tmp, 4, 12).expect("spawn terminal");
+        let (wake_tx, _wake_rx) = std::sync::mpsc::channel();
+        let mut session =
+            TerminalSession::spawn(command, &tmp, 4, 12, wake_tx).expect("spawn terminal");
         for _ in 0..20 {
             session.poll();
             if session.reaped {
@@ -1486,5 +1590,292 @@ mod tests {
 
         assert!(session.reaped);
         assert!(session.child.try_wait().expect("try_wait child").is_some());
+    }
+
+    fn ansi_payload(lines: usize, cols: usize) -> Vec<u8> {
+        let colors = ["31", "32", "33", "34", "35", "36", "91", "96"];
+        let mut out = Vec::with_capacity(lines * (cols + 16));
+        for row in 0..lines {
+            let color = colors[row % colors.len()];
+            out.extend_from_slice(b"\x1b[");
+            out.extend_from_slice(color.as_bytes());
+            out.extend_from_slice(b"m");
+            for col in 0..cols {
+                out.push(b'a' + ((row + col) % 26) as u8);
+            }
+            out.extend_from_slice(b"\x1b[0m\n");
+        }
+        out
+    }
+
+    fn plain_payload(lines: usize, cols: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(lines * (cols + 1));
+        for row in 0..lines {
+            for col in 0..cols {
+                out.push(b'a' + ((row + col) % 26) as u8);
+            }
+            out.push(b'\n');
+        }
+        out
+    }
+
+    fn scroll_payload(lines: usize, cols: usize, viewport_rows: usize) -> Vec<u8> {
+        let total = lines.max(viewport_rows.saturating_mul(3));
+        let mut out = Vec::with_capacity(total * (cols + 16));
+        for row in 0..total {
+            out.extend_from_slice(b"\x1b[2K\r");
+            let label = format!("scroll-{row:05} ");
+            out.extend_from_slice(label.as_bytes());
+            for col in label.len()..cols {
+                out.push(b'0' + ((row + col) % 10) as u8);
+            }
+            out.push(b'\n');
+        }
+        out
+    }
+
+    fn alternate_screen_payload(lines: usize, cols: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(lines * (cols + 16) + 32);
+        out.extend_from_slice(b"\x1b[?1049h");
+        for row in 0..lines {
+            let target_row = (row % 60) + 1;
+            out.extend_from_slice(format!("\x1b[{};1H", target_row).as_bytes());
+            let color = if row % 2 == 0 { "36" } else { "93" };
+            out.extend_from_slice(format!("\x1b[{color}m").as_bytes());
+            for col in 0..cols {
+                out.push(b'A' + ((row + col) % 26) as u8);
+            }
+            out.extend_from_slice(b"\x1b[0m");
+        }
+        out.extend_from_slice(b"\x1b[?1049l");
+        out
+    }
+
+    fn benchmark_payload(
+        workload: BenchmarkWorkload,
+        lines: usize,
+        cols: usize,
+        viewport_rows: usize,
+    ) -> Vec<u8> {
+        match workload {
+            BenchmarkWorkload::Plain => plain_payload(lines, cols),
+            BenchmarkWorkload::AnsiHeavy => ansi_payload(lines, cols),
+            BenchmarkWorkload::ScrollHeavy => scroll_payload(lines, cols, viewport_rows),
+            BenchmarkWorkload::AlternateScreen => alternate_screen_payload(lines, cols),
+        }
+    }
+
+    fn benchmark_temp_path(name: &str) -> PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time before unix epoch")
+            .as_nanos();
+        std::env::temp_dir().join(format!("cigar-{name}-{}-{}.txt", std::process::id(), stamp))
+    }
+
+    #[cfg(windows)]
+    fn benchmark_cat_command(path: &Path) -> TerminalCommand {
+        let quoted = format!("\"{}\"", path.display());
+        TerminalCommand::Program {
+            program: "cmd".to_string(),
+            args: vec!["/C".to_string(), "type".to_string(), quoted],
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn benchmark_cat_command(path: &Path) -> TerminalCommand {
+        TerminalCommand::Program {
+            program: "sh".to_string(),
+            args: vec![
+                "-lc".to_string(),
+                "cat \"$1\"".to_string(),
+                "sh".to_string(),
+                path.display().to_string(),
+            ],
+        }
+    }
+
+    fn benchmark_label(workload: BenchmarkWorkload) -> &'static str {
+        match workload {
+            BenchmarkWorkload::Plain => "plain",
+            BenchmarkWorkload::AnsiHeavy => "ansi-heavy",
+            BenchmarkWorkload::ScrollHeavy => "scroll-heavy",
+            BenchmarkWorkload::AlternateScreen => "alternate-screen",
+        }
+    }
+
+    fn run_parser_benchmark(
+        workload: BenchmarkWorkload,
+        lines: usize,
+        cols: usize,
+        viewport_rows: usize,
+        iterations: usize,
+    ) {
+        let payload = benchmark_payload(workload, lines, cols, viewport_rows);
+        let total_bytes = payload.len() * iterations;
+        let start = Instant::now();
+        let mut checksum = 0usize;
+        for _ in 0..iterations {
+            let mut screen = TerminalScreen::new(viewport_rows as u16, cols as u16);
+            let responses = screen.process(black_box(&payload));
+            checksum ^= responses.len();
+            checksum ^= screen.view().line_count;
+        }
+        let elapsed = start.elapsed();
+        let mib_per_s = total_bytes as f64 / elapsed.as_secs_f64() / (1024.0 * 1024.0);
+        println!(
+            "terminal parser benchmark [{}]: {:.2} MiB/s over {} bytes in {:?} (checksum {})",
+            benchmark_label(workload),
+            mib_per_s,
+            total_bytes,
+            elapsed,
+            checksum
+        );
+    }
+
+    fn run_render_benchmark(
+        workload: BenchmarkWorkload,
+        lines: usize,
+        cols: usize,
+        viewport_rows: usize,
+        iterations: usize,
+    ) {
+        let payload = benchmark_payload(workload, lines, cols, viewport_rows);
+        let mut screen = TerminalScreen::new(viewport_rows as u16, cols as u16);
+        screen.process(&payload);
+        let area = Rect::new(0, 0, cols as u16, viewport_rows as u16);
+        let start = Instant::now();
+        let mut checksum = 0usize;
+        for _ in 0..iterations {
+            let mut buf = FrameBuffer::empty(area);
+            screen.render_into(&mut buf, area, 0, 0);
+            checksum ^= buf.content().len();
+            checksum ^= screen.view().line_count;
+        }
+        let elapsed = start.elapsed();
+        let cells_per_s = (area.width as usize * area.height as usize * iterations) as f64
+            / elapsed.as_secs_f64();
+        println!(
+            "terminal render benchmark [{}]: {:.0} cells/s over {} frames in {:?} (checksum {})",
+            benchmark_label(workload),
+            cells_per_s,
+            iterations,
+            elapsed,
+            checksum
+        );
+    }
+
+    fn run_end_to_end_benchmark(
+        workload: BenchmarkWorkload,
+        lines: usize,
+        cols: usize,
+        viewport_rows: usize,
+    ) {
+        let payload = benchmark_payload(workload, lines, cols, viewport_rows);
+        let payload_path = benchmark_temp_path(benchmark_label(workload));
+        fs::write(&payload_path, &payload).expect("write benchmark payload");
+
+        let (wake_tx, _wake_rx) = std::sync::mpsc::channel();
+        let mut session = TerminalSession::spawn(
+            benchmark_cat_command(&payload_path),
+            payload_path.parent().expect("payload parent"),
+            viewport_rows as u16,
+            cols as u16,
+            wake_tx,
+        )
+        .expect("spawn benchmark terminal");
+
+        let area = Rect::new(0, 0, cols as u16, viewport_rows as u16);
+        let start = Instant::now();
+        let mut frame_count = 0usize;
+        let mut idle_polls = 0usize;
+        let mut checksum = 0usize;
+
+        loop {
+            let changed = session.poll();
+            if changed {
+                let mut buf = FrameBuffer::empty(area);
+                session.render_into(&mut buf, area, 0, 0);
+                checksum ^= buf.content().len();
+                checksum ^= session.view().line_count;
+                frame_count += 1;
+                idle_polls = 0;
+            } else if session.exited() {
+                idle_polls += 1;
+                if idle_polls >= 5 {
+                    break;
+                }
+            }
+            if start.elapsed() > Duration::from_secs(10) {
+                panic!("terminal end-to-end benchmark timed out");
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        let elapsed = start.elapsed();
+        let mib_per_s = payload.len() as f64 / elapsed.as_secs_f64() / (1024.0 * 1024.0);
+        println!(
+            "terminal end-to-end benchmark [{}]: {:.2} MiB/s over {} bytes in {:?} across {} changed polls (checksum {})",
+            benchmark_label(workload),
+            mib_per_s,
+            payload.len(),
+            elapsed,
+            frame_count,
+            checksum
+        );
+        assert!(frame_count > 0);
+        assert!(session.view().line_count > 0);
+
+        let _ = fs::remove_file(&payload_path);
+    }
+
+    #[test]
+    #[ignore]
+    fn terminal_benchmark_parser_hot_path() {
+        run_parser_benchmark(BenchmarkWorkload::AnsiHeavy, 400, 120, 60, 250);
+    }
+
+    #[test]
+    #[ignore]
+    fn terminal_benchmark_render_hot_path() {
+        run_render_benchmark(BenchmarkWorkload::AnsiHeavy, 600, 160, 60, 2_000);
+    }
+
+    #[test]
+    #[ignore]
+    fn terminal_benchmark_end_to_end_session() {
+        run_end_to_end_benchmark(BenchmarkWorkload::AnsiHeavy, 1_200, 120, 60);
+    }
+
+    #[test]
+    #[ignore]
+    fn terminal_benchmark_plain_text_variants() {
+        run_parser_benchmark(BenchmarkWorkload::Plain, 500, 120, 60, 300);
+        run_render_benchmark(BenchmarkWorkload::Plain, 800, 160, 60, 2_000);
+        run_end_to_end_benchmark(BenchmarkWorkload::Plain, 1_500, 120, 60);
+    }
+
+    #[test]
+    #[ignore]
+    fn terminal_benchmark_scroll_heavy_variants() {
+        run_parser_benchmark(BenchmarkWorkload::ScrollHeavy, 2_000, 120, 60, 180);
+        run_render_benchmark(BenchmarkWorkload::ScrollHeavy, 2_000, 160, 60, 1_500);
+        run_end_to_end_benchmark(BenchmarkWorkload::ScrollHeavy, 2_400, 120, 60);
+    }
+
+    #[test]
+    #[ignore]
+    fn terminal_benchmark_alternate_screen_variants() {
+        run_parser_benchmark(BenchmarkWorkload::AlternateScreen, 1_200, 120, 60, 180);
+        run_render_benchmark(BenchmarkWorkload::AlternateScreen, 1_200, 160, 60, 1_500);
+        run_end_to_end_benchmark(BenchmarkWorkload::AlternateScreen, 1_200, 120, 60);
+    }
+
+    #[test]
+    #[ignore]
+    fn terminal_benchmark_large_viewport_variants() {
+        run_parser_benchmark(BenchmarkWorkload::AnsiHeavy, 900, 220, 90, 140);
+        run_render_benchmark(BenchmarkWorkload::AnsiHeavy, 1_200, 220, 90, 1_000);
+        run_end_to_end_benchmark(BenchmarkWorkload::AnsiHeavy, 1_800, 220, 90);
     }
 }

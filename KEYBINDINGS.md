@@ -9,6 +9,7 @@
 - `Ctrl+Z`: Undo
 - `Ctrl+Shift+Z`: Redo
 - `Alt+X` or `F4`: Open command minibuffer
+- `F6`: Open the git status porcelain for the current repository
 - `F7`: Open a terminal buffer
 - `Ctrl+Alt+Shift+D`: Open dired in the current working directory
 - `Ctrl+Alt+Z`: Comment the current line using a file-type-aware comment token (fallback `#`)
@@ -22,6 +23,7 @@
 - In markdown files, pressing `Enter` on a `-` list item continues the list; `- [ ]` and `- [x]` continue as a new `- [ ]` todo item; pressing `Enter` on an empty `-` item exits the list
 - `Dired` mode: Directory browser as a normal text buffer
 - `Agenda` mode: Markdown-backed task summary sourced from `~/Documents/agenda.md` on Linux and `~/Notes/agenda.md` on Windows
+- `Git Status` mode: Magit-style repository status buffer backed by `gix`
 - `Terminal` mode: Built-in shell buffer backed by a PTY on Linux and ConPTY on Windows
 - Universal bindings in all major modes: `F2`, `F3`, `F4`, `F5`, plus consult flows (`consult-buffer`, `consult-find`, `consult-ripgrep`, `consult-line`, `consult-mark`)
 - `M-x new-note`: Create and open a timestamped markdown note in `~/Documents/Notes` on Linux and `~/Notes` on Windows, with an optional title appended to the filename and front matter added to the file
@@ -98,6 +100,46 @@
 - `Ctrl+Shift+V`: Paste the editor clipboard into the terminal
 - Terminal buffers are not file-backed and cannot be saved
 
+## Git Status Mode
+- `M-x git-status`: Open the git porcelain for the repository containing the current file/directory
+- `F6`: Open or refresh the current repository git status buffer
+- Header shows current branch plus upstream/tracking status when configured
+- `Up` / `Down` / `PageUp` / `PageDown`: Move between git status rows
+- `Enter`: Open the file on the current change row, preview the selected stash or commit-like row, or checkout the selected branch row
+- `?`: Open the git status mode help popup
+- `Tab`: Collapse or expand the section under the cursor
+- `Shift+Tab`: Collapse or expand all sections
+- `g`: Refresh repository status
+- `n` / `p`: Jump to the next / previous visible section
+- `s`: Stage the current item
+- `u`: Unstage the current file item, or apply the selected stash row
+- `k`: Discard the current file item, with confirmation
+- `c`: Start a commit flow
+- `Shift+C`: Open the git commit actions popup
+- `A`: Amend `HEAD` from the selected latest commit row
+- `b`: Open the git branch actions popup
+- Branch popup:
+  - `b`: Checkout the selected branch row
+  - `n`: Create a branch from `HEAD` and check it out
+  - `p`: Checkout the previous branch from `HEAD` reflog history
+  - `k`: Delete the selected non-current branch, with confirmation
+- `z`: Start a stash flow on file rows, or pop `stash@{0}` on the selected top stash row
+- `d`: Preview a diff for the current change, stash row, or commit-like row
+- Recent branches are shown from `HEAD` reflog history and can be checked out like normal branch rows
+- Commit-like rows are shown in both `Recent Commits` and `HEAD Reflog` sections
+- Current limitations: stash apply/pop require a clean repository and the current `HEAD` to match the stash base; only `stash@{0}` pop is supported right now
+
+## Git Diff Mode
+- Opened from git status via `d`, or `Enter` on a stash or commit-like row
+- `?`: Open the git diff mode help popup
+- `Up` / `Down` / `PageUp` / `PageDown`: Move through the diff
+- `n` / `p`: Jump to the next / previous diff hunk header
+- `s`: Stage the current hunk from an unstaged file diff
+- `u`: Unstage the current hunk from a staged file diff
+- `k`: Discard the current hunk from an unstaged file diff, with confirmation
+- `g`: Refresh the current diff preview
+- `q`: Close the diff and return to the originating git status buffer
+
 ## Jump / Avy-style
 - `F2` or `Alt+;`: Jump-to-char flow
 - `Ctrl+Alt+'`: Jump-to-line flow
@@ -160,6 +202,7 @@ Press `Ctrl+Alt+C`, then one of:
 - `M-x query-replace`: Prompt for search text and replacement text, preview all matches in the current file, then confirm before replacing
 - `M-x show-keybinds`: Show the current-buffer keybinding popup
 - `M-x terminal`: Open a terminal buffer using the default shell
+- `M-x git-status`: Open a Magit-style git status buffer for the current repository
 
 ## Minibuffer
 - `Enter`: Accept current input/selection

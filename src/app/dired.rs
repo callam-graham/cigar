@@ -58,6 +58,8 @@ pub enum PendingInput {
     LeaderHelp,
     LeaderExpand,
     ShowKeybinds,
+    GitCommitPopup,
+    GitBranchPopup,
     DiredGoto,
 }
 
@@ -958,7 +960,7 @@ impl App {
                 })
                 .collect::<Vec<_>>()
         };
-        self.clipboard.text.text = copied.join("\n");
+        self.clipboard.text.set_plain(copied.join("\n"));
         self.status = if full_path {
             format!("Copied {} full path(s)", copied.len())
         } else {
