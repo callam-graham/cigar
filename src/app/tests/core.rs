@@ -1,7 +1,11 @@
 use super::*;
+use crate::editor::MajorMode;
 use std::cell::RefCell;
 use std::io;
+use std::path::Path;
+use std::process::Command;
 use std::rc::Rc;
+use std::time::Duration;
 
 #[derive(Clone)]
 struct StubSystemClipboard {
@@ -118,6 +122,847 @@ fn completion_popup_accepts_selected_item() {
     assert!(!app.completion_popup_is_visible());
 }
 
+fn run_git(dir: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgSign=false",
+            "-c",
+            "advice.defaultBranchName=false",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .status()
+        .expect("git to start");
+    assert!(status.success(), "git {:?} failed", args);
+}
+
+fn init_committed_repo() -> PathBuf {
+    let dir = unique_tmp_dir();
+    run_git(&dir, &["init", "-q"]);
+    run_git(&dir, &["config", "user.name", "Cigar Test"]);
+    run_git(&dir, &["config", "user.email", "cigar@example.com"]);
+    fs::write(dir.join("tracked.txt"), "one\n").expect("write tracked");
+    run_git(&dir, &["add", "tracked.txt"]);
+    run_git(&dir, &["commit", "-m", "initial"]);
+    dir
+}
+
+fn init_two_commit_repo() -> PathBuf {
+    let dir = init_committed_repo();
+    fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
+    run_git(&dir, &["commit", "-am", "second"]);
+    std::thread::sleep(Duration::from_millis(1100));
+    dir
+}
+
+fn init_committed_multihunk_repo() -> PathBuf {
+    let dir = unique_tmp_dir();
+    run_git(&dir, &["init", "-q"]);
+    run_git(&dir, &["config", "user.name", "Cigar Test"]);
+    run_git(&dir, &["config", "user.email", "cigar@example.com"]);
+    fs::write(
+        dir.join("tracked.txt"),
+        "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\nl13\nl14\nl15\nl16\nl17\nl18\nl19\nl20\nl21\nl22\nl23\nl24\nl25\nl26\nl27\nl28\nl29\nl30\nl31\nl32\nl33\nl34\nl35\nl36\nl37\nl38\nl39\nl40\n",
+    )
+    .expect("write tracked");
+    run_git(&dir, &["add", "tracked.txt"]);
+    run_git(&dir, &["commit", "-m", "initial"]);
+    std::thread::sleep(Duration::from_millis(1100));
+    dir
+}
+
+fn init_tracking_repo_with_local_ahead_commit() -> PathBuf {
+    let dir = unique_tmp_dir();
+    let remote = unique_tmp_dir();
+    run_git(&remote, &["init", "--bare", "-q"]);
+    run_git(&dir, &["init", "-q"]);
+    run_git(&dir, &["config", "user.name", "Cigar Test"]);
+    run_git(&dir, &["config", "user.email", "cigar@example.com"]);
+    fs::write(dir.join("tracked.txt"), "one\n").expect("write tracked");
+    run_git(&dir, &["add", "tracked.txt"]);
+    run_git(&dir, &["commit", "-m", "initial"]);
+    run_git(
+        &dir,
+        &[
+            "remote",
+            "add",
+            "origin",
+            remote.to_str().expect("remote path"),
+        ],
+    );
+    run_git(&dir, &["push", "-u", "origin", "master"]);
+    fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
+    run_git(&dir, &["commit", "-am", "ahead"]);
+    std::thread::sleep(Duration::from_millis(1100));
+    dir
+}
+
+#[test]
+fn f6_opens_git_status_buffer_in_repo() {
+    let mut app = App::new().expect("app");
+
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+
+    assert!(matches!(
+        app.editor.current().major_mode,
+        MajorMode::GitStatus(_)
+    ));
+    assert!(
+        app.editor
+            .current()
+            .text
+            .to_string()
+            .contains("Repository:")
+    );
+}
+
+#[test]
+fn git_status_s_stages_untracked_file() {
+    let dir = unique_tmp_dir();
+    run_git(&dir, &["init", "-q"]);
+    fs::write(dir.join("new.txt"), "hello\n").expect("write");
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::NONE));
+
+    let status = Command::new("git")
+        .args(["status", "--short"])
+        .current_dir(&dir)
+        .output()
+        .expect("git status");
+    let stdout = String::from_utf8_lossy(&status.stdout);
+    assert!(stdout.contains("A  new.txt"), "actual status: {stdout}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_status_k_discards_unstaged_tracked_change() {
+    let dir = init_committed_repo();
+    fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::NONE));
+    assert_eq!(
+        app.focus,
+        Focus::Minibuffer(MinibufferMode::ConfirmGitDiscard)
+    );
+    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+
+    assert_eq!(
+        fs::read_to_string(dir.join("tracked.txt")).expect("tracked after discard"),
+        "one\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_status_c_commits_staged_file() {
+    let dir = init_committed_repo();
+    fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('c'), KeyModifiers::NONE));
+
+    assert_eq!(
+        app.focus,
+        Focus::Minibuffer(MinibufferMode::GitCommitMessage)
+    );
+
+    app.minibuffer.input = "update tracked".to_string();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    let status = Command::new("git")
+        .args(["status", "--short"])
+        .current_dir(&dir)
+        .output()
+        .expect("git status");
+    assert!(
+        String::from_utf8_lossy(&status.stdout).trim().is_empty(),
+        "expected clean status, got {}",
+        String::from_utf8_lossy(&status.stdout)
+    );
+
+    let log = Command::new("git")
+        .args(["log", "-1", "--pretty=%s"])
+        .current_dir(&dir)
+        .output()
+        .expect("git log");
+    assert_eq!(
+        String::from_utf8_lossy(&log.stdout).trim(),
+        "update tracked"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_status_shift_a_amends_head_commit() {
+    let dir = init_committed_repo();
+    fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::NONE));
+    move_cursor_to_buffer_line_containing(&mut app, " initial");
+    app.handle_key(key(KeyCode::Char('A'), KeyModifiers::SHIFT));
+
+    assert_eq!(
+        app.focus,
+        Focus::Minibuffer(MinibufferMode::GitCommitMessage)
+    );
+    assert_eq!(app.minibuffer.input, "initial");
+
+    app.minibuffer.input = "amended initial".to_string();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    let log = Command::new("git")
+        .args(["log", "-1", "--pretty=%s"])
+        .current_dir(&dir)
+        .output()
+        .expect("git log");
+    assert_eq!(
+        String::from_utf8_lossy(&log.stdout).trim(),
+        "amended initial"
+    );
+
+    let show = Command::new("git")
+        .args(["show", "--stat", "--oneline", "-1"])
+        .current_dir(&dir)
+        .output()
+        .expect("git show");
+    let show = String::from_utf8_lossy(&show.stdout);
+    assert!(show.contains("tracked.txt"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_status_shows_upstream_ahead_summary() {
+    let dir = init_tracking_repo_with_local_ahead_commit();
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+
+    let text = app.editor.current().text.to_string();
+    assert!(text.contains("Upstream: origin/master"));
+    assert!(text.contains("ahead 1"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_status_z_stashes_tracked_change() {
+    let dir = init_committed_repo();
+    fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::NONE));
+
+    assert_eq!(
+        app.focus,
+        Focus::Minibuffer(MinibufferMode::GitStashMessage)
+    );
+
+    app.minibuffer.input = "shelve tracked".to_string();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    assert_eq!(
+        fs::read_to_string(dir.join("tracked.txt")).expect("tracked after stash"),
+        "one\n"
+    );
+
+    let status = Command::new("git")
+        .args(["status", "--short"])
+        .current_dir(&dir)
+        .output()
+        .expect("git status");
+    assert!(
+        String::from_utf8_lossy(&status.stdout).trim().is_empty(),
+        "expected clean status, got {}",
+        String::from_utf8_lossy(&status.stdout)
+    );
+
+    let stash = Command::new("git")
+        .args(["log", "-1", "--pretty=%s", "refs/stash"])
+        .current_dir(&dir)
+        .output()
+        .expect("git stash log");
+    assert_eq!(
+        String::from_utf8_lossy(&stash.stdout).trim(),
+        "WIP on shelve tracked"
+    );
+    assert!(
+        app.editor
+            .current()
+            .text
+            .to_string()
+            .contains("Stashes (1)")
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_status_u_applies_selected_stash() {
+    let dir = init_committed_repo();
+    fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    app.handle_key(key(KeyCode::Char('u'), KeyModifiers::NONE));
+
+    assert_eq!(
+        fs::read_to_string(dir.join("tracked.txt")).expect("tracked after apply stash"),
+        "two\n"
+    );
+    let status = Command::new("git")
+        .args(["status", "--short"])
+        .current_dir(&dir)
+        .output()
+        .expect("git status");
+    assert!(
+        String::from_utf8_lossy(&status.stdout).contains(" M tracked.txt"),
+        "expected unstaged tracked change, got {}",
+        String::from_utf8_lossy(&status.stdout)
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_status_z_on_stash_row_pops_top_stash() {
+    let dir = init_committed_repo();
+    fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::NONE));
+
+    assert_eq!(
+        fs::read_to_string(dir.join("tracked.txt")).expect("tracked after pop stash"),
+        "two\n"
+    );
+    let stash_ref = Command::new("git")
+        .args(["rev-parse", "--verify", "refs/stash"])
+        .current_dir(&dir)
+        .output()
+        .expect("git rev-parse");
+    assert!(
+        !stash_ref.status.success(),
+        "expected refs/stash to be removed, got {}",
+        String::from_utf8_lossy(&stash_ref.stdout)
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_status_tab_collapses_section_and_refresh_preserves_it() {
+    let dir = init_committed_repo();
+    fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.editor.current_mut().set_cursor_line_col(4, 0);
+
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+
+    let collapsed = app.editor.current().text.to_string();
+    assert!(collapsed.contains("[+] Unstaged (1)"));
+    assert!(!collapsed.contains("tracked.txt"));
+
+    app.handle_key(key(KeyCode::Char('g'), KeyModifiers::NONE));
+
+    let refreshed = app.editor.current().text.to_string();
+    assert!(refreshed.contains("[+] Unstaged (1)"));
+    assert!(!refreshed.contains("tracked.txt"));
+
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+
+    let expanded = app.editor.current().text.to_string();
+    assert!(expanded.contains("[-] Unstaged (1)"));
+    assert!(expanded.contains("tracked.txt"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_status_d_opens_diff_buffer_for_file_row() {
+    let dir = init_committed_repo();
+    fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('d'), KeyModifiers::NONE));
+
+    assert!(app.editor.current().name.contains("*git-diff:tracked.txt*"));
+    let diff = app.editor.current().text.to_string();
+    assert!(diff.contains("--- a/tracked.txt"));
+    assert!(diff.contains("+++ b/tracked.txt"));
+    assert!(diff.contains("-one"));
+    assert!(diff.contains("+two"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_status_enter_on_stash_row_opens_stash_diff_buffer() {
+    let dir = init_committed_repo();
+    fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    assert!(app.editor.current().name.contains("*git-diff:stash@{0}*"));
+    let diff = app.editor.current().text.to_string();
+    assert!(diff.contains("stash@{0}"));
+    assert!(diff.contains("--- a/tracked.txt"));
+    assert!(diff.contains("+++ b/tracked.txt"));
+    assert!(diff.contains("-one"));
+    assert!(diff.contains("+two"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_status_enter_on_recent_commit_row_opens_commit_diff_buffer() {
+    let dir = init_committed_repo();
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    move_cursor_to_buffer_line_containing(&mut app, " initial");
+
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    assert!(app.editor.current().name.contains("*git-diff:commit:"));
+    let diff = app.editor.current().text.to_string();
+    assert!(diff.contains("commit "));
+    assert!(diff.contains("initial"));
+    assert!(diff.contains("+++ b/tracked.txt"));
+    assert!(diff.contains("+one"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_status_enter_on_head_reflog_row_opens_commit_diff_buffer() {
+    let dir = init_two_commit_repo();
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    move_cursor_to_buffer_line_containing(&mut app, "HEAD Reflog");
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+
+    let selected_line_index = app.editor.current().line_col().0;
+    let selected_line = app
+        .editor
+        .current()
+        .text
+        .line(selected_line_index)
+        .to_string();
+    assert!(selected_line.contains("second"));
+
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    assert!(app.editor.current().name.contains("*git-diff:commit:"));
+    let diff = app.editor.current().text.to_string();
+    assert!(diff.contains("commit "));
+    assert!(diff.contains("second"));
+    assert!(diff.contains("-one"));
+    assert!(diff.contains("+two"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_status_question_mark_opens_git_mode_help() {
+    let mut app = App::new().expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+
+    app.handle_key(key(KeyCode::Char('?'), KeyModifiers::NONE));
+
+    assert!(app.is_leader_popup_visible());
+    assert!(
+        app.leader_popup_entries()
+            .iter()
+            .any(|entry| entry.contains("commit / amend HEAD"))
+    );
+}
+
+#[test]
+fn git_status_b_opens_branch_popup() {
+    let dir = init_committed_repo();
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE));
+
+    assert!(app.is_leader_popup_visible());
+    assert_eq!(app.leader_popup_title(), "Git Branch");
+    assert!(
+        app.leader_popup_entries()
+            .iter()
+            .any(|entry| entry.contains("create branch from HEAD"))
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_status_shift_c_opens_commit_popup() {
+    let dir = init_committed_repo();
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('C'), KeyModifiers::SHIFT));
+
+    assert!(app.is_leader_popup_visible());
+    assert_eq!(app.leader_popup_title(), "Git Commit");
+    assert!(
+        app.leader_popup_entries()
+            .iter()
+            .any(|entry| entry.contains("amend HEAD"))
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_status_branch_popup_n_creates_and_checks_out_branch() {
+    let dir = init_committed_repo();
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
+
+    assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::GitBranchName));
+    app.minibuffer.input = "feature".to_string();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    let branch = Command::new("git")
+        .args(["branch", "--show-current"])
+        .current_dir(&dir)
+        .output()
+        .expect("git branch");
+    assert_eq!(String::from_utf8_lossy(&branch.stdout).trim(), "feature");
+    assert!(app.editor.current().text.to_string().contains("* feature"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_status_enter_on_branch_row_checks_it_out() {
+    let dir = init_committed_repo();
+    run_git(&dir, &["branch", "topic"]);
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    move_cursor_to_buffer_line_containing(&mut app, "topic");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    let branch = Command::new("git")
+        .args(["branch", "--show-current"])
+        .current_dir(&dir)
+        .output()
+        .expect("git branch");
+    assert_eq!(String::from_utf8_lossy(&branch.stdout).trim(), "topic");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_status_branch_popup_p_checks_out_previous_branch() {
+    let dir = init_committed_repo();
+    run_git(&dir, &["branch", "topic"]);
+    run_git(&dir, &["checkout", "topic"]);
+    run_git(&dir, &["checkout", "master"]);
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('p'), KeyModifiers::NONE));
+
+    let branch = Command::new("git")
+        .args(["branch", "--show-current"])
+        .current_dir(&dir)
+        .output()
+        .expect("git branch");
+    assert_eq!(String::from_utf8_lossy(&branch.stdout).trim(), "topic");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_status_shows_recent_branches_section() {
+    let dir = init_committed_repo();
+    run_git(&dir, &["branch", "topic"]);
+    run_git(&dir, &["checkout", "topic"]);
+    run_git(&dir, &["checkout", "master"]);
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+
+    let text = app.editor.current().text.to_string();
+    assert!(text.contains("Recent Branches (2)"));
+    assert!(text.contains("topic"));
+    assert!(text.contains("* master"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_status_branch_popup_k_deletes_selected_branch_after_confirmation() {
+    let dir = init_committed_repo();
+    run_git(&dir, &["branch", "topic"]);
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    move_cursor_to_buffer_line_containing(&mut app, "topic");
+    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::NONE));
+
+    assert_eq!(
+        app.focus,
+        Focus::Minibuffer(MinibufferMode::ConfirmGitDiscard)
+    );
+    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+
+    let branches = Command::new("git")
+        .args(["branch", "--list", "topic"])
+        .current_dir(&dir)
+        .output()
+        .expect("git branch list");
+    assert!(String::from_utf8_lossy(&branches.stdout).trim().is_empty());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_status_backtab_collapses_all_sections() {
+    let dir = init_committed_repo();
+    fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::BackTab, KeyModifiers::SHIFT));
+
+    let collapsed = app.editor.current().text.to_string();
+    assert!(collapsed.contains("[+] Staged (0)"));
+    assert!(collapsed.contains("[+] Unstaged (1)"));
+    assert!(!collapsed.contains("tracked.txt"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_diff_q_returns_to_git_status_buffer() {
+    let dir = init_committed_repo();
+    fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    let status_buffer_id = app.editor.current().id;
+    app.handle_key(key(KeyCode::Char('d'), KeyModifiers::NONE));
+
+    assert!(app.editor.current().is_git_diff_mode());
+
+    app.handle_key(key(KeyCode::Char('q'), KeyModifiers::NONE));
+
+    assert_eq!(app.editor.current().id, status_buffer_id);
+    assert!(matches!(
+        app.editor.current().major_mode,
+        MajorMode::GitStatus(_)
+    ));
+    assert!(
+        app.editor
+            .buffers
+            .iter()
+            .all(|buffer| !buffer.name.contains("*git-diff:"))
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_diff_question_mark_opens_git_diff_help() {
+    let dir = init_committed_repo();
+    fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('d'), KeyModifiers::NONE));
+
+    app.handle_key(key(KeyCode::Char('?'), KeyModifiers::NONE));
+
+    assert!(app.is_leader_popup_visible());
+    assert!(
+        app.leader_popup_entries()
+            .iter()
+            .any(|entry| entry.contains("stage / unstage / discard hunk"))
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_diff_g_refreshes_preview_after_worktree_change() {
+    let dir = init_committed_repo();
+    fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('d'), KeyModifiers::NONE));
+
+    fs::write(dir.join("tracked.txt"), "three\n").expect("rewrite tracked again");
+    app.handle_key(key(KeyCode::Char('g'), KeyModifiers::NONE));
+
+    let diff = app.editor.current().text.to_string();
+    assert!(diff.contains("-one"));
+    assert!(diff.contains("+three"));
+    assert!(!diff.contains("+two"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_diff_n_jumps_to_first_hunk() {
+    let dir = init_committed_repo();
+    fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('d'), KeyModifiers::NONE));
+
+    assert_eq!(app.editor.current().line_col().0, 0);
+
+    app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
+
+    assert_eq!(app.editor.current().line_col().0, 2);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_diff_s_stages_only_selected_hunk() {
+    let dir = init_committed_multihunk_repo();
+    fs::write(
+        dir.join("tracked.txt"),
+        "l1\nL2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\nl13\nl14\nl15\nl16\nl17\nl18\nl19\nl20\nl21\nl22\nl23\nl24\nl25\nl26\nl27\nl28\nl29\nl30\nl31\nl32\nl33\nl34\nl35\nl36\nl37\nL38\nl39\nl40\n",
+    )
+    .expect("rewrite tracked");
+    std::thread::sleep(Duration::from_millis(1100));
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    move_cursor_to_buffer_line_containing(&mut app, "tracked.txt");
+    app.handle_key(key(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert!(app.editor.current().is_git_diff_mode());
+    move_cursor_to_buffer_line_containing(&mut app, "-l2");
+    app.stage_git_diff_current_hunk();
+
+    let cached = Command::new("git")
+        .args(["diff", "--cached", "--", "tracked.txt"])
+        .current_dir(&dir)
+        .output()
+        .expect("git cached diff");
+    let cached = String::from_utf8_lossy(&cached.stdout);
+    assert!(cached.contains("-l2"));
+    assert!(cached.contains("+L2"));
+    assert!(!cached.contains("-l38"));
+
+    let unstaged = Command::new("git")
+        .args(["diff", "--", "tracked.txt"])
+        .current_dir(&dir)
+        .output()
+        .expect("git unstaged diff");
+    let unstaged = String::from_utf8_lossy(&unstaged.stdout);
+    assert!(!unstaged.contains("-l2"));
+    assert!(unstaged.contains("-l38"));
+    assert!(unstaged.contains("+L38"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_diff_u_unstages_only_selected_hunk() {
+    let dir = init_committed_multihunk_repo();
+    fs::write(
+        dir.join("tracked.txt"),
+        "l1\nL2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\nl13\nl14\nl15\nl16\nl17\nl18\nl19\nl20\nl21\nl22\nl23\nl24\nl25\nl26\nl27\nl28\nl29\nl30\nl31\nl32\nl33\nl34\nl35\nl36\nl37\nL38\nl39\nl40\n",
+    )
+    .expect("rewrite tracked");
+    std::thread::sleep(Duration::from_millis(1100));
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    move_cursor_to_buffer_line_containing(&mut app, "tracked.txt");
+    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::NONE));
+    std::thread::sleep(Duration::from_millis(1100));
+    app.handle_key(key(KeyCode::Char('g'), KeyModifiers::NONE));
+    move_cursor_to_buffer_line_containing(&mut app, "tracked.txt");
+    app.preview_git_status_current_item();
+    assert!(app.editor.current().is_git_diff_mode());
+    move_cursor_to_buffer_line_containing(&mut app, "-l2");
+    app.unstage_git_diff_current_hunk();
+    assert_eq!(app.status, "Unstaged current hunk");
+
+    let cached = Command::new("git")
+        .args(["diff", "--cached", "--", "tracked.txt"])
+        .current_dir(&dir)
+        .output()
+        .expect("git cached diff");
+    let cached = String::from_utf8_lossy(&cached.stdout);
+    assert!(!cached.contains("-l2"), "cached diff:\n{cached}");
+    assert!(cached.contains("-l38"), "cached diff:\n{cached}");
+    assert!(cached.contains("+L38"), "cached diff:\n{cached}");
+
+    let unstaged = Command::new("git")
+        .args(["diff", "--", "tracked.txt"])
+        .current_dir(&dir)
+        .output()
+        .expect("git unstaged diff");
+    let unstaged = String::from_utf8_lossy(&unstaged.stdout);
+    assert!(unstaged.contains("-l2"), "unstaged diff:\n{unstaged}");
+    assert!(unstaged.contains("+L2"), "unstaged diff:\n{unstaged}");
+    assert!(!unstaged.contains("-l38"), "unstaged diff:\n{unstaged}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_diff_k_discards_only_selected_hunk_after_confirmation() {
+    let dir = init_committed_multihunk_repo();
+    fs::write(
+        dir.join("tracked.txt"),
+        "l1\nL2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\nl13\nl14\nl15\nl16\nl17\nl18\nl19\nl20\nl21\nl22\nl23\nl24\nl25\nl26\nl27\nl28\nl29\nl30\nl31\nl32\nl33\nl34\nl35\nl36\nl37\nL38\nl39\nl40\n",
+    )
+    .expect("rewrite tracked");
+    std::thread::sleep(Duration::from_millis(1100));
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('d'), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::NONE));
+
+    assert_eq!(
+        app.focus,
+        Focus::Minibuffer(MinibufferMode::ConfirmGitDiscard)
+    );
+
+    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+
+    assert_eq!(
+        fs::read_to_string(dir.join("tracked.txt")).expect("tracked after hunk discard"),
+        "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\nl13\nl14\nl15\nl16\nl17\nl18\nl19\nl20\nl21\nl22\nl23\nl24\nl25\nl26\nl27\nl28\nl29\nl30\nl31\nl32\nl33\nl34\nl35\nl36\nl37\nL38\nl39\nl40\n"
+    );
+
+    let unstaged = Command::new("git")
+        .args(["diff", "--", "tracked.txt"])
+        .current_dir(&dir)
+        .output()
+        .expect("git unstaged diff");
+    let unstaged = String::from_utf8_lossy(&unstaged.stdout);
+    assert!(!unstaged.contains("-l2"));
+    assert!(unstaged.contains("-l38"));
+    assert!(unstaged.contains("+L38"));
+    let _ = fs::remove_dir_all(dir);
+}
+
 #[test]
 fn copy_to_system_clipboard_command_uses_selection() {
     let copied = Rc::new(RefCell::new(Vec::new()));
@@ -149,6 +994,46 @@ fn paste_from_system_clipboard_command_inserts_text() {
 
     assert_eq!(app.editor.current().text.to_string(), "abcfrom-system");
     assert_eq!(app.clipboard.text.text, "from-system");
+}
+
+#[test]
+fn multi_cursor_copy_paste_uses_per_cursor_segments() {
+    let mut app = App::new().expect("app");
+    app.editor.current_mut().text = Rope::from_str("abc\ndef");
+    app.editor.current_mut().set_cursor_line_col(0, 0);
+    assert!(app.editor.current_mut().add_cursor_below());
+    app.editor.current_mut().move_right(true);
+    app.editor.current_mut().move_right(true);
+
+    app.copy_selection();
+
+    assert_eq!(app.clipboard.text.text, "ab\nde");
+
+    app.editor.current_mut().delete_selections();
+    app.editor.current_mut().set_cursors(0, vec![2]);
+    app.paste_clipboard();
+
+    assert_eq!(app.editor.current().text.to_string(), "abc\ndef");
+}
+
+#[test]
+fn multi_cursor_cut_paste_uses_per_cursor_segments() {
+    let mut app = App::new().expect("app");
+    app.editor.current_mut().text = Rope::from_str("abc\ndef");
+    app.editor.current_mut().set_cursor_line_col(0, 0);
+    assert!(app.editor.current_mut().add_cursor_below());
+    app.editor.current_mut().move_right(true);
+    app.editor.current_mut().move_right(true);
+
+    app.cut_selection();
+
+    assert_eq!(app.editor.current().text.to_string(), "c\nf");
+    assert_eq!(app.clipboard.text.text, "ab\nde");
+
+    app.editor.current_mut().set_cursors(0, vec![2]);
+    app.paste_clipboard();
+
+    assert_eq!(app.editor.current().text.to_string(), "abc\ndef");
 }
 
 #[test]

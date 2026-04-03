@@ -40,6 +40,14 @@ pub(super) const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         spec: CommandSpec {
+            id: CommandId::GitStatus,
+            name: "git-status",
+            annotation: "Open a Magit-style git status buffer for the current repository",
+        },
+        handler: App::open_git_status_command,
+    },
+    CommandEntry {
+        spec: CommandSpec {
             id: CommandId::NewNote,
             name: "new-note",
             annotation: "Create and open a timestamped markdown note in ~/Notes",

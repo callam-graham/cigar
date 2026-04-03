@@ -3,6 +3,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 mod agenda_mode;
 mod dired_mode;
+mod git_diff_mode;
+mod git_status_mode;
 mod minibuffer_mode;
 mod terminal_mode;
 mod text_mode;
@@ -22,6 +24,7 @@ enum EditorAction {
     Redo,
     Undo,
     OpenCommandPromptF4,
+    OpenGitStatus,
     OpenTerminal,
     CloseSplit,
     OpenBufferClosePicker,
@@ -81,6 +84,29 @@ enum EditorAction {
     AgendaFollowLink,
     AgendaRefresh,
     AgendaCapture,
+    GitStatusOpenItem,
+    GitStatusRefresh,
+    GitStatusStage,
+    GitStatusUnstage,
+    GitStatusDiscard,
+    GitStatusCommit,
+    GitStatusAmend,
+    GitStatusStash,
+    GitStatusDiff,
+    GitStatusToggleSection,
+    GitStatusCycleVisibility,
+    GitStatusNextSection,
+    GitStatusPrevSection,
+    OpenModeHelp,
+    OpenGitCommitPopup,
+    OpenGitBranchPopup,
+    GitDiffNextHunk,
+    GitDiffPrevHunk,
+    GitDiffRefresh,
+    GitDiffQuit,
+    GitDiffStageHunk,
+    GitDiffUnstageHunk,
+    GitDiffDiscardHunk,
     TerminalPasteClipboard,
     SelectAll,
 }
@@ -137,6 +163,16 @@ impl App {
                 return;
             }
         }
+        if matches!(self.pending_input, PendingInput::GitCommitPopup) {
+            self.pending_input = PendingInput::None;
+            self.handle_git_commit_popup_key(key);
+            return;
+        }
+        if matches!(self.pending_input, PendingInput::GitBranchPopup) {
+            self.pending_input = PendingInput::None;
+            self.handle_git_branch_popup_key(key);
+            return;
+        }
         if matches!(self.pending_input, PendingInput::ShowKeybinds) {
             self.pending_input = PendingInput::None;
             if key.code == KeyCode::Esc {
@@ -191,6 +227,10 @@ impl App {
             self.classify_editor_action(key, selecting)
         } else if self.editor.current().is_agenda_mode() {
             self.classify_agenda_action(key, self.viewport_rows)
+        } else if self.editor.current().is_git_diff_mode() {
+            self.classify_git_diff_action(key, self.viewport_rows)
+        } else if self.editor.current().is_git_status_mode() {
+            self.classify_git_status_action(key, self.viewport_rows)
         } else {
             self.classify_dired_action(key)
         };
@@ -240,6 +280,22 @@ impl App {
         agenda_mode::classify(key, viewport_rows)
     }
 
+    fn classify_git_status_action(
+        &self,
+        key: KeyEvent,
+        viewport_rows: usize,
+    ) -> Option<EditorAction> {
+        git_status_mode::classify(key, viewport_rows)
+    }
+
+    fn classify_git_diff_action(
+        &self,
+        key: KeyEvent,
+        viewport_rows: usize,
+    ) -> Option<EditorAction> {
+        git_diff_mode::classify(key, viewport_rows)
+    }
+
     fn execute_editor_action(&mut self, action: EditorAction) {
         match action {
             EditorAction::RequestQuit => self.request_quit(),
@@ -269,6 +325,7 @@ impl App {
             EditorAction::OpenCommandPromptF4 => {
                 self.open_command_prompt("F4 ".to_string());
             }
+            EditorAction::OpenGitStatus => self.run_command(CommandId::GitStatus),
             EditorAction::OpenTerminal => self.run_command(CommandId::Terminal),
             EditorAction::CloseSplit => self.close_split_keep_focused_buffer(),
             EditorAction::OpenBufferClosePicker => {
@@ -447,6 +504,32 @@ impl App {
             EditorAction::AgendaFollowLink => self.agenda_follow_link(),
             EditorAction::AgendaRefresh => self.refresh_agenda_buffer(),
             EditorAction::AgendaCapture => self.capture_agenda_command(),
+            EditorAction::GitStatusOpenItem => self.open_git_status_current_item(),
+            EditorAction::GitStatusRefresh => self.refresh_git_status(),
+            EditorAction::GitStatusStage => self.stage_git_status_current_item(),
+            EditorAction::GitStatusUnstage => self.unstage_git_status_current_item(),
+            EditorAction::GitStatusDiscard => self.discard_git_status_current_item(),
+            EditorAction::GitStatusCommit => self.commit_from_git_status(),
+            EditorAction::GitStatusAmend => self.amend_from_git_status(),
+            EditorAction::GitStatusStash => self.stash_from_git_status(),
+            EditorAction::GitStatusDiff => self.preview_git_status_current_item(),
+            EditorAction::GitStatusToggleSection => self.toggle_git_status_section(),
+            EditorAction::GitStatusCycleVisibility => self.cycle_git_status_visibility(),
+            EditorAction::GitStatusNextSection => self.jump_git_status_section(true),
+            EditorAction::GitStatusPrevSection => self.jump_git_status_section(false),
+            EditorAction::OpenModeHelp => {
+                self.pending_input = PendingInput::LeaderHelp;
+                self.status = "Leader help".to_string();
+            }
+            EditorAction::OpenGitCommitPopup => self.open_git_commit_popup(),
+            EditorAction::OpenGitBranchPopup => self.open_git_branch_popup(),
+            EditorAction::GitDiffNextHunk => self.jump_git_diff_hunk(true),
+            EditorAction::GitDiffPrevHunk => self.jump_git_diff_hunk(false),
+            EditorAction::GitDiffRefresh => self.refresh_git_diff_current_item(),
+            EditorAction::GitDiffQuit => self.close_git_diff_buffer(),
+            EditorAction::GitDiffStageHunk => self.stage_git_diff_current_hunk(),
+            EditorAction::GitDiffUnstageHunk => self.unstage_git_diff_current_hunk(),
+            EditorAction::GitDiffDiscardHunk => self.discard_git_diff_current_hunk(),
             EditorAction::TerminalPasteClipboard => self.paste_terminal_clipboard(),
             EditorAction::SelectAll => {
                 let len = self.editor.current().len_chars();
@@ -615,6 +698,33 @@ impl App {
             _ => {
                 self.status = "Unknown leader x key".to_string();
             }
+        }
+    }
+
+    fn handle_git_commit_popup_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('c') => self.commit_from_git_status(),
+            KeyCode::Char('a') => self.amend_from_git_status(),
+            KeyCode::Char('z') => self.stash_from_git_status(),
+            KeyCode::Esc => self.status = "Git commit popup closed".to_string(),
+            _ => self.status = "Unknown git commit action".to_string(),
+        }
+    }
+
+    fn handle_git_branch_popup_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('b') => self.open_git_status_current_item(),
+            KeyCode::Char('n') => {
+                if let Some(repo_root) = self.current_git_status_repo_root() {
+                    self.open_git_branch_prompt(repo_root);
+                } else {
+                    self.status = "No active repository".to_string();
+                }
+            }
+            KeyCode::Char('p') => self.checkout_previous_branch_from_git_status(),
+            KeyCode::Char('k') => self.delete_branch_from_git_status(),
+            KeyCode::Esc => self.status = "Git branch popup closed".to_string(),
+            _ => self.status = "Unknown git branch action".to_string(),
         }
     }
 

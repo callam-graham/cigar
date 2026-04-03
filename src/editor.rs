@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -67,11 +68,91 @@ pub struct TerminalState {
     pub shell_name: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitChangeKind {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+    TypeChange,
+    Conflicted,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GitTarget {
+    Section {
+        title: String,
+    },
+    File {
+        path: PathBuf,
+        kind: GitChangeKind,
+        staged: bool,
+    },
+    Stash {
+        index: usize,
+    },
+    Commit {
+        id: String,
+        object_id: String,
+    },
+    Branch {
+        name: String,
+        current: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GitStatusRow {
+    Header(String),
+    Section {
+        title: String,
+        count: usize,
+    },
+    File {
+        path: PathBuf,
+        kind: GitChangeKind,
+        staged: bool,
+    },
+    Stash {
+        index: usize,
+        name: String,
+    },
+    Commit {
+        id: String,
+        object_id: String,
+        summary: String,
+    },
+    Branch {
+        name: String,
+        current: bool,
+    },
+    Message(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitStatusState {
+    pub repo_root: PathBuf,
+    pub branch: Option<String>,
+    pub rows: Vec<GitStatusRow>,
+    pub collapsed_sections: HashSet<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitDiffState {
+    pub repo_root: PathBuf,
+    pub source_target: GitTarget,
+    pub origin_buffer_id: Option<usize>,
+    pub hunk_lines: Vec<usize>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MajorMode {
     Text,
     Dired(DiredState),
     Agenda(AgendaState),
+    GitStatus(GitStatusState),
+    GitDiff(GitDiffState),
     Terminal(TerminalState),
 }
 
@@ -92,8 +173,16 @@ impl MajorMode {
         matches!(self, Self::Terminal(_))
     }
 
+    pub fn is_git_status(&self) -> bool {
+        matches!(self, Self::GitStatus(_))
+    }
+
+    pub fn is_git_diff(&self) -> bool {
+        matches!(self, Self::GitDiff(_))
+    }
+
     pub fn shows_editor_cursor(&self) -> bool {
-        self.is_text()
+        self.is_text() || self.is_git_diff()
     }
 
     pub fn shows_line_numbers(&self) -> bool {
@@ -272,6 +361,71 @@ impl Buffer {
         }
     }
 
+    pub fn git_diff(
+        id: usize,
+        name: String,
+        text: String,
+        repo_root: PathBuf,
+        source_target: GitTarget,
+        origin_buffer_id: Option<usize>,
+    ) -> Self {
+        Self {
+            id,
+            name,
+            path: None,
+            major_mode: MajorMode::GitDiff(GitDiffState {
+                repo_root,
+                source_target,
+                origin_buffer_id,
+                hunk_lines: git_diff_hunk_lines(&text),
+            }),
+            text: Rope::from_str(&text),
+            cursor: 0,
+            secondary_cursors: Vec::new(),
+            selection_anchor: None,
+            secondary_selection_anchors: Vec::new(),
+            mark_ring: Vec::new(),
+            dirty: false,
+            lsp_version: 1,
+            text_revision: 0,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        }
+    }
+
+    pub fn git_status(
+        id: usize,
+        repo_root: PathBuf,
+        branch: Option<String>,
+        rows: Vec<GitStatusRow>,
+        collapsed_sections: HashSet<String>,
+        text: String,
+    ) -> Self {
+        let rope = Rope::from_str(&text);
+        Self {
+            id,
+            name: format!("*git-status:{}*", repo_root.display()),
+            path: Some(repo_root.clone()),
+            major_mode: MajorMode::GitStatus(GitStatusState {
+                repo_root,
+                branch,
+                rows,
+                collapsed_sections,
+            }),
+            text: rope,
+            cursor: 0,
+            secondary_cursors: Vec::new(),
+            selection_anchor: None,
+            secondary_selection_anchors: Vec::new(),
+            mark_ring: Vec::new(),
+            dirty: false,
+            lsp_version: 1,
+            text_revision: 0,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        }
+    }
+
     pub fn display_name(&self) -> String {
         if self.dirty {
             format!("{}*", self.name)
@@ -298,6 +452,14 @@ impl Buffer {
 
     pub fn is_terminal_mode(&self) -> bool {
         self.major_mode.is_terminal()
+    }
+
+    pub fn is_git_status_mode(&self) -> bool {
+        self.major_mode.is_git_status()
+    }
+
+    pub fn is_git_diff_mode(&self) -> bool {
+        self.major_mode.is_git_diff()
     }
 
     pub fn shows_editor_cursor(&self) -> bool {
@@ -673,6 +835,42 @@ impl Buffer {
         for pos in positions {
             let idx = pos + delta;
             self.text.insert(idx, text);
+            let new_pos = idx + insert_len;
+            if pos == old_primary {
+                new_primary = new_pos;
+            } else {
+                new_secondary.push(new_pos);
+            }
+            delta += insert_len;
+        }
+
+        self.finish_multi_cursor_edit(new_primary, new_secondary);
+    }
+
+    pub fn insert_strs<S>(&mut self, texts: &[S])
+    where
+        S: AsRef<str>,
+    {
+        if texts.is_empty() || texts.iter().all(|text| text.as_ref().is_empty()) {
+            return;
+        }
+
+        let positions = self.sorted_unique_cursors();
+        if texts.len() != positions.len() {
+            return;
+        }
+
+        self.record_undo_snapshot();
+        let old_primary = self.cursor;
+        let mut delta = 0usize;
+        let mut new_primary = old_primary;
+        let mut new_secondary = Vec::new();
+
+        for (pos, text) in positions.into_iter().zip(texts.iter()) {
+            let text = text.as_ref();
+            let idx = pos + delta;
+            self.text.insert(idx, text);
+            let insert_len = text.chars().count();
             let new_pos = idx + insert_len;
             if pos == old_primary {
                 new_primary = new_pos;
@@ -1418,6 +1616,19 @@ impl EditorState {
         }
         Some(removed)
     }
+}
+
+fn git_diff_hunk_lines(text: &str) -> Vec<usize> {
+    text.lines()
+        .enumerate()
+        .filter_map(|(idx, line)| {
+            if line.starts_with("@@") || line.starts_with("diff --git ") {
+                Some(idx)
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 fn is_word_char(ch: char) -> bool {

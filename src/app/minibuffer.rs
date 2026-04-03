@@ -184,6 +184,9 @@ impl MinibufferController {
             | MinibufferMode::AgendaEditDueDate
             | MinibufferMode::AgendaEditCategory => app.resolve_agenda_edit_submit(),
             MinibufferMode::NewNoteTitle => app.resolve_new_note_title_submit(),
+            MinibufferMode::GitCommitMessage => app.resolve_git_commit_submit(),
+            MinibufferMode::GitStashMessage => app.resolve_git_stash_submit(),
+            MinibufferMode::GitBranchName => app.resolve_git_branch_submit(),
             MinibufferMode::QueryReplaceSearch => {
                 let search = app.minibuffer.input.clone();
                 if search.is_empty() {
@@ -218,6 +221,7 @@ impl MinibufferController {
             MinibufferMode::ConfirmCreateFile
             | MinibufferMode::ConfirmCreateAgenda
             | MinibufferMode::ConfirmCreateNote
+            | MinibufferMode::ConfirmGitDiscard
             | MinibufferMode::ConfirmQuitSave
             | MinibufferMode::ConfirmQuitTerminal
             | MinibufferMode::ConfirmKillBufferSave
@@ -322,6 +326,7 @@ impl MinibufferController {
             | MinibufferMode::ConfirmCreateFile
             | MinibufferMode::ConfirmCreateNote
             | MinibufferMode::ConfirmCreateAgenda
+            | MinibufferMode::ConfirmGitDiscard
             | MinibufferMode::ConfirmQuitSave
             | MinibufferMode::ConfirmQuitTerminal
             | MinibufferMode::ConfirmKillBufferSave
@@ -345,6 +350,9 @@ impl MinibufferController {
             | MinibufferMode::JumpCharTarget
             | MinibufferMode::JumpCharHint
             | MinibufferMode::NewNoteTitle
+            | MinibufferMode::GitCommitMessage
+            | MinibufferMode::GitStashMessage
+            | MinibufferMode::GitBranchName
             | MinibufferMode::QueryReplaceSearch
             | MinibufferMode::QueryReplaceReplace
             | MinibufferMode::QueryReplaceConfirm => Vec::new(),

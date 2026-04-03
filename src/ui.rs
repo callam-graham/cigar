@@ -9,8 +9,9 @@ use time::Date;
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::dired::{self, DiredStyleKey};
+use crate::app::git_status::visible_rows as visible_git_status_rows;
 use crate::app::{App, Focus, LineNumberMode, MinibufferMode, SplitOrientation};
-use crate::editor::{AgendaRow, Buffer, DiredEntry, MajorMode};
+use crate::editor::{AgendaRow, Buffer, DiredEntry, GitStatusRow, MajorMode};
 use crate::text_metrics::char_col_to_screen_col;
 const EDITOR_HORIZONTAL_PADDING: u16 = 1;
 
@@ -171,13 +172,18 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         let text_lines = {
             let buffer = &app.editor.buffers[buffer_idx];
             match &buffer.major_mode {
-                MajorMode::Terminal(_) => app
-                    .terminal_lines_for_buffer(buffer_id, viewport_top, content_area.height as usize)
-                    .unwrap_or_else(|| vec![Line::default()]),
+                MajorMode::Terminal(_) => Vec::new(),
                 _ => {
                     let highlighted = match &buffer.major_mode {
                         MajorMode::Dired(state) => dired_text(app, &state.entries, cursor_line),
                         MajorMode::Agenda(state) => agenda_text(app, &state.rows, cursor_line),
+                        MajorMode::GitStatus(state) => git_status_text(
+                            app,
+                            &state.rows,
+                            &state.collapsed_sections,
+                            cursor_line,
+                        ),
+                        MajorMode::GitDiff(_) => git_diff_text(app, buffer, cursor_line),
                         MajorMode::Text => {
                             app.syntax.highlight_buffer(buffer, extension.as_deref())
                         }
@@ -237,11 +243,21 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             }
             frame.render_widget(Paragraph::new(Text::from(gutter_lines)), cols[0]);
         }
-        frame.render_widget(
-            Paragraph::new(Text::from(text_lines))
-                .scroll((0, viewport_left.min(u16::MAX as usize) as u16)),
-            text_area,
-        );
+        if app.editor.buffers[buffer_idx].is_terminal_mode() {
+            app.render_terminal_buffer(
+                buffer_id,
+                frame.buffer_mut(),
+                text_area,
+                viewport_top,
+                viewport_left,
+            );
+        } else {
+            frame.render_widget(
+                Paragraph::new(Text::from(text_lines))
+                    .scroll((0, viewport_left.min(u16::MAX as usize) as u16)),
+                text_area,
+            );
+        }
         {
             let buffer = &app.editor.buffers[buffer_idx];
             draw_selection_overlay(
@@ -533,7 +549,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     match app.focus {
         Focus::Editor => {
-            let Some(buffer) = active_buffer_index.and_then(|idx| app.editor.buffers.get(idx)) else {
+            let Some(buffer) = active_buffer_index.and_then(|idx| app.editor.buffers.get(idx))
+            else {
                 return;
             };
             let shows_cursor = buffer.shows_editor_cursor() || buffer.is_terminal_mode();
@@ -706,6 +723,171 @@ fn agenda_text(app: &App, rows: &[AgendaRow], cursor_line: usize) -> Text<'stati
         })
         .collect::<Vec<_>>();
 
+    Text::from(lines)
+}
+
+fn git_status_text(
+    app: &App,
+    rows: &[GitStatusRow],
+    collapsed_sections: &std::collections::HashSet<String>,
+    cursor_line: usize,
+) -> Text<'static> {
+    let rows = visible_git_status_rows(rows, collapsed_sections);
+    if rows.is_empty() {
+        return Text::from(Line::from(Span::styled(
+            "(no git changes)",
+            Style::default().fg(app.theme.ui.gutter_other),
+        )));
+    }
+
+    let lines = rows
+        .into_iter()
+        .enumerate()
+        .map(|(idx, row)| {
+            let row_style = if idx == cursor_line {
+                Style::default()
+                    .fg(app.theme.ui.minibuffer_selected_fg)
+                    .bg(app.theme.ui.minibuffer_selected_bg)
+            } else {
+                Style::default()
+            };
+            match row {
+                GitStatusRow::Header(text) => Line::from(Span::styled(
+                    text.clone(),
+                    Style::default()
+                        .fg(app.theme.syntax.markup)
+                        .add_modifier(Modifier::BOLD)
+                        .patch(row_style),
+                ))
+                .style(row_style),
+                GitStatusRow::Section { title, count } => {
+                    let marker = if collapsed_sections.contains(title) {
+                        "[+]"
+                    } else {
+                        "[-]"
+                    };
+                    Line::from(Span::styled(
+                        format!("{marker} {title} ({count})"),
+                        Style::default()
+                            .fg(app.theme.ui.gutter_current)
+                            .add_modifier(Modifier::BOLD)
+                            .patch(row_style),
+                    ))
+                    .style(row_style)
+                }
+                GitStatusRow::File { path, kind, staged } => {
+                    let area = if *staged { "S" } else { "W" };
+                    let spans = vec![
+                        Span::styled(
+                            format!("{area} "),
+                            Style::default()
+                                .fg(app.theme.ui.minibuffer_annotation)
+                                .patch(row_style),
+                        ),
+                        Span::styled(
+                            format!("{kind:?} "),
+                            Style::default()
+                                .fg(app.theme.syntax.keyword)
+                                .patch(row_style),
+                        ),
+                        Span::styled(
+                            path.display().to_string(),
+                            Style::default().patch(row_style),
+                        ),
+                    ];
+                    Line::from(spans).style(row_style)
+                }
+                GitStatusRow::Stash { index, name } => Line::from(Span::styled(
+                    format!("stash@{{{index}}} {name}"),
+                    Style::default()
+                        .fg(app.theme.syntax.string)
+                        .patch(row_style),
+                ))
+                .style(row_style),
+                GitStatusRow::Commit { id, summary, .. } => {
+                    let spans = vec![
+                        Span::styled(
+                            format!("{id} "),
+                            Style::default()
+                                .fg(app.theme.syntax.number)
+                                .add_modifier(Modifier::BOLD)
+                                .patch(row_style),
+                        ),
+                        Span::styled(
+                            summary.clone(),
+                            Style::default()
+                                .fg(app.theme.syntax.variable)
+                                .patch(row_style),
+                        ),
+                    ];
+                    Line::from(spans).style(row_style)
+                }
+                GitStatusRow::Branch { name, current } => {
+                    let marker = if *current { "* " } else { "  " };
+                    let spans = vec![
+                        Span::styled(
+                            marker,
+                            Style::default()
+                                .fg(app.theme.syntax.keyword)
+                                .add_modifier(Modifier::BOLD)
+                                .patch(row_style),
+                        ),
+                        Span::styled(
+                            name.clone(),
+                            Style::default()
+                                .fg(app.theme.syntax.function)
+                                .patch(row_style),
+                        ),
+                    ];
+                    Line::from(spans).style(row_style)
+                }
+                GitStatusRow::Message(text) => Line::from(Span::styled(
+                    text.clone(),
+                    Style::default()
+                        .fg(app.theme.ui.minibuffer_annotation)
+                        .patch(row_style),
+                ))
+                .style(row_style),
+            }
+        })
+        .collect::<Vec<_>>();
+
+    Text::from(lines)
+}
+
+fn git_diff_text(app: &App, buffer: &Buffer, cursor_line: usize) -> Text<'static> {
+    let lines = buffer
+        .text
+        .lines()
+        .enumerate()
+        .map(|(idx, line)| {
+            let row_style = if idx == cursor_line {
+                Style::default().bg(app.theme.ui.selection_bg)
+            } else {
+                Style::default()
+            };
+            let text = line.to_string();
+            let text = text.strip_suffix('\n').unwrap_or(&text);
+            let style = if text.starts_with("diff --git ") {
+                Style::default()
+                    .fg(app.theme.ui.gutter_current)
+                    .add_modifier(Modifier::BOLD)
+            } else if text.starts_with("@@") {
+                Style::default()
+                    .fg(app.theme.syntax.keyword)
+                    .add_modifier(Modifier::BOLD)
+            } else if text.starts_with('+') && !text.starts_with("+++") {
+                Style::default().fg(app.theme.syntax.string)
+            } else if text.starts_with('-') && !text.starts_with("---") {
+                Style::default().fg(app.theme.syntax.keyword)
+            } else if text.starts_with("--- ") || text.starts_with("+++ ") {
+                Style::default().fg(app.theme.syntax.comment)
+            } else {
+                Style::default().fg(app.theme.syntax.variable)
+            };
+            Line::from(Span::styled(text.to_string(), style.patch(row_style))).style(row_style)
+        })
+        .collect::<Vec<_>>();
     Text::from(lines)
 }
 

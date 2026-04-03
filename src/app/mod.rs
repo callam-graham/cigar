@@ -3,9 +3,10 @@ use std::fs;
 use std::io::{self, Stdout};
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
-use crate::editor::{Buffer, EditorState, MajorMode};
+use crate::editor::{Buffer, EditorState, GitTarget, MajorMode};
 use crate::lsp::{CompletionItemData, DiagnosticItem, InlayHintItem, LspManager};
 use crate::syntax::SyntaxEngine;
 use crate::text_metrics::char_col_to_screen_col;
@@ -29,6 +30,7 @@ pub(crate) mod agenda;
 mod commands;
 pub(crate) mod dired;
 mod editor_input;
+pub(crate) mod git_status;
 mod helpers;
 mod minibuffer;
 mod panes;
@@ -39,6 +41,18 @@ use self::agenda::{
 };
 use self::commands::run as run_command;
 use self::dired::{FileSystem, PendingInput, RealFileSystem};
+use self::git_status::{
+    checkout_branch_repo as git_checkout_branch_repo,
+    checkout_previous_branch_repo as git_checkout_previous_branch_repo,
+    commit_repo as git_commit_repo,
+    create_branch_and_checkout_repo as git_create_branch_and_checkout_repo,
+    current_row as current_git_status_row, delete_branch_repo as git_delete_branch_repo,
+    diff_for_target as git_diff_for_target, discard_hunk as git_discard_hunk,
+    discard_path as git_discard_path, open_status_buffer, render_rows as render_git_status_rows,
+    stage_hunk as git_stage_hunk, stage_path as git_stage_path, status_snapshot,
+    target_for_row as git_target_for_row, unstage_hunk as git_unstage_hunk,
+    unstage_path as git_unstage_path,
+};
 use self::helpers::{
     char_col_to_utf16_col, detect_git_branch, generate_hints, language_id_for_path,
     line_utf16_col_to_char, normalize_path, utf16_col_to_char_col,
@@ -58,6 +72,12 @@ const JUMP_ALPHABET: &str = "123456789";
 const RIPGREP_DEBOUNCE_MS: u64 = 120;
 const LSP_CHANGE_DEBOUNCE_MS: u64 = 200;
 const INLINE_HINT_DEBOUNCE_MS: u64 = 200;
+
+#[derive(Clone, Debug)]
+pub(crate) enum AppEvent {
+    Input(KeyEvent),
+    TerminalWake,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Focus {
@@ -83,6 +103,7 @@ pub enum MinibufferMode {
     ConfirmForceCloseBuffers,
     DiredRename,
     DiredAdd,
+    ConfirmGitDiscard,
     ConfirmDiredDelete,
     ConfirmDiredArchive,
     ConfirmDiredExtract,
@@ -109,6 +130,9 @@ pub enum MinibufferMode {
     QueryReplaceSearch,
     QueryReplaceReplace,
     QueryReplaceConfirm,
+    GitCommitMessage,
+    GitStashMessage,
+    GitBranchName,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,6 +148,7 @@ pub enum CommandId {
     Dired,
     Agenda,
     AgendaCapture,
+    GitStatus,
     NewNote,
     ConsultBuffer,
     ConsultBufferClose,
@@ -275,6 +300,19 @@ struct FileClipboardState {
 #[derive(Clone, Debug, Default)]
 struct TextClipboardState {
     text: String,
+    segments: Option<Vec<String>>,
+}
+
+impl TextClipboardState {
+    fn set_plain(&mut self, text: String) {
+        self.text = text;
+        self.segments = None;
+    }
+
+    fn set_segments(&mut self, segments: Vec<String>) {
+        self.text = segments.join("\n");
+        self.segments = (segments.len() > 1).then_some(segments);
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -292,11 +330,34 @@ struct WorkingContext {
 enum PendingConfirm {
     CreateFile(PathBuf),
     CreateNote(PathBuf),
-    QuitSave { buffer_id: usize },
-    QuitTerminal { buffer_id: usize },
-    KillSave { buffer_id: usize },
-    KillTerminal { buffer_id: usize },
-    ForceCloseBuffers { ids: Vec<usize> },
+    GitDiscard {
+        repo_root: PathBuf,
+        path: PathBuf,
+    },
+    GitDeleteBranch {
+        repo_root: PathBuf,
+        name: String,
+    },
+    GitDiscardHunk {
+        repo_root: PathBuf,
+        target: GitTarget,
+        line: usize,
+    },
+    QuitSave {
+        buffer_id: usize,
+    },
+    QuitTerminal {
+        buffer_id: usize,
+    },
+    KillSave {
+        buffer_id: usize,
+    },
+    KillTerminal {
+        buffer_id: usize,
+    },
+    ForceCloseBuffers {
+        ids: Vec<usize>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -324,6 +385,22 @@ struct PendingQueryReplace {
     search: String,
     replace: String,
     matches: Vec<(usize, usize)>,
+}
+
+#[derive(Clone, Debug)]
+struct PendingGitCommit {
+    repo_root: PathBuf,
+    amend: bool,
+}
+
+#[derive(Clone, Debug)]
+struct PendingGitStash {
+    repo_root: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+struct PendingGitBranchCreate {
+    repo_root: PathBuf,
 }
 
 #[derive(Clone, Debug)]
@@ -526,6 +603,9 @@ pub struct App {
     pending_agenda: Option<PendingAgendaState>,
     pending_new_note: Option<PendingNewNote>,
     pending_query_replace: Option<PendingQueryReplace>,
+    pending_git_commit: Option<PendingGitCommit>,
+    pending_git_stash: Option<PendingGitStash>,
+    pending_git_branch_create: Option<PendingGitBranchCreate>,
     pub calendar_popup: Option<CalendarPopupState>,
     dired_filter_query: Option<String>,
     dired_filter_preview_origin: Option<Option<String>>,
@@ -543,6 +623,8 @@ pub struct App {
     inline_lsp: InlineLspState,
     terminal_sessions: HashMap<usize, TerminalSession>,
     last_terminal_activity: Option<Instant>,
+    app_event_tx: Sender<AppEvent>,
+    app_event_rx: Receiver<AppEvent>,
     fs: Box<dyn FileSystem>,
     external_launcher: Box<dyn ExternalLauncher>,
     system_clipboard: Box<dyn SystemClipboard>,
@@ -559,6 +641,7 @@ impl App {
         let theme = default_theme();
         let editor = EditorState::new();
         let initial_buffer_id = editor.current().id;
+        let (app_event_tx, app_event_rx) = mpsc::channel();
         let mut app = Self {
             editor,
             focus: Focus::Editor,
@@ -601,6 +684,9 @@ impl App {
             pending_agenda: None,
             pending_new_note: None,
             pending_query_replace: None,
+            pending_git_commit: None,
+            pending_git_stash: None,
+            pending_git_branch_create: None,
             calendar_popup: None,
             dired_filter_query: None,
             dired_filter_preview_origin: None,
@@ -618,6 +704,8 @@ impl App {
             inline_lsp: InlineLspState::default(),
             terminal_sessions: HashMap::new(),
             last_terminal_activity: None,
+            app_event_tx,
+            app_event_rx,
             fs: Box::new(RealFileSystem),
             external_launcher: Box::new(ProcessExternalLauncher),
             system_clipboard: Box::new(ProcessSystemClipboard),
@@ -630,6 +718,7 @@ impl App {
 
     pub fn run(&mut self) -> Result<()> {
         let mut terminal = setup_terminal()?;
+        spawn_input_reader(self.app_event_tx.clone());
         let result = self.run_loop(&mut terminal);
         let restore = restore_terminal(terminal);
         result.and(restore)
@@ -655,12 +744,16 @@ impl App {
                 terminal.draw(|frame| crate::ui::draw(frame, self))?;
                 needs_redraw = false;
             }
-            if event::poll(Duration::from_millis(self.event_poll_ms()))?
-                && let Event::Key(key) = event::read()?
-                && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+            match self
+                .app_event_rx
+                .recv_timeout(Duration::from_millis(self.event_poll_ms()))
             {
-                self.handle_key(key);
-                needs_redraw = true;
+                Ok(AppEvent::Input(key)) => {
+                    self.handle_key(key);
+                    needs_redraw = true;
+                }
+                Ok(AppEvent::TerminalWake) | Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {}
             }
         }
         Ok(())
@@ -809,6 +902,8 @@ impl App {
                 | PendingInput::LeaderHelp
                 | PendingInput::LeaderExpand
                 | PendingInput::ShowKeybinds
+                | PendingInput::GitCommitPopup
+                | PendingInput::GitBranchPopup
         )
     }
 
@@ -816,6 +911,8 @@ impl App {
         match self.pending_input {
             PendingInput::LeaderExpand => "Leader x",
             PendingInput::ShowKeybinds => "Keybinds",
+            PendingInput::GitCommitPopup => "Git Commit",
+            PendingInput::GitBranchPopup => "Git Branch",
             _ => "Leader",
         }
     }
@@ -830,6 +927,23 @@ impl App {
                 "f            expand function",
                 "a            expand argument",
                 "c            expand class",
+                "Esc          cancel",
+            ];
+        }
+        if matches!(self.pending_input, PendingInput::GitCommitPopup) {
+            return vec![
+                "c            commit staged changes",
+                "a            amend HEAD from current commit row",
+                "z            stash tracked changes",
+                "Esc          cancel",
+            ];
+        }
+        if matches!(self.pending_input, PendingInput::GitBranchPopup) {
+            return vec![
+                "b            checkout selected branch",
+                "n            create branch from HEAD and checkout",
+                "p            checkout previous branch",
+                "k            delete selected branch",
                 "Esc          cancel",
             ];
         }
@@ -867,6 +981,26 @@ impl App {
                 "Enter        open source task",
                 "x            toggle done",
                 "g            refresh agenda",
+            ]);
+        } else if self.editor.current().is_git_status_mode() {
+            entries.extend([
+                "Enter        open file / diff / checkout branch",
+                "?            mode help",
+                "Tab / S-Tab  toggle section / cycle visibility",
+                "g / n / p    refresh / next section / prev section",
+                "s / u / k    stage / unstage|apply / discard",
+                "c / A / z    commit / amend HEAD / stash|pop",
+                "C / b        commit popup / branch popup",
+                "branch popup  checkout previous / delete branch",
+                "d            preview diff",
+            ]);
+        } else if self.editor.current().is_git_diff_mode() {
+            entries.extend([
+                "?            mode help",
+                "n / p        next / previous hunk",
+                "s / u / k    stage / unstage / discard hunk",
+                "g            refresh diff",
+                "q            return to status",
             ]);
         } else if self.editor.current().is_terminal_mode() {
             entries.extend([
@@ -1261,6 +1395,44 @@ impl App {
         self.status = "Type line number".to_string();
     }
 
+    fn open_git_commit_prompt(&mut self, repo_root: PathBuf, amend: bool, initial_message: String) {
+        self.pending_git_commit = Some(PendingGitCommit { repo_root, amend });
+        self.focus = Focus::Minibuffer(MinibufferMode::GitCommitMessage);
+        self.minibuffer.prompt = if amend {
+            "git-commit --amend ".to_string()
+        } else {
+            "git-commit ".to_string()
+        };
+        self.minibuffer.input = initial_message;
+        self.minibuffer.candidates.clear();
+        self.minibuffer.selected = 0;
+        self.status = if amend {
+            "Edit commit message and press Enter to amend HEAD".to_string()
+        } else {
+            "Type commit message and press Enter".to_string()
+        };
+    }
+
+    fn open_git_stash_prompt(&mut self, repo_root: PathBuf) {
+        self.pending_git_stash = Some(PendingGitStash { repo_root });
+        self.focus = Focus::Minibuffer(MinibufferMode::GitStashMessage);
+        self.minibuffer.prompt = "git-stash ".to_string();
+        self.minibuffer.input.clear();
+        self.minibuffer.candidates.clear();
+        self.minibuffer.selected = 0;
+        self.status = "Type an optional stash message and press Enter".to_string();
+    }
+
+    fn open_git_branch_prompt(&mut self, repo_root: PathBuf) {
+        self.pending_git_branch_create = Some(PendingGitBranchCreate { repo_root });
+        self.focus = Focus::Minibuffer(MinibufferMode::GitBranchName);
+        self.minibuffer.prompt = "git-branch ".to_string();
+        self.minibuffer.input.clear();
+        self.minibuffer.candidates.clear();
+        self.minibuffer.selected = 0;
+        self.status = "Type branch name and press Enter to create and checkout".to_string();
+    }
+
     fn toggle_line_number_mode(&mut self) {
         self.line_number_mode = match self.line_number_mode {
             LineNumberMode::None => LineNumberMode::Relative,
@@ -1287,6 +1459,9 @@ impl App {
         self.pending_agenda = None;
         self.pending_new_note = None;
         self.pending_query_replace = None;
+        self.pending_git_commit = None;
+        self.pending_git_stash = None;
+        self.pending_git_branch_create = None;
         self.dired_filter_preview_origin = None;
         self.quit_unsaved_queue.clear();
         self.kill_buffer_queue.clear();
@@ -1302,6 +1477,7 @@ impl App {
             MinibufferMode::ConfirmCreateFile
             | MinibufferMode::ConfirmCreateAgenda
             | MinibufferMode::ConfirmCreateNote
+            | MinibufferMode::ConfirmGitDiscard
             | MinibufferMode::ConfirmDiredDelete
             | MinibufferMode::ConfirmDiredArchive
             | MinibufferMode::ConfirmDiredExtract
@@ -1331,6 +1507,11 @@ impl App {
             MinibufferMode::ConfirmCreateNote => match ch.to_ascii_lowercase() {
                 'y' => self.resolve_create_note_confirmation(true),
                 'n' => self.resolve_create_note_confirmation(false),
+                _ => self.status = "Type y or n".to_string(),
+            },
+            MinibufferMode::ConfirmGitDiscard => match ch.to_ascii_lowercase() {
+                'y' => self.resolve_git_discard_confirmation(true),
+                'n' => self.resolve_git_discard_confirmation(false),
                 _ => self.status = "Type y or n".to_string(),
             },
             MinibufferMode::ConfirmQuitSave => match ch.to_ascii_lowercase() {
@@ -1533,7 +1714,7 @@ impl App {
         }
         let rows = self.viewport_rows.max(1) as u16;
         let cols = self.active_viewport_cols().max(1) as u16;
-        let session = TerminalSession::spawn(command, &cwd, rows, cols)?;
+        let session = TerminalSession::spawn(command, &cwd, rows, cols, self.app_event_tx.clone())?;
 
         let idx = self.editor.add_buffer(buffer);
         self.terminal_sessions.insert(id, session);
@@ -1543,6 +1724,783 @@ impl App {
         self.ensure_cursor_visible();
         self.status = format!("Opened terminal in {}", cwd.display());
         Ok(())
+    }
+
+    fn git_status_command_path(&self) -> PathBuf {
+        if self.editor.current().is_dired_mode() {
+            self.dired_command_dir()
+        } else {
+            self.editor
+                .current()
+                .path
+                .clone()
+                .unwrap_or_else(|| self.root_dir.clone())
+        }
+    }
+
+    fn open_git_status_command(&mut self) {
+        let path = self.git_status_command_path();
+        match status_snapshot(&path) {
+            Ok(snapshot) => {
+                let repo_root = snapshot.repo_root.clone();
+                open_status_buffer(self, snapshot);
+                self.focus = Focus::Editor;
+                self.status = format!("Opened git status for {}", repo_root.display());
+            }
+            Err(err) => {
+                self.focus = Focus::Editor;
+                self.status = format!("Git status unavailable: {err}");
+            }
+        }
+    }
+
+    fn refresh_git_status(&mut self) {
+        let Some(repo_root) = self.current_git_status_repo_root() else {
+            self.status = "Not in git status mode".to_string();
+            return;
+        };
+        match status_snapshot(&repo_root) {
+            Ok(snapshot) => {
+                let previous_line = self.editor.current().line_col().0;
+                open_status_buffer(self, snapshot);
+                let last_line = self.editor.current().line_count().saturating_sub(1);
+                self.editor
+                    .current_mut()
+                    .set_cursor_line_col(previous_line.min(last_line), 0);
+                self.ensure_cursor_visible();
+                self.status = format!("Refreshed git status for {}", repo_root.display());
+            }
+            Err(err) => {
+                self.status = format!("Failed to refresh git status: {err}");
+            }
+        }
+    }
+
+    fn cycle_git_status_visibility(&mut self) {
+        let current_line = self.editor.current().line_col().0;
+        let (text, action) = {
+            let MajorMode::GitStatus(state) = &mut self.editor.current_mut().major_mode else {
+                self.status = "Not in a git status buffer".to_string();
+                return;
+            };
+            let section_titles = state
+                .rows
+                .iter()
+                .filter_map(|row| match row {
+                    crate::editor::GitStatusRow::Section { title, .. } => Some(title.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if state.collapsed_sections.len() == section_titles.len() {
+                state.collapsed_sections.clear();
+                (
+                    render_git_status_rows(&state.rows, &state.collapsed_sections),
+                    "Expanded all sections",
+                )
+            } else {
+                state.collapsed_sections = section_titles.into_iter().collect();
+                (
+                    render_git_status_rows(&state.rows, &state.collapsed_sections),
+                    "Collapsed all sections",
+                )
+            }
+        };
+        self.editor.current_mut().replace_text(&text, false);
+        let last_line = self.editor.current().line_count().saturating_sub(1);
+        self.editor
+            .current_mut()
+            .set_cursor_line_col(current_line.min(last_line), 0);
+        self.ensure_cursor_visible();
+        self.status = action.to_string();
+    }
+
+    fn jump_git_status_section(&mut self, forward: bool) {
+        let MajorMode::GitStatus(state) = &self.editor.current().major_mode else {
+            self.status = "Not in a git status buffer".to_string();
+            return;
+        };
+        let visible = self::git_status::visible_rows(&state.rows, &state.collapsed_sections);
+        let sections = visible
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, row)| match row {
+                crate::editor::GitStatusRow::Section { .. } => Some(idx),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if sections.is_empty() {
+            self.status = "No sections in this buffer".to_string();
+            return;
+        }
+        let current_line = self.editor.current().line_col().0;
+        let target = if forward {
+            sections.iter().copied().find(|line| *line > current_line)
+        } else {
+            sections
+                .iter()
+                .copied()
+                .rev()
+                .find(|line| *line < current_line)
+        }
+        .unwrap_or_else(|| {
+            if forward {
+                sections[0]
+            } else {
+                *sections.last().unwrap_or(&0)
+            }
+        });
+        self.editor.current_mut().set_cursor_line_col(target, 0);
+        self.ensure_cursor_visible();
+        self.status = format!("Moved to section {}", target + 1);
+    }
+
+    fn open_git_commit_popup(&mut self) {
+        self.pending_input = PendingInput::GitCommitPopup;
+        self.status = "Git commit actions".to_string();
+    }
+
+    fn open_git_branch_popup(&mut self) {
+        self.pending_input = PendingInput::GitBranchPopup;
+        self.status = "Git branch actions".to_string();
+    }
+
+    fn checkout_previous_branch_from_git_status(&mut self) {
+        let Some(repo_root) = self.current_git_status_repo_root() else {
+            self.status = "No active repository".to_string();
+            return;
+        };
+        match git_checkout_previous_branch_repo(&repo_root) {
+            Ok(name) => {
+                self.refresh_git_status();
+                self.status = format!("Checked out previous branch {name}");
+            }
+            Err(err) => self.status = format!("Checkout previous branch failed: {err}"),
+        }
+    }
+
+    fn delete_branch_from_git_status(&mut self) {
+        let Some(repo_root) = self.current_git_status_repo_root() else {
+            self.status = "No active repository".to_string();
+            return;
+        };
+        let Some(GitTarget::Branch { name, current }) = self.current_git_status_target() else {
+            self.status = "Select a branch row to delete".to_string();
+            return;
+        };
+        if current {
+            self.status = "Cannot delete the currently checked out branch".to_string();
+            return;
+        }
+        self.pending_confirm = Some(PendingConfirm::GitDeleteBranch {
+            repo_root,
+            name: name.clone(),
+        });
+        self.focus = Focus::Minibuffer(MinibufferMode::ConfirmGitDiscard);
+        self.minibuffer.prompt = format!("Delete branch {name}? (y/n) ");
+        self.minibuffer.input.clear();
+        self.minibuffer.candidates.clear();
+        self.minibuffer.selected = 0;
+        self.status = format!("Delete branch {name}? Type y or n");
+    }
+
+    fn current_git_status_repo_root(&self) -> Option<PathBuf> {
+        match &self.editor.current().major_mode {
+            MajorMode::GitStatus(state) => Some(state.repo_root.clone()),
+            _ => None,
+        }
+    }
+
+    fn current_git_status_target(&self) -> Option<GitTarget> {
+        current_git_status_row(self).and_then(git_target_for_row)
+    }
+
+    fn current_git_diff_state(&self) -> Option<crate::editor::GitDiffState> {
+        match &self.editor.current().major_mode {
+            MajorMode::GitDiff(state) => Some(state.clone()),
+            _ => None,
+        }
+    }
+
+    fn current_git_action_context(&self) -> Option<(PathBuf, GitTarget)> {
+        match &self.editor.current().major_mode {
+            MajorMode::GitStatus(state) => self
+                .current_git_status_target()
+                .map(|target| (state.repo_root.clone(), target)),
+            MajorMode::GitDiff(state) => {
+                Some((state.repo_root.clone(), state.source_target.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    fn open_git_status_current_item(&mut self) {
+        let Some(target) = self.current_git_status_target() else {
+            self.status = "No git status item at cursor".to_string();
+            return;
+        };
+        match target {
+            GitTarget::File { path, .. } => {
+                let Some(repo_root) = self.current_git_status_repo_root() else {
+                    self.status = "No active repository".to_string();
+                    return;
+                };
+                let full_path = repo_root.join(path);
+                match self.open_path(full_path) {
+                    Ok(()) => {
+                        self.focus = Focus::Editor;
+                    }
+                    Err(err) => {
+                        self.status = format!("Failed to open file: {err}");
+                        self.focus = Focus::Editor;
+                    }
+                }
+            }
+            GitTarget::Stash { .. } | GitTarget::Commit { .. } => {
+                self.preview_git_status_current_item();
+            }
+            GitTarget::Branch { name, current } => {
+                if current {
+                    self.status = format!("Already on {name}");
+                    return;
+                }
+                let Some(repo_root) = self.current_git_status_repo_root() else {
+                    self.status = "No active repository".to_string();
+                    return;
+                };
+                match git_checkout_branch_repo(&repo_root, &name) {
+                    Ok(()) => {
+                        self.refresh_git_status();
+                        self.status = format!("Checked out {name}");
+                    }
+                    Err(err) => self.status = format!("Checkout failed: {err}"),
+                }
+            }
+            GitTarget::Section { .. } => {
+                self.status = "No actionable item on this row".to_string();
+            }
+        }
+    }
+
+    fn toggle_git_status_section(&mut self) {
+        let current_line = self.editor.current().line_col().0;
+        let Some(crate::editor::GitStatusRow::Section { title, .. }) =
+            current_git_status_row(self).cloned()
+        else {
+            self.status = "No section on this row".to_string();
+            return;
+        };
+        let (text, collapsed) = {
+            let MajorMode::GitStatus(state) = &mut self.editor.current_mut().major_mode else {
+                self.status = "Not in a git status buffer".to_string();
+                return;
+            };
+            if state.collapsed_sections.contains(&title) {
+                state.collapsed_sections.remove(&title);
+                (
+                    render_git_status_rows(&state.rows, &state.collapsed_sections),
+                    false,
+                )
+            } else {
+                state.collapsed_sections.insert(title.clone());
+                (
+                    render_git_status_rows(&state.rows, &state.collapsed_sections),
+                    true,
+                )
+            }
+        };
+        self.editor.current_mut().replace_text(&text, false);
+        let last_line = self.editor.current().line_count().saturating_sub(1);
+        self.editor
+            .current_mut()
+            .set_cursor_line_col(current_line.min(last_line), 0);
+        self.ensure_cursor_visible();
+        let action = if collapsed { "Collapsed" } else { "Expanded" };
+        self.status = format!("{action} {title}");
+    }
+
+    fn preview_git_status_current_item(&mut self) {
+        let Some((repo_root, target)) = self.current_git_action_context() else {
+            self.status = "No git status item at cursor".to_string();
+            return;
+        };
+        match git_diff_for_target(&repo_root, &target) {
+            Ok((name, text)) => self.open_git_diff_buffer(repo_root, target, name, text),
+            Err(err) => self.status = format!("Diff preview failed: {err}"),
+        }
+    }
+
+    fn open_git_diff_buffer(
+        &mut self,
+        repo_root: PathBuf,
+        source_target: GitTarget,
+        name: String,
+        text: String,
+    ) {
+        let id = self.editor.alloc_id();
+        let origin_buffer_id = Some(self.editor.current().id);
+        let buffer = Buffer::git_diff(
+            id,
+            name.clone(),
+            text,
+            repo_root,
+            source_target,
+            origin_buffer_id,
+        );
+        self.editor.buffers.push(buffer);
+        let idx = self.editor.buffers.len().saturating_sub(1);
+        self.switch_current_buffer(idx, true);
+        self.focus = Focus::Editor;
+        self.center_cursor_in_view();
+        self.status = format!("Opened {name}");
+    }
+
+    fn jump_git_diff_hunk(&mut self, forward: bool) {
+        let Some(state) = self.current_git_diff_state() else {
+            self.status = "Not in a git diff buffer".to_string();
+            return;
+        };
+        if state.hunk_lines.is_empty() {
+            self.status = "No diff hunks in this buffer".to_string();
+            return;
+        }
+        let current_line = self.editor.current().line_col().0;
+        let target = if forward {
+            state
+                .hunk_lines
+                .iter()
+                .copied()
+                .find(|line| *line > current_line)
+        } else {
+            state
+                .hunk_lines
+                .iter()
+                .copied()
+                .rev()
+                .find(|line| *line < current_line)
+        }
+        .unwrap_or_else(|| {
+            if forward {
+                state.hunk_lines[0]
+            } else {
+                *state.hunk_lines.last().unwrap_or(&0)
+            }
+        });
+        self.editor.current_mut().set_cursor_line_col(target, 0);
+        self.ensure_cursor_visible();
+        self.status = format!("Moved to diff hunk {}", target + 1);
+    }
+
+    fn refresh_git_diff_current_item(&mut self) {
+        let Some(state) = self.current_git_diff_state() else {
+            self.status = "Not in a git diff buffer".to_string();
+            return;
+        };
+        let current_line = self.editor.current().line_col().0;
+        match git_diff_for_target(&state.repo_root, &state.source_target) {
+            Ok((name, text)) => {
+                let target_line = state
+                    .hunk_lines
+                    .iter()
+                    .copied()
+                    .take_while(|line| *line <= current_line)
+                    .last()
+                    .unwrap_or(0);
+                self.editor.current_mut().name = name.clone();
+                if let MajorMode::GitDiff(diff_state) = &mut self.editor.current_mut().major_mode {
+                    diff_state.hunk_lines = self::find_git_diff_hunk_lines(&text);
+                }
+                self.editor.current_mut().replace_text(&text, false);
+                let last_line = self.editor.current().line_count().saturating_sub(1);
+                self.editor
+                    .current_mut()
+                    .set_cursor_line_col(target_line.min(last_line), 0);
+                self.ensure_cursor_visible();
+                self.status = format!("Refreshed {name}");
+            }
+            Err(err) => self.status = format!("Diff refresh failed: {err}"),
+        }
+    }
+
+    fn stage_git_diff_current_hunk(&mut self) {
+        let Some(state) = self.current_git_diff_state() else {
+            self.status = "Not in a git diff buffer".to_string();
+            return;
+        };
+        let line = self.editor.current().line_col().0;
+        match git_stage_hunk(&state.repo_root, &state.source_target, line) {
+            Ok(()) => self.on_git_diff_changed("Staged current hunk".to_string()),
+            Err(err) => self.status = format!("Stage hunk failed: {err}"),
+        }
+    }
+
+    fn unstage_git_diff_current_hunk(&mut self) {
+        let Some(state) = self.current_git_diff_state() else {
+            self.status = "Not in a git diff buffer".to_string();
+            return;
+        };
+        let line = self.editor.current().line_col().0;
+        match git_unstage_hunk(&state.repo_root, &state.source_target, line) {
+            Ok(()) => self.on_git_diff_changed("Unstaged current hunk".to_string()),
+            Err(err) => self.status = format!("Unstage hunk failed: {err}"),
+        }
+    }
+
+    fn discard_git_diff_current_hunk(&mut self) {
+        let Some(state) = self.current_git_diff_state() else {
+            self.status = "Not in a git diff buffer".to_string();
+            return;
+        };
+        self.pending_confirm = Some(PendingConfirm::GitDiscardHunk {
+            repo_root: state.repo_root.clone(),
+            target: state.source_target.clone(),
+            line: self.editor.current().line_col().0,
+        });
+        self.focus = Focus::Minibuffer(MinibufferMode::ConfirmGitDiscard);
+        self.status = "Discard current hunk? Type y or n".to_string();
+    }
+
+    fn on_git_diff_changed(&mut self, success_status: String) {
+        let repo_root = self.current_git_diff_state().map(|state| state.repo_root);
+        self.refresh_git_diff_current_item();
+        if let Some(repo_root) = repo_root {
+            self.refresh_git_status_buffer_in_place(&repo_root);
+        }
+        if !self.status.starts_with("Diff refresh failed:") {
+            self.status = success_status;
+        }
+    }
+
+    fn refresh_git_status_buffer_in_place(&mut self, repo_root: &Path) {
+        let current_id = self.editor.current().id;
+        let Ok(snapshot) = status_snapshot(repo_root) else {
+            return;
+        };
+        open_status_buffer(self, snapshot);
+        if let Some(idx) = self.editor.find_buffer_index_by_id(current_id) {
+            self.switch_current_buffer(idx, false);
+            self.focus = Focus::Editor;
+        }
+    }
+
+    fn close_git_diff_buffer(&mut self) {
+        let Some(state) = self.current_git_diff_state() else {
+            self.status = "Not in a git diff buffer".to_string();
+            return;
+        };
+        let diff_buffer_id = self.editor.current().id;
+        let diff_name = self.editor.current().name.clone();
+        if let Some(origin_id) = state.origin_buffer_id
+            && let Some(origin_idx) = self.editor.find_buffer_index_by_id(origin_id)
+        {
+            self.switch_current_buffer(origin_idx, false);
+            if self.remove_buffer_with_cleanup(diff_buffer_id).is_some() {
+                self.normalize_panes_after_buffer_change();
+            }
+            self.focus = Focus::Editor;
+            self.status = format!("Closed {diff_name}");
+            return;
+        }
+        if self.remove_buffer_with_cleanup(diff_buffer_id).is_some() {
+            self.normalize_panes_after_buffer_change();
+            self.focus = Focus::Editor;
+            self.status = format!("Closed {diff_name}");
+        } else {
+            self.status = "Cannot close the only remaining buffer".to_string();
+        }
+    }
+
+    fn stage_git_status_current_item(&mut self) {
+        let Some(target) = self.current_git_status_target() else {
+            self.status = "No git status item at cursor".to_string();
+            return;
+        };
+        let Some(repo_root) = self.current_git_status_repo_root() else {
+            self.status = "No active repository".to_string();
+            return;
+        };
+        let GitTarget::File { path, staged, .. } = target else {
+            self.status = "No file on this row".to_string();
+            return;
+        };
+        if staged {
+            self.status = "Row is already staged".to_string();
+            return;
+        }
+        match git_stage_path(&repo_root, &path) {
+            Ok(()) => self.refresh_git_status(),
+            Err(err) => self.status = format!("Stage failed: {err}"),
+        }
+    }
+
+    fn unstage_git_status_current_item(&mut self) {
+        let Some(target) = self.current_git_status_target() else {
+            self.status = "No git status item at cursor".to_string();
+            return;
+        };
+        let Some(repo_root) = self.current_git_status_repo_root() else {
+            self.status = "No active repository".to_string();
+            return;
+        };
+        if let GitTarget::Stash { index } = target.clone() {
+            match self::git_status::apply_stash(&repo_root, index) {
+                Ok(()) => {
+                    self.refresh_git_status();
+                    self.status = format!("Applied stash@{{{index}}}");
+                }
+                Err(err) => self.status = format!("Apply stash failed: {err}"),
+            }
+            return;
+        }
+        let GitTarget::File { path, staged, .. } = target else {
+            self.status = "No file on this row".to_string();
+            return;
+        };
+        if !staged {
+            self.status = "Row is not staged".to_string();
+            return;
+        }
+        match git_unstage_path(&repo_root, &path) {
+            Ok(()) => self.refresh_git_status(),
+            Err(err) => self.status = format!("Unstage failed: {err}"),
+        }
+    }
+
+    fn discard_git_status_current_item(&mut self) {
+        let Some(target) = self.current_git_status_target() else {
+            self.status = "No git status item at cursor".to_string();
+            return;
+        };
+        let Some(repo_root) = self.current_git_status_repo_root() else {
+            self.status = "No active repository".to_string();
+            return;
+        };
+        let GitTarget::File { path, staged, .. } = target else {
+            self.status = "No file on this row".to_string();
+            return;
+        };
+        if staged {
+            self.status =
+                "Discard only applies to unstaged or untracked rows right now".to_string();
+            return;
+        }
+        self.pending_confirm = Some(PendingConfirm::GitDiscard {
+            repo_root: repo_root.clone(),
+            path: path.clone(),
+        });
+        self.focus = Focus::Minibuffer(MinibufferMode::ConfirmGitDiscard);
+        self.minibuffer.prompt = format!("Discard {}? (y/n) ", path.display());
+        self.minibuffer.input.clear();
+        self.minibuffer.candidates.clear();
+        self.minibuffer.selected = 0;
+    }
+
+    fn commit_from_git_status(&mut self) {
+        let Some(repo_root) = self.current_git_status_repo_root() else {
+            self.status = "No active repository".to_string();
+            return;
+        };
+        self.open_git_commit_prompt(repo_root, false, String::new());
+    }
+
+    fn amend_from_git_status(&mut self) {
+        let Some(repo_root) = self.current_git_status_repo_root() else {
+            self.status = "No active repository".to_string();
+            return;
+        };
+        let Some(GitTarget::Commit { id, .. }) = self.current_git_status_target() else {
+            self.status = "Select the latest commit to amend".to_string();
+            return;
+        };
+        match self::git_status::head_commit_summary(&repo_root) {
+            Ok(summary) => {
+                let latest = match self::git_status::head_commit_short_id(&repo_root) {
+                    Ok(latest) => latest,
+                    Err(err) => {
+                        self.status = format!("Amend unavailable: {err}");
+                        return;
+                    }
+                };
+                if id != latest {
+                    self.status = "Only the latest commit can be amended".to_string();
+                    return;
+                }
+                self.open_git_commit_prompt(repo_root, true, summary);
+            }
+            Err(err) => self.status = format!("Amend unavailable: {err}"),
+        }
+    }
+
+    fn stash_from_git_status(&mut self) {
+        let Some(repo_root) = self.current_git_status_repo_root() else {
+            self.status = "No active repository".to_string();
+            return;
+        };
+        if let Some(GitTarget::Stash { index }) = self.current_git_status_target() {
+            match self::git_status::pop_stash(&repo_root, index) {
+                Ok(()) => {
+                    self.refresh_git_status();
+                    self.status = format!("Popped stash@{{{index}}}");
+                }
+                Err(err) => self.status = format!("Pop stash failed: {err}"),
+            }
+            return;
+        }
+        self.open_git_stash_prompt(repo_root);
+    }
+
+    fn resolve_git_commit_submit(&mut self) {
+        let message = self.minibuffer.input.trim().to_string();
+        if message.is_empty() {
+            self.status = "Expected commit message".to_string();
+            return;
+        }
+        let Some(pending) = self.pending_git_commit.take() else {
+            self.status = "No pending git commit".to_string();
+            self.focus = Focus::Editor;
+            return;
+        };
+        self.focus = Focus::Editor;
+        self.minibuffer.input.clear();
+        self.minibuffer.candidates.clear();
+        self.minibuffer.selected = 0;
+
+        let result = if pending.amend {
+            self::git_status::amend_head_commit_repo(&pending.repo_root, &message)
+        } else {
+            git_commit_repo(&pending.repo_root, &message)
+        };
+        match result {
+            Ok(commit_id) => {
+                match status_snapshot(&pending.repo_root) {
+                    Ok(snapshot) => open_status_buffer(self, snapshot),
+                    Err(err) => {
+                        self.status = if pending.amend {
+                            format!("Amended, but refresh failed: {err}")
+                        } else {
+                            format!("Committed, but refresh failed: {err}")
+                        };
+                        return;
+                    }
+                }
+                self.status = if pending.amend {
+                    format!("Amended {}", commit_id)
+                } else {
+                    format!("Committed {}", commit_id)
+                };
+            }
+            Err(err) => {
+                self.status = if pending.amend {
+                    format!("Amend failed: {err}")
+                } else {
+                    format!("Commit failed: {err}")
+                }
+            }
+        }
+    }
+
+    fn resolve_git_stash_submit(&mut self) {
+        let message = self.minibuffer.input.trim().to_string();
+        let Some(pending) = self.pending_git_stash.take() else {
+            self.status = "No pending git stash".to_string();
+            self.focus = Focus::Editor;
+            return;
+        };
+        self.focus = Focus::Editor;
+        self.minibuffer.input.clear();
+        self.minibuffer.candidates.clear();
+        self.minibuffer.selected = 0;
+
+        match self::git_status::stash_push_repo(&pending.repo_root, Some(message.as_str())) {
+            Ok(stash_id) => {
+                match status_snapshot(&pending.repo_root) {
+                    Ok(snapshot) => open_status_buffer(self, snapshot),
+                    Err(err) => {
+                        self.status = format!("Stashed, but refresh failed: {err}");
+                        return;
+                    }
+                }
+                self.status = format!("Saved stash {}", stash_id);
+            }
+            Err(err) => self.status = format!("Stash failed: {err}"),
+        }
+    }
+
+    fn resolve_git_branch_submit(&mut self) {
+        let name = self.minibuffer.input.trim().to_string();
+        if name.is_empty() {
+            self.status = "Expected branch name".to_string();
+            return;
+        }
+        let Some(pending) = self.pending_git_branch_create.take() else {
+            self.status = "No pending git branch".to_string();
+            self.focus = Focus::Editor;
+            return;
+        };
+        self.focus = Focus::Editor;
+        self.minibuffer.input.clear();
+        self.minibuffer.candidates.clear();
+        self.minibuffer.selected = 0;
+
+        match git_create_branch_and_checkout_repo(&pending.repo_root, &name) {
+            Ok(()) => {
+                match status_snapshot(&pending.repo_root) {
+                    Ok(snapshot) => open_status_buffer(self, snapshot),
+                    Err(err) => {
+                        self.status = format!("Created branch, but refresh failed: {err}");
+                        return;
+                    }
+                }
+                self.status = format!("Created and checked out {name}");
+            }
+            Err(err) => self.status = format!("Branch create failed: {err}"),
+        }
+    }
+
+    fn resolve_git_discard_confirmation(&mut self, confirm: bool) {
+        let Some(pending) = self.pending_confirm.take() else {
+            self.status = "No pending git discard".to_string();
+            self.focus = Focus::Editor;
+            return;
+        };
+        self.focus = Focus::Editor;
+        if !confirm {
+            self.status = "Discard cancelled".to_string();
+            return;
+        }
+        match pending {
+            PendingConfirm::GitDiscard { repo_root, path } => {
+                match git_discard_path(&repo_root, &path) {
+                    Ok(()) => self.refresh_git_status(),
+                    Err(err) => self.status = format!("Discard failed: {err}"),
+                }
+            }
+            PendingConfirm::GitDeleteBranch { repo_root, name } => {
+                match git_delete_branch_repo(&repo_root, &name) {
+                    Ok(()) => {
+                        self.refresh_git_status();
+                        self.status = format!("Deleted branch {name}");
+                    }
+                    Err(err) => self.status = format!("Delete branch failed: {err}"),
+                }
+            }
+            PendingConfirm::GitDiscardHunk {
+                repo_root,
+                target,
+                line,
+            } => match git_discard_hunk(&repo_root, &target, line) {
+                Ok(()) => {
+                    self.refresh_git_diff_current_item();
+                    self.refresh_git_status_buffer_in_place(&repo_root);
+                    if !self.status.starts_with("Diff refresh failed:") {
+                        self.status = "Discarded current hunk".to_string();
+                    }
+                }
+                Err(err) => self.status = format!("Discard hunk failed: {err}"),
+            },
+            _ => {
+                self.status = "No pending git discard".to_string();
+            }
+        }
     }
 
     fn poll_terminal_sessions(&mut self) -> bool {
@@ -1608,15 +2566,17 @@ impl App {
             .map(TerminalSession::view)
     }
 
-    pub(crate) fn terminal_lines_for_buffer(
+    pub(crate) fn render_terminal_buffer(
         &self,
         buffer_id: usize,
+        buf: &mut ratatui::buffer::Buffer,
+        area: ratatui::layout::Rect,
         start: usize,
-        count: usize,
-    ) -> Option<Vec<ratatui::text::Line<'static>>> {
-        self.terminal_sessions
-            .get(&buffer_id)
-            .map(|session| session.render_lines(start, count))
+        left: usize,
+    ) {
+        if let Some(session) = self.terminal_sessions.get(&buffer_id) {
+            session.render_into(buf, area, start, left);
+        }
     }
 
     pub(crate) fn terminal_cursor_for_buffer(&self, buffer_id: usize) -> Option<(usize, usize)> {
@@ -3105,11 +4065,11 @@ impl App {
             self.status = "No selection to copy".to_string();
             return;
         }
-        self.clipboard.text.text = ranges
+        let copied = ranges
             .into_iter()
             .map(|(start, end)| self.editor.current().text_range(start, end))
-            .collect::<Vec<_>>()
-            .join("\n");
+            .collect::<Vec<_>>();
+        self.clipboard.text.set_segments(copied);
         let _ = self.system_clipboard.write_text(&self.clipboard.text.text);
         self.status = format!("Copied {} chars", self.clipboard.text.text.chars().count());
     }
@@ -3120,11 +4080,11 @@ impl App {
             self.status = "No selection to cut".to_string();
             return;
         }
-        self.clipboard.text.text = ranges
+        let copied = ranges
             .into_iter()
             .map(|(start, end)| self.editor.current().text_range(start, end))
-            .collect::<Vec<_>>()
-            .join("\n");
+            .collect::<Vec<_>>();
+        self.clipboard.text.set_segments(copied);
         let _ = self.system_clipboard.write_text(&self.clipboard.text.text);
         self.editor.current_mut().delete_selections();
         self.on_current_buffer_changed();
@@ -3139,7 +4099,14 @@ impl App {
         }
         self.delete_selection_if_any();
         let clip = self.clipboard.text.text.clone();
-        self.editor.current_mut().insert_str(&clip);
+        let cursor_count = 1 + self.editor.current().secondary_cursors().len();
+        if let Some(segments) = self.clipboard.text.segments.as_ref()
+            && segments.len() == cursor_count
+        {
+            self.editor.current_mut().insert_strs(segments);
+        } else {
+            self.editor.current_mut().insert_str(&clip);
+        }
         self.on_current_buffer_changed();
         self.ensure_cursor_visible();
         self.status = format!("Pasted {} chars", clip.chars().count());
@@ -3158,7 +4125,7 @@ impl App {
         };
         match self.system_clipboard.write_text(&text) {
             Ok(()) => {
-                self.clipboard.text.text = text;
+                self.clipboard.text.set_plain(text);
                 self.status = format!(
                     "Copied {} chars to system clipboard",
                     self.clipboard.text.text.chars().count()
@@ -3180,7 +4147,7 @@ impl App {
                     self.status = "System clipboard is empty".to_string();
                     return;
                 }
-                self.clipboard.text.text = text.clone();
+                self.clipboard.text.set_plain(text.clone());
                 self.delete_selection_if_any();
                 self.editor.current_mut().insert_str(&text);
                 self.on_current_buffer_changed();
@@ -3324,6 +4291,24 @@ fn setup_terminal() -> Result<Terminal<CrosstermBackend<Stdout>>> {
     Ok(Terminal::new(backend)?)
 }
 
+fn spawn_input_reader(tx: Sender<AppEvent>) {
+    std::thread::spawn(move || {
+        loop {
+            match event::read() {
+                Ok(Event::Key(key))
+                    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                {
+                    if tx.send(AppEvent::Input(key)).is_err() {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    });
+}
+
 fn is_in_git_dir(path: &Path) -> bool {
     path.components()
         .any(|component| component.as_os_str() == ".git")
@@ -3385,6 +4370,19 @@ fn current_path_is_markdown(path: Option<&Path>) -> bool {
         path.extension().and_then(|ext| ext.to_str()),
         Some("md") | Some("markdown")
     )
+}
+
+fn find_git_diff_hunk_lines(text: &str) -> Vec<usize> {
+    text.lines()
+        .enumerate()
+        .filter_map(|(idx, line)| {
+            if line.starts_with("@@") || line.starts_with("diff --git ") {
+                Some(idx)
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 fn current_path_preferred_indent_unit(path: Option<&Path>) -> Option<&'static str> {
