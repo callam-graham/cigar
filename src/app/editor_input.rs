@@ -728,7 +728,7 @@ impl App {
 
     fn handle_git_branch_popup_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Char('b') => self.open_git_status_current_item(),
+            KeyCode::Char('b') => self.open_git_branch_checkout_picker(),
             KeyCode::Char('n') => {
                 if let Some(repo_root) = self.current_git_status_repo_root() {
                     self.open_git_branch_prompt(repo_root);

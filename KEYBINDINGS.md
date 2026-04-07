@@ -113,7 +113,7 @@
 - `Shift+Tab`: Collapse or expand all sections
 - `g`: Refresh repository status
 - `n` / `p`: Jump to the next / previous visible section
-- `s`: Stage the current item
+- `s`: Stage the current item, or confirm staging all unstaged paths from the `Unstaged` section header
 - `u`: Unstage the current file item, or apply the selected stash row
 - `k`: Discard the current file item, with confirmation
 - `c`: Start a commit flow
@@ -122,7 +122,7 @@
 - `b`: Open the git branch actions popup
 - `Shift+P`: Open the git remote actions popup
 - Branch popup:
-  - `b`: Checkout the selected branch row
+  - `b`: Open a fuzzy-searchable minibuffer list of local branches and checkout the selected branch
   - `n`: Create a branch from `HEAD` and check it out
   - `m`: Merge the selected branch into the current branch
   - `p`: Checkout the previous branch from `HEAD` reflog history

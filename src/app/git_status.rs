@@ -26,9 +26,9 @@ struct CommitEntry {
 }
 
 #[derive(Clone, Debug)]
-struct BranchEntry {
-    name: String,
-    current: bool,
+pub(crate) struct BranchEntry {
+    pub name: String,
+    pub current: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -335,6 +335,31 @@ pub(crate) fn stage_path(repo_root: &Path, rel_path: &Path) -> Result<()> {
     clear_index_extensions(&mut index);
     index.write(Default::default())?;
     Ok(())
+}
+
+pub(crate) fn stage_all_unstaged_paths(repo_root: &Path) -> Result<usize> {
+    let snapshot = status_snapshot(repo_root)?;
+    let paths = snapshot
+        .rows
+        .into_iter()
+        .filter_map(|row| match row {
+            GitStatusRow::File { path, staged, .. } if !staged => Some(path),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    if paths.is_empty() {
+        return Err(anyhow!("No unstaged changes to stage"));
+    }
+    let count = paths.len();
+    for path in paths {
+        stage_path(repo_root, &path)?;
+    }
+    Ok(count)
+}
+
+pub(crate) fn list_local_branch_candidates(repo_root: &Path) -> Result<Vec<BranchEntry>> {
+    let repo = gix::discover(repo_root)?;
+    list_local_branches(&repo)
 }
 
 pub(crate) fn unstage_path(repo_root: &Path, rel_path: &Path) -> Result<()> {

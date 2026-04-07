@@ -187,6 +187,17 @@ impl MinibufferController {
             MinibufferMode::GitCommitMessage => app.resolve_git_commit_submit(),
             MinibufferMode::GitStashMessage => app.resolve_git_stash_submit(),
             MinibufferMode::GitBranchName => app.resolve_git_branch_submit(),
+            MinibufferMode::GitBranchCheckout => {
+                let action = app.selected_minibuffer_candidate_action(mode);
+                if let Some(action) = action {
+                    app.execute_candidate(action);
+                    app.finish_minibuffer_preview(true);
+                } else {
+                    app.finish_minibuffer_preview(false);
+                    app.status = "No branch selected".to_string();
+                    app.focus = Focus::Editor;
+                }
+            }
             MinibufferMode::QueryReplaceSearch => {
                 let search = app.minibuffer.input.clone();
                 if search.is_empty() {
@@ -356,6 +367,10 @@ impl MinibufferController {
             | MinibufferMode::QueryReplaceSearch
             | MinibufferMode::QueryReplaceReplace
             | MinibufferMode::QueryReplaceConfirm => Vec::new(),
+            MinibufferMode::GitBranchCheckout => app
+                .current_git_status_repo_root()
+                .map(|repo_root| app.git_branch_checkout_candidates(&repo_root))
+                .unwrap_or_default(),
         };
 
         if !input.is_empty() && !matches!(mode, MinibufferMode::Ripgrep) {

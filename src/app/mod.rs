@@ -135,6 +135,7 @@ pub enum MinibufferMode {
     GitCommitMessage,
     GitStashMessage,
     GitBranchName,
+    GitBranchCheckout,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,6 +213,10 @@ pub enum CandidateAction {
         col: usize,
     },
     Theme(String),
+    GitBranchCheckout {
+        repo_root: PathBuf,
+        name: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -340,6 +345,9 @@ enum PendingConfirm {
     GitDeleteBranch {
         repo_root: PathBuf,
         name: String,
+    },
+    GitStageAll {
+        repo_root: PathBuf,
     },
     GitDiscardHunk {
         repo_root: PathBuf,
@@ -945,7 +953,7 @@ impl App {
         }
         if matches!(self.pending_input, PendingInput::GitBranchPopup) {
             return vec![
-                "b            checkout selected branch",
+                "b            checkout branch from minibuffer",
                 "n            create branch from HEAD and checkout",
                 "m            merge selected branch into current",
                 "p            checkout previous branch",
@@ -1002,10 +1010,10 @@ impl App {
                 "?            mode help",
                 "Tab / S-Tab  toggle section / cycle visibility",
                 "g / n / p    refresh / next section / prev section",
-                "s / u / k    stage / unstage|apply / discard",
+                "s / u / k    stage|stage all / unstage|apply / discard",
                 "c / A / z    commit / amend HEAD / stash|pop",
                 "C / b / P    commit / branch / remote popup",
-                "branch popup  create / merge / previous / delete",
+                "branch popup  checkout list / create / merge / previous / delete",
                 "d            preview diff",
             ]);
         } else if self.editor.current().is_git_diff_mode() {
@@ -1081,6 +1089,7 @@ impl App {
                 | MinibufferMode::ThemePicker
                 | MinibufferMode::FindFile
                 | MinibufferMode::Ripgrep
+                | MinibufferMode::GitBranchCheckout
                 | MinibufferMode::DiredFilter
                 | MinibufferMode::AgendaCaptureCategory
                 | MinibufferMode::AgendaCapturePriority
@@ -1458,6 +1467,19 @@ impl App {
         self.status = "Type branch name and press Enter to create and checkout".to_string();
     }
 
+    fn open_git_branch_checkout_picker(&mut self) {
+        if self.current_git_status_repo_root().is_none() {
+            self.status = "No active repository".to_string();
+            return;
+        }
+        self.focus = Focus::Minibuffer(MinibufferMode::GitBranchCheckout);
+        self.minibuffer.prompt = "git-checkout ".to_string();
+        self.minibuffer.input.clear();
+        self.minibuffer.selected = 0;
+        self.refresh_minibuffer_state(MinibufferMode::GitBranchCheckout);
+        self.status = "Select a branch to checkout".to_string();
+    }
+
     fn toggle_line_number_mode(&mut self) {
         self.line_number_mode = match self.line_number_mode {
             LineNumberMode::None => LineNumberMode::Relative,
@@ -1651,6 +1673,16 @@ impl App {
                     line.max(1),
                     col.max(1)
                 );
+                self.focus = Focus::Editor;
+            }
+            CandidateAction::GitBranchCheckout { repo_root, name } => {
+                match git_checkout_branch_repo(&repo_root, &name) {
+                    Ok(()) => {
+                        self.refresh_git_status();
+                        self.status = format!("Checked out {name}");
+                    }
+                    Err(err) => self.status = format!("Checkout failed: {err}"),
+                }
                 self.focus = Focus::Editor;
             }
             CandidateAction::Theme(name) => {
@@ -2298,17 +2330,31 @@ impl App {
             self.status = "No active repository".to_string();
             return;
         };
-        let GitTarget::File { path, staged, .. } = target else {
-            self.status = "No file on this row".to_string();
-            return;
-        };
-        if staged {
-            self.status = "Row is already staged".to_string();
-            return;
-        }
-        match git_stage_path(&repo_root, &path) {
-            Ok(()) => self.refresh_git_status(),
-            Err(err) => self.status = format!("Stage failed: {err}"),
+        match target {
+            GitTarget::Section { title } if title == "Unstaged" => {
+                self.pending_confirm = Some(PendingConfirm::GitStageAll {
+                    repo_root: repo_root.clone(),
+                });
+                self.focus = Focus::Minibuffer(MinibufferMode::ConfirmGitDiscard);
+                self.minibuffer.prompt = "Stage all unstaged changes? (y/n) ".to_string();
+                self.minibuffer.input.clear();
+                self.minibuffer.candidates.clear();
+                self.minibuffer.selected = 0;
+                self.status = "Stage all unstaged changes? Type y or n".to_string();
+            }
+            GitTarget::File { path, staged, .. } => {
+                if staged {
+                    self.status = "Row is already staged".to_string();
+                    return;
+                }
+                match git_stage_path(&repo_root, &path) {
+                    Ok(()) => self.refresh_git_status(),
+                    Err(err) => self.status = format!("Stage failed: {err}"),
+                }
+            }
+            _ => {
+                self.status = "No file on this row".to_string();
+            }
         }
     }
 
@@ -2563,6 +2609,15 @@ impl App {
                     Err(err) => self.status = format!("Delete branch failed: {err}"),
                 }
             }
+            PendingConfirm::GitStageAll { repo_root } => {
+                match self::git_status::stage_all_unstaged_paths(&repo_root) {
+                    Ok(count) => {
+                        self.refresh_git_status();
+                        self.status = format!("Staged {count} unstaged path(s)");
+                    }
+                    Err(err) => self.status = format!("Stage all failed: {err}"),
+                }
+            }
             PendingConfirm::GitDiscardHunk {
                 repo_root,
                 target,
@@ -2581,6 +2636,22 @@ impl App {
                 self.status = "No pending git discard".to_string();
             }
         }
+    }
+
+    fn git_branch_checkout_candidates(&self, repo_root: &Path) -> Vec<Candidate> {
+        self::git_status::list_local_branch_candidates(repo_root)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|branch| !branch.current)
+            .map(|branch| Candidate {
+                label: branch.name.clone(),
+                annotation: "local branch".to_string(),
+                action: CandidateAction::GitBranchCheckout {
+                    repo_root: repo_root.to_path_buf(),
+                    name: branch.name,
+                },
+            })
+            .collect()
     }
 
     fn poll_terminal_sessions(&mut self) -> bool {

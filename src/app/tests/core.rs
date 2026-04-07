@@ -263,6 +263,34 @@ fn git_status_s_stages_untracked_file() {
 }
 
 #[test]
+fn git_status_s_on_unstaged_header_confirms_and_stages_all_unstaged_paths() {
+    let dir = init_committed_repo();
+    fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
+    fs::write(dir.join("new.txt"), "hello\n").expect("write untracked");
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    move_cursor_to_buffer_line_containing(&mut app, "Unstaged (2)");
+    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::NONE));
+
+    assert_eq!(
+        app.focus,
+        Focus::Minibuffer(MinibufferMode::ConfirmGitDiscard)
+    );
+    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+
+    let status = Command::new("git")
+        .args(["status", "--short"])
+        .current_dir(&dir)
+        .output()
+        .expect("git status");
+    let stdout = String::from_utf8_lossy(&status.stdout);
+    assert!(stdout.contains("A  new.txt"), "actual status: {stdout}");
+    assert!(stdout.contains("M  tracked.txt"), "actual status: {stdout}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn git_status_k_discards_unstaged_tracked_change() {
     let dir = init_committed_repo();
     fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
@@ -675,6 +703,73 @@ fn git_status_branch_popup_n_creates_and_checks_out_branch() {
         .expect("git branch");
     assert_eq!(String::from_utf8_lossy(&branch.stdout).trim(), "feature");
     assert!(app.editor.current().text.to_string().contains("* feature"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_status_branch_popup_b_opens_checkout_picker() {
+    let dir = init_committed_repo();
+    run_git(&dir, &["branch", "topic"]);
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE));
+
+    assert_eq!(
+        app.focus,
+        Focus::Minibuffer(MinibufferMode::GitBranchCheckout)
+    );
+    assert!(app.minibuffer_has_completions());
+    assert_eq!(app.minibuffer.prompt, "git-checkout ");
+    assert!(
+        app.minibuffer
+            .candidates
+            .iter()
+            .any(|candidate| candidate.label == "topic")
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_status_branch_popup_b_checks_out_selected_minibuffer_branch() {
+    let dir = init_committed_repo();
+    run_git(&dir, &["branch", "topic"]);
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE));
+    app.minibuffer.input = "top".to_string();
+    app.refresh_candidates(MinibufferMode::GitBranchCheckout);
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    let branch = Command::new("git")
+        .args(["branch", "--show-current"])
+        .current_dir(&dir)
+        .output()
+        .expect("git branch");
+    assert_eq!(String::from_utf8_lossy(&branch.stdout).trim(), "topic");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_status_branch_checkout_picker_filters_candidates_while_typing() {
+    let dir = init_committed_repo();
+    run_git(&dir, &["branch", "topic"]);
+    run_git(&dir, &["branch", "feature"]);
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('t'), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('o'), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('p'), KeyModifiers::NONE));
+
+    assert_eq!(app.minibuffer.input, "top");
+    assert_eq!(app.minibuffer.candidates.len(), 1);
+    assert_eq!(app.minibuffer.candidates[0].label, "topic");
     let _ = fs::remove_dir_all(dir);
 }
 
