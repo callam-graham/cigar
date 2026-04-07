@@ -2,6 +2,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span, Text};
 use tree_sitter::{Language, Parser};
 use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter};
+use unicode_width::UnicodeWidthChar;
 
 use crate::editor::Buffer;
 use crate::theme::Theme;
@@ -124,12 +125,12 @@ impl SyntaxEngine {
         };
 
         let Some(config) = config else {
-            return Text::from(source.to_string());
+            return expand_tabs(Text::from(source.to_string()));
         };
 
         let mut highlighter = Highlighter::new();
         let Ok(events) = highlighter.highlight(config, source.as_bytes(), None, |_| None) else {
-            return Text::from(source.to_string());
+            return expand_tabs(Text::from(source.to_string()));
         };
 
         let mut style_stack = vec![Style::default()];
@@ -150,12 +151,50 @@ impl SyntaxEngine {
                     let style = *style_stack.last().unwrap_or(&Style::default());
                     push_segment(&mut lines, &source[start..end], style);
                 }
-                Err(_) => return Text::from(source.to_string()),
+                Err(_) => return expand_tabs(Text::from(source.to_string())),
             }
         }
 
-        Text::from(lines)
+        expand_tabs(Text::from(lines))
     }
+}
+
+const TAB_WIDTH: usize = 4;
+
+fn expand_tabs(text: Text<'static>) -> Text<'static> {
+    let lines = text
+        .lines
+        .into_iter()
+        .map(expand_tabs_in_line)
+        .collect::<Vec<_>>();
+    Text::from(lines)
+}
+
+fn expand_tabs_in_line(line: Line<'static>) -> Line<'static> {
+    let mut visual_col = 0usize;
+    let spans = line
+        .spans
+        .into_iter()
+        .map(|span| {
+            let mut expanded = String::new();
+            for ch in span.content.chars() {
+                if ch == '\t' {
+                    let width = (TAB_WIDTH - (visual_col % TAB_WIDTH)).max(1);
+                    expanded.extend(std::iter::repeat_n(' ', width));
+                    visual_col += width;
+                } else {
+                    expanded.push(ch);
+                    visual_col += UnicodeWidthChar::width(ch).unwrap_or(0);
+                }
+            }
+            Span::styled(expanded, span.style)
+        })
+        .collect::<Vec<_>>();
+    let mut out = Line::from(spans).style(line.style);
+    if let Some(alignment) = line.alignment {
+        out = out.alignment(alignment);
+    }
+    out
 }
 
 fn language_key(extension: Option<&str>) -> Option<&'static str> {
@@ -520,6 +559,38 @@ mod tests {
         buffer.text = Rope::from_str("# Heading\n- item\n");
         let highlighted = syntax.highlight_buffer(&buffer, Some("md"));
         assert!(has_non_default_style(&highlighted));
+    }
+
+    #[test]
+    fn markdown_highlight_expands_tabs_before_rendering() {
+        let mut syntax = SyntaxEngine::new(default_theme());
+        let mut buffer = Buffer::empty_for_path(47, PathBuf::from("sample.md"));
+        buffer.text = Rope::from_str("\t- item\n");
+
+        let highlighted = syntax.highlight_buffer(&buffer, Some("md"));
+
+        let rendered = highlighted.lines[0]
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        assert_eq!(rendered, "    - item");
+    }
+
+    #[test]
+    fn plain_text_fallback_expands_tabs_before_rendering() {
+        let mut syntax = SyntaxEngine::new(default_theme());
+        let mut buffer = Buffer::empty_for_path(48, PathBuf::from("sample.txt"));
+        buffer.text = Rope::from_str("a\tb\n");
+
+        let highlighted = syntax.highlight_buffer(&buffer, Some("txt"));
+
+        let rendered = highlighted.lines[0]
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        assert_eq!(rendered, "a   b");
     }
 
     fn has_non_default_style(text: &Text<'_>) -> bool {
