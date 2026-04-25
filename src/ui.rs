@@ -575,7 +575,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Focus::Minibuffer(_) => {
             if let Some(area) = mini_input_area {
                 let x_off = UnicodeWidthStr::width(app.minibuffer.prompt.as_str())
-                    .saturating_add(UnicodeWidthStr::width(app.minibuffer.input.as_str()))
+                    .saturating_add(UnicodeWidthStr::width(
+                        &app.minibuffer.input[..app.minibuffer.cursor_byte_index()],
+                    ))
                     as u16;
                 let x = area
                     .x

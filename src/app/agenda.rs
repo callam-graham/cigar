@@ -910,7 +910,7 @@ impl App {
                 let selected_category = capture.category.clone();
                 self.focus = Focus::Minibuffer(MinibufferMode::AgendaCaptureCategory);
                 self.minibuffer.prompt = "agenda category ".to_string();
-                self.minibuffer.input = selected_category.clone();
+                self.minibuffer.set_input(selected_category.clone());
                 self.refresh_candidates(MinibufferMode::AgendaCaptureCategory);
                 self.minibuffer.selected = self
                     .minibuffer
@@ -1039,7 +1039,8 @@ impl App {
         capture.category = value;
         self.focus = Focus::Minibuffer(MinibufferMode::AgendaCapturePriority);
         self.minibuffer.prompt = "agenda priority ".to_string();
-        self.minibuffer.input = agenda_priority_label(capture.priority).to_string();
+        self.minibuffer
+            .set_input(agenda_priority_label(capture.priority).to_string());
         self.refresh_candidates(MinibufferMode::AgendaCapturePriority);
         self.minibuffer.selected = self
             .minibuffer
@@ -1122,7 +1123,7 @@ impl App {
         }));
         self.focus = Focus::Minibuffer(MinibufferMode::AgendaEditDescription);
         self.minibuffer.prompt = "agenda edit ".to_string();
-        self.minibuffer.input = task.description;
+        self.minibuffer.set_input(task.description);
         self.minibuffer.candidates.clear();
         self.minibuffer.selected = 0;
         self.status = "Edit task description".to_string();
@@ -1156,7 +1157,7 @@ impl App {
         }));
         self.focus = Focus::Minibuffer(MinibufferMode::AgendaEditCategory);
         self.minibuffer.prompt = "agenda category ".to_string();
-        self.minibuffer.input = task.category;
+        self.minibuffer.set_input(task.category);
         self.refresh_candidates(MinibufferMode::AgendaEditCategory);
         self.minibuffer.selected = self
             .minibuffer

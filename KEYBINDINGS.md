@@ -217,6 +217,7 @@ Press `Ctrl+Alt+C`, then one of:
 - `Enter`: Accept current input/selection
 - `Esc`: Cancel minibuffer (or cancel confirmation)
 - `Backspace`: Delete one input character
+- `Left` / `Right`: Move the minibuffer cursor within editable input prompts
 - `Up` / `Down`: Navigate candidates
 - `Tab`: Complete with selected candidate
 - Buffer-close picker: `Space` toggles close-tag, `Enter` closes tagged buffers, `!` starts force-close flow

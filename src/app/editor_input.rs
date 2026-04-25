@@ -121,6 +121,8 @@ enum MinibufferAction {
     Cancel,
     Accept,
     Backspace,
+    MoveLeft,
+    MoveRight,
     MoveUp,
     MoveDown,
     TabComplete,
@@ -791,7 +793,7 @@ impl App {
             MinibufferAction::Cancel => self.cancel_minibuffer("Cancelled"),
             MinibufferAction::Accept => self.accept_minibuffer(mode),
             MinibufferAction::Backspace => {
-                self.minibuffer.input.pop();
+                self.minibuffer.backspace();
                 if matches!(mode, MinibufferMode::JumpCharHint) {
                     if let Some(state) = &mut self.jump {
                         state.input = self.minibuffer.input.clone();
@@ -802,6 +804,8 @@ impl App {
                     self.refresh_minibuffer_state(mode);
                 }
             }
+            MinibufferAction::MoveLeft => self.minibuffer.move_cursor_left(),
+            MinibufferAction::MoveRight => self.minibuffer.move_cursor_right(),
             MinibufferAction::MoveUp => {
                 self.minibuffer.selected = self.minibuffer.selected.saturating_sub(1);
                 if Self::mode_uses_preview(mode) {
@@ -817,7 +821,7 @@ impl App {
             MinibufferAction::TabComplete => {
                 let next = self.selected_minibuffer_completion_text(mode);
                 if let Some(next) = next {
-                    self.minibuffer.input = next;
+                    self.minibuffer.set_input(next);
                     self.refresh_candidates(mode);
                     if Self::mode_uses_virtual_selection(mode) {
                         self.minibuffer.selected = if self.minibuffer.candidates.is_empty() {
@@ -861,7 +865,7 @@ impl App {
             self.open_jump_hint_prompt(ch);
             return;
         }
-        self.minibuffer.input.push(ch);
+        self.minibuffer.insert_char(ch);
         if matches!(mode, MinibufferMode::JumpCharHint) {
             if let Some(state) = &mut self.jump {
                 state.input = self.minibuffer.input.to_lowercase();

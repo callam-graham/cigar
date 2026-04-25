@@ -30,6 +30,8 @@ pub(super) fn classify(
         KeyCode::Esc => MinibufferAction::Cancel,
         KeyCode::Enter => MinibufferAction::Accept,
         KeyCode::Backspace => MinibufferAction::Backspace,
+        KeyCode::Left => MinibufferAction::MoveLeft,
+        KeyCode::Right => MinibufferAction::MoveRight,
         KeyCode::Up if minibuffer_has_completions => MinibufferAction::MoveUp,
         KeyCode::Down if minibuffer_has_completions => MinibufferAction::MoveDown,
         KeyCode::Tab if minibuffer_has_completions => MinibufferAction::TabComplete,

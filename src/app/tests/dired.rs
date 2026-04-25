@@ -329,6 +329,43 @@ fn dired_rename_entry_via_minibuffer_prompt() {
     assert!(new_path.exists());
     assert!(!old_path.exists());
     assert_eq!(app.focus, Focus::Editor);
+    assert_eq!(dired_entry_path_at_cursor(&app), Some(new_path.clone()));
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn dired_rename_minibuffer_supports_visible_cursor_navigation() {
+    let tmp = unique_tmp_dir();
+    let dir = tmp.join("dir");
+    fs::create_dir_all(&dir).expect("mkdir");
+    let old_path = dir.join("old.txt");
+    let new_path = dir.join("old-2.txt");
+    fs::write(&old_path, "x\n").expect("write");
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    move_cursor_to_dired_path(&mut app, &old_path);
+    app.handle_key(key(KeyCode::Char('r'), KeyModifiers::NONE));
+    assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::DiredRename));
+    assert_eq!(app.minibuffer.input, "old.txt");
+    assert_eq!(app.minibuffer.cursor, "old.txt".chars().count());
+
+    for _ in 0..4 {
+        app.handle_key(key(KeyCode::Left, KeyModifiers::NONE));
+    }
+    assert_eq!(app.minibuffer.cursor, 3);
+
+    app.handle_key(key(KeyCode::Right, KeyModifiers::NONE));
+    assert_eq!(app.minibuffer.cursor, 4);
+    app.handle_key(key(KeyCode::Left, KeyModifiers::NONE));
+    assert_eq!(app.minibuffer.cursor, 3);
+
+    app.handle_key(key(KeyCode::Char('-'), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('2'), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    assert!(new_path.exists());
+    assert!(!old_path.exists());
+    assert_eq!(app.focus, Focus::Editor);
     let _ = fs::remove_dir_all(tmp);
 }
 
@@ -488,6 +525,38 @@ fn enter_on_video_launches_mpv() {
         MajorMode::Dired(_)
     ));
     assert_eq!(app.status, format!("Opened {} in mpv", video.display()));
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn enter_on_pdf_launches_evince() {
+    let tmp = unique_tmp_dir();
+    let dir = tmp.join("dir");
+    fs::create_dir_all(&dir).expect("mkdir");
+    let pdf = dir.join("guide.PDF");
+    fs::write(&pdf, "not really a pdf").expect("write pdf");
+
+    let launches = Rc::new(RefCell::new(Vec::new()));
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.external_launcher = Box::new(StubExternalLauncher {
+        launches: launches.clone(),
+        result: Ok(()),
+    });
+
+    move_cursor_to_dired_path(&mut app, &pdf);
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    assert_eq!(
+        launches.borrow().as_slice(),
+        &[("evince".to_string(), pdf.clone())]
+    );
+    assert!(matches!(
+        app.editor.current().major_mode,
+        MajorMode::Dired(_)
+    ));
+    assert_eq!(app.editor.current().path.as_deref(), Some(dir.as_path()));
+    assert_eq!(app.status, format!("Opened {} in evince", pdf.display()));
     let _ = fs::remove_dir_all(tmp);
 }
 

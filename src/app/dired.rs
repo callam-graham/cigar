@@ -24,6 +24,8 @@ const IMAGE_EXTENSIONS: &[&str] = &[
     "avif", "bmp", "gif", "jpeg", "jpg", "png", "svg", "tif", "tiff", "webp",
 ];
 const VIDEO_EXTENSIONS: &[&str] = &["avi", "m4v", "mkv", "mov", "mp4", "mpeg", "mpg", "webm"];
+#[cfg(target_os = "linux")]
+const PDF_EXTENSIONS: &[&str] = &["pdf"];
 
 fn external_media_program(path: &Path) -> Option<&'static str> {
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
@@ -31,6 +33,8 @@ fn external_media_program(path: &Path) -> Option<&'static str> {
         Some("feh")
     } else if VIDEO_EXTENSIONS.contains(&extension.as_str()) {
         Some("mpv")
+    } else if cfg!(target_os = "linux") && PDF_EXTENSIONS.contains(&extension.as_str()) {
+        Some("evince")
     } else {
         None
     }
@@ -696,14 +700,18 @@ impl App {
         }
     }
 
-    pub(super) fn refresh_current_dired_buffer(&mut self) -> Result<()> {
+    fn refresh_current_dired_buffer_with_selection(
+        &mut self,
+        preferred_selected: Option<&Path>,
+    ) -> Result<()> {
         let Some(state) = self.current_dired_state() else {
             return Ok(());
         };
         let cwd = state.cwd.clone();
-        let selected = self
-            .current_dired_entry_index()
-            .and_then(|idx| state.entries.get(idx).map(|entry| entry.path.clone()));
+        let selected = preferred_selected.map(Path::to_path_buf).or_else(|| {
+            self.current_dired_entry_index()
+                .and_then(|idx| state.entries.get(idx).map(|entry| entry.path.clone()))
+        });
         let marks = state
             .entries
             .iter()
@@ -738,6 +746,10 @@ impl App {
         buffer.text_revision = buffer.text_revision.saturating_add(1);
         self.ensure_cursor_visible();
         Ok(())
+    }
+
+    pub(super) fn refresh_current_dired_buffer(&mut self) -> Result<()> {
+        self.refresh_current_dired_buffer_with_selection(None)
     }
 
     pub(super) fn dired_toggle_mark(&mut self) {
@@ -983,7 +995,8 @@ impl App {
         }
         self.focus = Focus::Minibuffer(MinibufferMode::DiredFilter);
         self.minibuffer.prompt = "dired-filter ".to_string();
-        self.minibuffer.input = self.dired_filter_query.clone().unwrap_or_default();
+        self.minibuffer
+            .set_input(self.dired_filter_query.clone().unwrap_or_default());
         self.minibuffer.candidates.clear();
         self.minibuffer.selected = 0;
         self.status = "Type regex to filter dired entries".to_string();
@@ -1171,7 +1184,7 @@ impl App {
         self.pending_dired = Some(PendingDiredAction::Rename { source: entry_path });
         self.focus = Focus::Minibuffer(MinibufferMode::DiredRename);
         self.minibuffer.prompt = format!("Rename {} to: ", entry_name);
-        self.minibuffer.input = entry_name;
+        self.minibuffer.set_input(entry_name);
         self.minibuffer.candidates.clear();
         self.minibuffer.selected = 0;
         self.status = "Type new file name and press Enter".to_string();
@@ -1210,7 +1223,7 @@ impl App {
         match self.fs.move_path(&source, &destination) {
             Ok(()) => {
                 self.invalidate_project_search_cache();
-                let _ = self.refresh_current_dired_buffer();
+                let _ = self.refresh_current_dired_buffer_with_selection(Some(&destination));
                 self.focus = Focus::Editor;
                 self.status = format!("Renamed to {}", destination.display());
             }

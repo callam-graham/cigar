@@ -232,6 +232,7 @@ pub struct MinibufferState {
     pub input: String,
     pub candidates: Vec<Candidate>,
     pub selected: usize,
+    pub cursor: usize,
 }
 
 impl MinibufferState {
@@ -241,7 +242,68 @@ impl MinibufferState {
             input: String::new(),
             candidates: Vec::new(),
             selected: 0,
+            cursor: 0,
         }
+    }
+
+    fn len_chars(&self) -> usize {
+        self.input.chars().count()
+    }
+
+    fn clamp_cursor(&mut self) {
+        self.cursor = self.cursor.min(self.len_chars());
+    }
+
+    pub(crate) fn set_cursor_to_end(&mut self) {
+        self.cursor = self.len_chars();
+    }
+
+    pub(crate) fn set_input(&mut self, input: String) {
+        self.input = input;
+        self.set_cursor_to_end();
+    }
+
+    fn move_cursor_left(&mut self) {
+        self.clamp_cursor();
+        self.cursor = self.cursor.saturating_sub(1);
+    }
+
+    fn move_cursor_right(&mut self) {
+        self.clamp_cursor();
+        if self.cursor < self.len_chars() {
+            self.cursor += 1;
+        }
+    }
+
+    pub(crate) fn cursor_byte_index(&self) -> usize {
+        self.input
+            .char_indices()
+            .nth(self.cursor)
+            .map(|(idx, _)| idx)
+            .unwrap_or(self.input.len())
+    }
+
+    fn insert_char(&mut self, ch: char) {
+        self.clamp_cursor();
+        let byte_idx = self.cursor_byte_index();
+        self.input.insert(byte_idx, ch);
+        self.cursor += 1;
+    }
+
+    fn backspace(&mut self) {
+        self.clamp_cursor();
+        if self.cursor == 0 {
+            return;
+        }
+        let start = self
+            .input
+            .char_indices()
+            .nth(self.cursor - 1)
+            .map(|(idx, _)| idx)
+            .unwrap_or(0);
+        let end = self.cursor_byte_index();
+        self.input.drain(start..end);
+        self.cursor -= 1;
     }
 }
 
@@ -1365,6 +1427,7 @@ impl App {
         self.minibuffer.input.clear();
         self.minibuffer.candidates.clear();
         self.minibuffer.selected = 0;
+        self.minibuffer.cursor = 0;
     }
 
     fn open_file_at_point(&mut self) {
@@ -1381,14 +1444,15 @@ impl App {
     fn open_lsp_start_prompt(&mut self) {
         self.focus = Focus::Minibuffer(MinibufferMode::LspStart);
         self.minibuffer.prompt = "lsp-start ".to_string();
-        self.minibuffer.input = self
-            .editor
-            .current()
-            .path
-            .as_deref()
-            .and_then(Self::preferred_lsp_command_for_path)
-            .unwrap_or_default()
-            .to_string();
+        self.minibuffer.set_input(
+            self.editor
+                .current()
+                .path
+                .as_deref()
+                .and_then(Self::preferred_lsp_command_for_path)
+                .unwrap_or_default()
+                .to_string(),
+        );
         self.minibuffer.candidates.clear();
         self.minibuffer.selected = 0;
     }
@@ -1437,7 +1501,7 @@ impl App {
         } else {
             "git-commit ".to_string()
         };
-        self.minibuffer.input = initial_message;
+        self.minibuffer.set_input(initial_message);
         self.minibuffer.candidates.clear();
         self.minibuffer.selected = 0;
         self.status = if amend {
