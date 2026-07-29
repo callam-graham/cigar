@@ -1,0 +1,19 @@
+name: Cigar CI
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: linux-amd64
+    container:
+      image: docker.io/library/rust:1-bookworm
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked
+      - run: cargo build --locked --release
+      - name: Package Debian artifact when packaging exists
+        run: if [ -x packaging/debian/build.sh ]; then packaging/debian/build.sh; fi
+      - name: Package Arch artifact when packaging exists
+        run: if [ -x packaging/arch/build.sh ]; then packaging/arch/build.sh; fi
