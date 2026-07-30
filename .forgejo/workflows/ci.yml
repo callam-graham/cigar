@@ -1,66 +1,33 @@
-name: Cigar build and package
+name: Cigar build and publish
 
 on:
   push:
     branches: [master, main]
-  pull_request:
   workflow_dispatch:
 
 jobs:
-  build:
+  build-and-publish:
     runs-on: linux-amd64
     container:
-      image: docker.io/library/rust:1-bookworm
+      image: docker.io/library/node:22-bookworm
     steps:
       - uses: actions/checkout@v4
-      - name: Install Debian packaging tools
-        run: apt-get update && apt-get install -y --no-install-recommends dpkg-dev
-      - name: Test
-        run: cargo test --locked
-      - name: Build release
-        run: cargo build --locked --release
+      - name: Install build and packaging tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends curl build-essential dpkg-dev openssh-client tar gzip
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          . "$HOME/.cargo/env"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Test and build
+        run: |
+          . "$HOME/.cargo/env"
+          cargo test --locked
+          cargo build --locked --release
       - name: Build Debian package
         run: packaging/debian/build.sh
-      - name: Upload Debian package
-        uses: actions/upload-artifact@v3
-        with:
-          name: cigar-debian
-          path: dist/*.deb
-
-  arch:
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-    needs: build
-    runs-on: linux-amd64
-    container:
-      image: docker.io/library/archlinux:base
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install Arch packaging tools
-        run: pacman -Sy --noconfirm base-devel rust
       - name: Build Arch package
         run: packaging/arch/build.sh
-      - uses: actions/upload-artifact@v3
-        with:
-          name: cigar-arch
-          path: dist/*.pkg.tar.*
-
-  publish:
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-    needs: [build, arch]
-    runs-on: linux-amd64
-    container:
-      image: docker.io/library/debian:13
-    steps:
-      - uses: actions/download-artifact@v3
-        with:
-          name: cigar-debian
-          path: dist
-      - uses: actions/download-artifact@v3
-        with:
-          name: cigar-arch
-          path: dist
-      - name: Install SSH client
-        run: apt-get update && apt-get install -y --no-install-recommends openssh-client
       - name: Publish packages
         env:
           REPO_SSH_PRIVATE_KEY: ${{ secrets.REPO_SSH_PRIVATE_KEY }}
@@ -71,5 +38,5 @@ jobs:
           chmod 600 ~/.ssh/repo_key
           ssh-keyscan -H repo.example.com >> ~/.ssh/known_hosts
           scp -i ~/.ssh/repo_key dist/*.deb root@repo.example.com:/srv/repo/debian/pool/
-          scp -i ~/.ssh/repo_key dist/*.pkg.tar.* root@repo.example.com:/srv/repo/arch/x86_64/
+          scp -i ~/.ssh/repo_key dist/*.pkg.tar.gz root@repo.example.com:/srv/repo/arch/x86_64/
           ssh -i ~/.ssh/repo_key root@repo.example.com /usr/local/sbin/generate-repo-metadata
