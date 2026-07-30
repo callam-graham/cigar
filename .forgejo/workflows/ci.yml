@@ -31,7 +31,7 @@ jobs:
         run: packaging/debian/build.sh
       - name: Build Arch package
         run: packaging/arch/build.sh
-      - name: Publish packages
+      - name: Publish packages over Tailscale SSH
         env:
           REPO_SSH_PRIVATE_KEY: ${{ secrets.REPO_SSH_PRIVATE_KEY }}
         run: |
@@ -40,6 +40,6 @@ jobs:
           printf '%s\n' "$REPO_SSH_PRIVATE_KEY" > ~/.ssh/repo_key
           chmod 600 ~/.ssh/repo_key
           ssh-keyscan -H "$REPO_HOST" >> ~/.ssh/known_hosts
-          scp -i ~/.ssh/repo_key dist/*.deb root@"$REPO_HOST":/srv/repo/debian/pool/
-          scp -i ~/.ssh/repo_key dist/*.pkg.tar.gz root@"$REPO_HOST":/srv/repo/arch/x86_64/
-          ssh -i ~/.ssh/repo_key root@"$REPO_HOST" /usr/local/sbin/generate-repo-metadata
+          scp -i ~/.ssh/repo_key dist/*.deb repo-publisher@"$REPO_HOST":/srv/repo/debian/pool/
+          scp -i ~/.ssh/repo_key dist/*.pkg.tar.gz repo-publisher@"$REPO_HOST":/srv/repo/arch/x86_64/
+          ssh -i ~/.ssh/repo_key repo-publisher@"$REPO_HOST" sudo -n /usr/local/sbin/generate-repo-metadata
