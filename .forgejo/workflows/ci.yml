@@ -5,6 +5,9 @@ on:
     branches: [master, main]
   workflow_dispatch:
 
+env:
+  REPO_HOST: repo.example.com
+
 jobs:
   build-and-publish:
     runs-on: linux-amd64
@@ -36,7 +39,7 @@ jobs:
           install -d -m 700 ~/.ssh
           printf '%s\n' "$REPO_SSH_PRIVATE_KEY" > ~/.ssh/repo_key
           chmod 600 ~/.ssh/repo_key
-          ssh-keyscan -H repo.example.com >> ~/.ssh/known_hosts
-          scp -i ~/.ssh/repo_key dist/*.deb root@repo.example.com:/srv/repo/debian/pool/
-          scp -i ~/.ssh/repo_key dist/*.pkg.tar.gz root@repo.example.com:/srv/repo/arch/x86_64/
-          ssh -i ~/.ssh/repo_key root@repo.example.com /usr/local/sbin/generate-repo-metadata
+          ssh-keyscan -H "$REPO_HOST" >> ~/.ssh/known_hosts
+          scp -i ~/.ssh/repo_key dist/*.deb root@"$REPO_HOST":/srv/repo/debian/pool/
+          scp -i ~/.ssh/repo_key dist/*.pkg.tar.gz root@"$REPO_HOST":/srv/repo/arch/x86_64/
+          ssh -i ~/.ssh/repo_key root@"$REPO_HOST" /usr/local/sbin/generate-repo-metadata
