@@ -988,6 +988,82 @@ fn dired_paste_skips_existing_destination_entries() {
 }
 
 #[test]
+fn dired_copy_paste_in_same_directory_creates_numbered_file_duplicates() {
+    let tmp = unique_tmp_dir();
+    let source = tmp.join("report.txt");
+    fs::write(&source, "report\n").expect("write source");
+    fs::write(tmp.join("report_copy.txt"), "existing\n").expect("write collision");
+
+    let mut app = App::new_with_initial_path(Some(tmp.clone())).expect("app");
+    move_cursor_to_dired_path(&mut app, &source);
+    app.handle_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    app.handle_key(key(KeyCode::Char('v'), KeyModifiers::CONTROL));
+
+    assert_eq!(
+        fs::read_to_string(tmp.join("report_copy_2.txt")).expect("read duplicate"),
+        "report\n"
+    );
+    assert!(app.status.contains("Copied 1"));
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn dired_copy_paste_in_same_directory_uses_sensible_directory_name() {
+    let tmp = unique_tmp_dir();
+    let source = tmp.join("assets");
+    fs::create_dir_all(&source).expect("mkdir source");
+    fs::write(source.join("logo.txt"), "logo\n").expect("write nested");
+
+    let mut app = App::new_with_initial_path(Some(tmp.clone())).expect("app");
+    move_cursor_to_dired_path(&mut app, &source);
+    app.handle_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    app.handle_key(key(KeyCode::Char('v'), KeyModifiers::CONTROL));
+
+    assert_eq!(
+        fs::read_to_string(tmp.join("assets_copy/logo.txt")).expect("read duplicate"),
+        "logo\n"
+    );
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn leader_popup_and_dired_help_reflect_their_distinct_contexts() {
+    let tmp = unique_tmp_dir();
+    fs::write(tmp.join("a.txt"), "x\n").expect("write");
+    let mut app = App::new_with_initial_path(Some(tmp.clone())).expect("app");
+
+    app.handle_key(key(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ));
+    assert_eq!(app.leader_popup_title(), "Leader");
+    assert!(
+        app.leader_popup_entries()
+            .iter()
+            .any(|entry| entry.contains("find-file"))
+    );
+    assert!(
+        !app.leader_popup_entries()
+            .iter()
+            .any(|entry| entry.contains("dotfiles"))
+    );
+
+    app.handle_key(key(KeyCode::Char('?'), KeyModifiers::NONE));
+    assert_eq!(app.leader_popup_title(), "Dired Keybinds");
+    assert!(
+        app.leader_popup_entries()
+            .iter()
+            .any(|entry| entry.contains("dotfiles"))
+    );
+    assert!(
+        !app.leader_popup_entries()
+            .iter()
+            .any(|entry| entry.contains("find-file"))
+    );
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
 fn dired_recursive_copy_and_delete_directory_tree() {
     let tmp = unique_tmp_dir();
     let source = tmp.join("source");

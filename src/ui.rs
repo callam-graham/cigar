@@ -334,8 +334,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             let inner = block.inner(preview_area);
             frame.render_widget(block, preview_area);
             let preview = app
-                .dired_preview_text()
+                .dired_preview_text_for_buffer(buffer_idx)
                 .unwrap_or_else(|| Text::from("(preview unavailable)"));
+            frame.render_widget(Clear, inner);
             frame.render_widget(Paragraph::new(preview), inner);
         }
     }
@@ -574,11 +575,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
         Focus::Minibuffer(_) => {
             if let Some(area) = mini_input_area {
-                let x_off = UnicodeWidthStr::width(app.minibuffer.prompt.as_str())
-                    .saturating_add(UnicodeWidthStr::width(
+                let x_off = UnicodeWidthStr::width(app.minibuffer.prompt.as_str()).saturating_add(
+                    UnicodeWidthStr::width(
                         &app.minibuffer.input[..app.minibuffer.cursor_byte_index()],
-                    ))
-                    as u16;
+                    ),
+                ) as u16;
                 let x = area
                     .x
                     .saturating_add(x_off.min(area.width.saturating_sub(1)));
@@ -908,8 +909,11 @@ fn dired_name_style(app: &App, style_key: DiredStyleKey) -> Style {
 }
 
 fn draw_leader_popup(frame: &mut Frame, app: &App) {
+    let entries = app.leader_popup_entries();
     let width = 50u16.min(frame.area().width.saturating_sub(2));
-    let height = 18u16.min(frame.area().height.saturating_sub(2));
+    let height = (entries.len() as u16 + 2)
+        .min(frame.area().height.saturating_sub(2))
+        .max(3);
     let area = Rect {
         x: frame
             .area()
@@ -930,7 +934,6 @@ fn draw_leader_popup(frame: &mut Frame, app: &App) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let entries = app.leader_popup_entries();
     let items = entries
         .into_iter()
         .take(inner.height as usize)
@@ -1568,11 +1571,13 @@ fn status_left_text(
 
 #[cfg(test)]
 mod tests {
-    use super::{agenda_text, dired_text, status_left_text};
+    use super::{agenda_text, dired_text, draw, status_left_text};
     use crate::app::App;
-    use crate::editor::{AgendaPriority, AgendaRow, AgendaTask, Buffer, DiredEntry};
+    use crate::editor::{AgendaPriority, AgendaRow, AgendaTask, Buffer, DiredEntry, MajorMode};
     use crate::text_metrics::char_col_to_screen_col;
+    use ratatui::{Terminal, backend::TestBackend};
     use ropey::Rope;
+    use std::fs;
     use std::path::PathBuf;
 
     #[test]
@@ -1673,5 +1678,51 @@ mod tests {
         assert!(task_text.contains("[x]"));
         assert!(task_text.contains("Ship release"));
         assert!(task_text.contains("high"));
+    }
+
+    #[test]
+    fn dired_preview_redraw_clears_longer_previous_content() {
+        let dir = std::env::temp_dir().join(format!("cigar-preview-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let long_path = dir.join("a-long.txt");
+        let short_path = dir.join("b-short.txt");
+        fs::write(&long_path, "STALE-MARKER\n".repeat(30)).expect("write long");
+        fs::write(&short_path, "short\n").expect("write short");
+        let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+
+        let entry_line = |app: &App, path: &std::path::Path| {
+            let MajorMode::Dired(state) = &app.editor.current().major_mode else {
+                panic!("expected dired")
+            };
+            state
+                .entries
+                .iter()
+                .position(|entry| entry.path == path)
+                .expect("entry")
+        };
+        let long_line = entry_line(&app, &long_path);
+        app.editor.current_mut().set_cursor_line_col(long_line, 0);
+        terminal
+            .draw(|frame| draw(frame, &mut app))
+            .expect("draw long");
+
+        let short_line = entry_line(&app, &short_path);
+        app.editor.current_mut().set_cursor_line_col(short_line, 0);
+        terminal
+            .draw(|frame| draw(frame, &mut app))
+            .expect("draw short");
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(rendered.contains("short"));
+        assert!(!rendered.contains("STALE-MARKER"));
+        let _ = fs::remove_dir_all(dir);
     }
 }

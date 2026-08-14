@@ -1802,7 +1802,7 @@ fn restore_head_entry_to_worktree(
             }
             #[cfg(not(unix))]
             {
-                std::fs::write(&full_path, blob.data)?;
+                std::fs::write(&full_path, &blob.data)?;
             }
         }
         _ => return Err(anyhow!("Unsupported entry kind for discard")),

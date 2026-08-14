@@ -24,7 +24,6 @@ const IMAGE_EXTENSIONS: &[&str] = &[
     "avif", "bmp", "gif", "jpeg", "jpg", "png", "svg", "tif", "tiff", "webp",
 ];
 const VIDEO_EXTENSIONS: &[&str] = &["avi", "m4v", "mkv", "mov", "mp4", "mpeg", "mpg", "webm"];
-#[cfg(target_os = "linux")]
 const PDF_EXTENSIONS: &[&str] = &["pdf"];
 
 fn external_media_program(path: &Path) -> Option<&'static str> {
@@ -310,6 +309,31 @@ fn should_preview_file(entry: &DiredEntry) -> bool {
 
 pub fn validate_transfer(source: &Path, destination: &Path) -> bool {
     source.exists() && source != destination && !destination.exists()
+}
+
+fn duplicate_destination(fs: &dyn FileSystem, source: &Path, target_dir: &Path) -> PathBuf {
+    let stem = source
+        .file_stem()
+        .or_else(|| source.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "copy".to_string());
+    let extension = source.extension().map(|ext| ext.to_string_lossy());
+    (1usize..)
+        .map(|copy_number| {
+            let suffix = if copy_number == 1 {
+                "_copy".to_string()
+            } else {
+                format!("_copy_{copy_number}")
+            };
+            let mut name = format!("{stem}{suffix}");
+            if let Some(extension) = &extension {
+                name.push('.');
+                name.push_str(extension);
+            }
+            target_dir.join(name)
+        })
+        .find(|path| !fs.path_exists(path))
+        .unwrap_or_else(|| target_dir.join(format!("{stem}_copy")))
 }
 
 #[cfg(windows)]
@@ -835,9 +859,15 @@ impl App {
         }
     }
 
-    pub(crate) fn dired_preview_text(&self) -> Option<Text<'static>> {
-        let index = self.current_dired_entry_index()?;
-        let state = self.current_dired_state()?;
+    pub(crate) fn dired_preview_text_for_buffer(
+        &self,
+        buffer_index: usize,
+    ) -> Option<Text<'static>> {
+        let buffer = self.editor.buffers.get(buffer_index)?;
+        let index = buffer.line_col().0;
+        let MajorMode::Dired(state) = &buffer.major_mode else {
+            return None;
+        };
         let entry = state.entries.get(index)?;
         if entry.is_dir {
             let mut names = fs::read_dir(&entry.path)
@@ -1099,7 +1129,10 @@ impl App {
                 skipped += 1;
                 continue;
             };
-            let destination = target_dir.join(name);
+            let mut destination = target_dir.join(name);
+            if mode == FileClipboardMode::Copy && destination == source {
+                destination = duplicate_destination(self.fs.as_ref(), &source, &target_dir);
+            }
             if !validate_transfer(&source, &destination) {
                 skipped += 1;
                 continue;

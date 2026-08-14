@@ -984,7 +984,16 @@ impl App {
     pub fn leader_popup_title(&self) -> &'static str {
         match self.pending_input {
             PendingInput::LeaderExpand => "Leader x",
-            PendingInput::ShowKeybinds => "Keybinds",
+            PendingInput::LeaderHelp | PendingInput::ShowKeybinds => {
+                match &self.editor.current().major_mode {
+                    MajorMode::Text => "Text Keybinds",
+                    MajorMode::Dired(_) => "Dired Keybinds",
+                    MajorMode::Agenda(_) => "Agenda Keybinds",
+                    MajorMode::Terminal(_) => "Terminal Keybinds",
+                    MajorMode::GitStatus(_) => "Git Status Keybinds",
+                    MajorMode::GitDiff(_) => "Git Diff Keybinds",
+                }
+            }
             PendingInput::GitCommitPopup => "Git Commit",
             PendingInput::GitBranchPopup => "Git Branch",
             PendingInput::GitRemotePopup => "Git Remote",
@@ -1030,18 +1039,30 @@ impl App {
                 "Esc          cancel",
             ];
         }
+        if matches!(self.pending_input, PendingInput::Leader) {
+            return vec![
+                "?            leader help",
+                "%            select whole buffer",
+                "a / k        agenda / capture",
+                "n / N        new-note / lines",
+                "C-A-n        file at point",
+                "c / C-c      find-file / buffers",
+                "r            ripgrep",
+                "C-v          query-replace",
+                "l            goto-line",
+                "x            expand-region submenu",
+                "h / v        split h / v",
+                "arrows       move split focus",
+                "q / Esc      quit / cancel",
+            ];
+        }
         let mut entries = vec![
-            "?            show this help",
-            "%            select whole buffer",
-            "a / k        agenda / capture",
-            "n / N        new-note / lines",
-            "C-A-n        file at point",
-            "c / C-c      find-file / buffers",
-            "r            ripgrep",
-            "C-v          query-replace",
-            "l            goto-line",
-            "x            expand-region submenu",
-            "h / v        split h / v",
+            "C-q          quit",
+            "M-x / F4     commands",
+            "F5 / F8      close split / buffers",
+            "F6 / F7      git status / terminal",
+            "C-A-c        leader",
+            "?            mode help",
         ];
         if self.editor.current().is_text_mode() {
             entries.extend([
@@ -1054,7 +1075,13 @@ impl App {
             ]);
         } else if self.editor.current().is_dired_mode() {
             entries.extend([
-                "s            sort files",
+                "Enter/←/→    open / parent",
+                "↑/↓/Pg/Home  navigate entries",
+                "c / C        copy name / path",
+                "C-c/x/v      copy / cut / paste files",
+                "a / r / D    add / rename / delete",
+                "f / s        filter / sort",
+                "z / Z        zip / tar.gz",
                 "g            dired goto",
                 ". / t        dotfiles / details",
                 "Space        mark entry",
@@ -1064,6 +1091,8 @@ impl App {
             entries.extend([
                 "Enter        open source task",
                 "t            toggle done",
+                "d/c/e/l      due/category/edit/link",
+                "a            capture task",
                 "g            refresh agenda",
             ]);
         } else if self.editor.current().is_git_status_mode() {

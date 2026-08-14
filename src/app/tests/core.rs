@@ -2374,3 +2374,27 @@ fn leader_x_opens_expand_region_submenu() {
             .any(|entry| entry.contains("function"))
     );
 }
+
+#[test]
+fn leader_popup_transitions_to_expand_submenu_entries() {
+    let mut app = App::new().expect("app");
+    app.handle_key(key(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ));
+    assert!(
+        app.leader_popup_entries()
+            .iter()
+            .any(|entry| entry.contains("find-file"))
+    );
+
+    app.handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE));
+    let entries = app.leader_popup_entries();
+    assert_eq!(app.leader_popup_title(), "Leader x");
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.contains("expand function"))
+    );
+    assert!(!entries.iter().any(|entry| entry.contains("find-file")));
+}
