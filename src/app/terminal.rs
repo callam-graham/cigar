@@ -6,7 +6,7 @@ use std::process::Command as ProcessCommand;
 #[cfg(target_os = "linux")]
 use std::process::Stdio;
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -23,6 +23,7 @@ use crate::app::AppEvent;
 const DEFAULT_TERMINAL_ROWS: u16 = 24;
 const DEFAULT_TERMINAL_COLS: u16 = 80;
 const TERMINAL_SCROLLBACK: usize = 10_000;
+const TERMINAL_OUTPUT_QUEUE_CAPACITY: usize = 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub enum TerminalCommand {
@@ -76,6 +77,8 @@ struct TerminalScreen {
     scrollback: VecDeque<Vec<TerminalCell>>,
     saved_cursor: (usize, usize),
     pen: TerminalStyleState,
+    parse_state: ParseState,
+    pending_text: Vec<u8>,
 }
 
 struct ScreenState {
@@ -96,10 +99,44 @@ enum ParseState {
     OscEscape,
 }
 
+impl Default for ParseState {
+    fn default() -> Self {
+        Self::Ground
+    }
+}
+
 #[derive(Default)]
 struct TerminalReaderState {
-    output: Vec<u8>,
+    output: VecDeque<u8>,
     exited: bool,
+    wake_pending: bool,
+    reader_error: Option<String>,
+}
+
+fn take_output_batch(state: &mut TerminalReaderState, budget: usize) -> Vec<u8> {
+    let count = state.output.len().min(budget);
+    state.output.drain(..count).collect()
+}
+
+fn update_wake_after_drain(state: &mut TerminalReaderState, drained: bool) -> bool {
+    if !drained {
+        return false;
+    }
+    state.wake_pending = false;
+    if state.output.is_empty() {
+        false
+    } else {
+        state.wake_pending = true;
+        true
+    }
+}
+
+fn queue_output(state: &mut TerminalReaderState, bytes: &[u8], capacity: usize) -> (usize, bool) {
+    let count = bytes.len().min(capacity.saturating_sub(state.output.len()));
+    state.output.extend(&bytes[..count]);
+    let should_wake = count > 0 && !state.wake_pending;
+    state.wake_pending |= should_wake;
+    (count, should_wake)
 }
 
 pub struct TerminalSession {
@@ -107,10 +144,12 @@ pub struct TerminalSession {
     writer: Box<dyn Write + Send>,
     child: Box<dyn Child + Send>,
     screen: TerminalScreen,
-    reader_state: Arc<Mutex<TerminalReaderState>>,
+    reader_state: Arc<(Mutex<TerminalReaderState>, Condvar)>,
+    wake_tx: Sender<AppEvent>,
     last_view: TerminalView,
     exited: bool,
     reaped: bool,
+    failure: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -224,6 +263,8 @@ impl TerminalScreen {
             scrollback: VecDeque::new(),
             saved_cursor: (0, 0),
             pen: TerminalStyleState::default(),
+            parse_state: ParseState::Ground,
+            pending_text: Vec::new(),
         }
     }
 
@@ -236,8 +277,8 @@ impl TerminalScreen {
     }
 
     fn process(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
-        let mut state = ParseState::Ground;
-        let mut pending = Vec::new();
+        let mut state = std::mem::take(&mut self.parse_state);
+        let mut pending = std::mem::take(&mut self.pending_text);
         let mut responses = Vec::new();
         for &byte in bytes {
             match &mut state {
@@ -339,8 +380,30 @@ impl TerminalScreen {
                 }
             }
         }
-        self.flush_text(&mut pending);
+        if matches!(state, ParseState::Ground) {
+            self.flush_complete_text(&mut pending);
+        }
+        self.parse_state = state;
+        self.pending_text = pending;
         responses
+    }
+
+    fn flush_complete_text(&mut self, pending: &mut Vec<u8>) {
+        if pending.is_empty() {
+            return;
+        }
+        match std::str::from_utf8(pending) {
+            Ok(_) => self.flush_text(pending),
+            Err(err) if err.error_len().is_none() => {
+                let complete = err.valid_up_to();
+                if complete > 0 {
+                    let suffix = pending.split_off(complete);
+                    self.flush_text(pending);
+                    *pending = suffix;
+                }
+            }
+            Err(_) => self.flush_text(pending),
+        }
     }
 
     fn visible_end(&self) -> usize {
@@ -545,6 +608,8 @@ impl TerminalScreen {
         self.scrollback.clear();
         self.saved_cursor = (0, 0);
         self.pen = TerminalStyleState::default();
+        self.parse_state = ParseState::Ground;
+        self.pending_text.clear();
     }
 
     fn handle_csi(&mut self, params: &str, final_byte: char) -> Option<Vec<u8>> {
@@ -951,33 +1016,63 @@ impl TerminalSession {
             .master
             .try_clone_reader()
             .context("failed to open terminal reader")?;
-        let reader_state = Arc::new(Mutex::new(TerminalReaderState {
-            output: Vec::with_capacity(8192),
-            exited: false,
-        }));
+        let reader_state = Arc::new((
+            Mutex::new(TerminalReaderState {
+                output: VecDeque::with_capacity(8192),
+                exited: false,
+                wake_pending: false,
+                reader_error: None,
+            }),
+            Condvar::new(),
+        ));
         let shared_state = Arc::clone(&reader_state);
+        let reader_wake_tx = wake_tx.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => {
-                        if let Ok(mut state) = shared_state.lock() {
+                        let (lock, _) = &*shared_state;
+                        if let Ok(mut state) = lock.lock() {
                             state.exited = true;
+                            if !state.wake_pending {
+                                state.wake_pending = true;
+                                let _ = reader_wake_tx.send(AppEvent::TerminalWake);
+                            }
                         }
-                        let _ = wake_tx.send(AppEvent::TerminalWake);
                         break;
                     }
                     Ok(n) => {
-                        if let Ok(mut state) = shared_state.lock() {
-                            state.output.extend_from_slice(&buf[..n]);
+                        let (lock, space_available) = &*shared_state;
+                        let mut offset = 0;
+                        while offset < n {
+                            let Ok(state) = lock.lock() else { return };
+                            let Ok(mut state) = space_available.wait_while(state, |state| {
+                                state.output.len() >= TERMINAL_OUTPUT_QUEUE_CAPACITY
+                            }) else {
+                                return;
+                            };
+                            let (count, should_wake) = queue_output(
+                                &mut state,
+                                &buf[offset..n],
+                                TERMINAL_OUTPUT_QUEUE_CAPACITY,
+                            );
+                            offset += count;
+                            if should_wake {
+                                let _ = reader_wake_tx.send(AppEvent::TerminalWake);
+                            }
                         }
-                        let _ = wake_tx.send(AppEvent::TerminalWake);
                     }
-                    Err(_) => {
-                        if let Ok(mut state) = shared_state.lock() {
+                    Err(err) => {
+                        let (lock, _) = &*shared_state;
+                        if let Ok(mut state) = lock.lock() {
                             state.exited = true;
+                            state.reader_error = Some(format!("reader failed: {err}"));
+                            if !state.wake_pending {
+                                state.wake_pending = true;
+                                let _ = reader_wake_tx.send(AppEvent::TerminalWake);
+                            }
                         }
-                        let _ = wake_tx.send(AppEvent::TerminalWake);
                         break;
                     }
                 }
@@ -992,9 +1087,11 @@ impl TerminalSession {
             child,
             screen,
             reader_state,
+            wake_tx,
             last_view,
             exited: false,
             reaped: false,
+            failure: None,
         })
     }
 
@@ -1035,12 +1132,29 @@ impl TerminalSession {
         Ok(())
     }
 
-    pub fn poll(&mut self) -> bool {
+    pub fn pending_output_len(&self) -> usize {
+        let (lock, _) = &*self.reader_state;
+        lock.lock().map(|state| state.output.len()).unwrap_or(0)
+    }
+
+    pub fn poll(&mut self, byte_budget: usize) -> bool {
         let mut changed = false;
         let mut output = Vec::new();
-        if let Ok(mut state) = self.reader_state.lock() {
-            if !state.output.is_empty() {
-                std::mem::swap(&mut output, &mut state.output);
+        let mut rearm_wake = false;
+        let (lock, space_available) = &*self.reader_state;
+        if let Ok(mut state) = lock.lock() {
+            if !state.output.is_empty() && byte_budget > 0 {
+                output = take_output_batch(&mut state, byte_budget);
+                changed = true;
+                space_available.notify_one();
+                // The notification which led to this poll has been consumed.
+                rearm_wake = update_wake_after_drain(&mut state, true);
+            }
+            if state.output.is_empty() {
+                state.wake_pending = false;
+            }
+            if let Some(error) = state.reader_error.take() {
+                self.failure.get_or_insert(error);
                 changed = true;
             }
             if state.exited && !self.exited {
@@ -1048,18 +1162,31 @@ impl TerminalSession {
                 changed = true;
             }
         }
+        if rearm_wake {
+            let _ = self.wake_tx.send(AppEvent::TerminalWake);
+        }
         let mut responses = Vec::new();
         if !output.is_empty() {
             responses = self.screen.process(&output);
         }
         let mut wrote_response = false;
         for response in responses {
-            if self.writer.write_all(&response).is_ok() {
-                wrote_response = true;
+            match self.writer.write_all(&response) {
+                Ok(()) => wrote_response = true,
+                Err(err) => {
+                    self.failure
+                        .get_or_insert_with(|| format!("response write failed: {err}"));
+                    changed = true;
+                    break;
+                }
             }
         }
         if wrote_response {
-            let _ = self.writer.flush();
+            if let Err(err) = self.writer.flush() {
+                self.failure
+                    .get_or_insert_with(|| format!("response flush failed: {err}"));
+                changed = true;
+            }
         }
         if self.reap_child() {
             changed = true;
@@ -1082,6 +1209,10 @@ impl TerminalSession {
         self.exited
     }
 
+    pub fn failure(&self) -> Option<&str> {
+        self.failure.as_deref()
+    }
+
     fn reap_child(&mut self) -> bool {
         if self.reaped {
             return false;
@@ -1093,7 +1224,14 @@ impl TerminalSession {
                 true
             }
             Ok(None) => false,
-            Err(_) => false,
+            Err(err) => {
+                if self.failure.is_none() {
+                    self.failure = Some(format!("child reap failed: {err}"));
+                    true
+                } else {
+                    false
+                }
+            }
         }
     }
 }
@@ -1482,6 +1620,91 @@ mod tests {
     }
 
     #[test]
+    fn terminal_parser_preserves_escape_sequences_across_chunks() {
+        let cases: &[&[&[u8]]] = &[
+            &[b"\x1b", b"7abc\x1b", b"8Z"],
+            &[b"\x1b[", b"2;3", b"H", b"X"],
+            &[b"\x1b]0;ti", b"tle\x1b", b"\\", b"prompt"],
+            &[b"\x1b]0;ti", b"tle", b"\x07", b"prompt"],
+        ];
+        let expected = ["Zbc", "  X", "prompt", "prompt"];
+
+        for (chunks, expected) in cases.iter().zip(expected) {
+            let mut screen = TerminalScreen::new(4, 16);
+            for chunk in *chunks {
+                screen.process(chunk);
+            }
+            let lines = screen.render_lines(0, 2);
+            let rendered = lines
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(rendered.contains(expected), "rendered {rendered:?}");
+        }
+    }
+
+    #[test]
+    fn terminal_parser_preserves_multibyte_utf8_across_every_boundary() {
+        for text in ["¢", "€", "😀"] {
+            for split in 1..text.len() {
+                let mut screen = TerminalScreen::new(2, 8);
+                screen.process(&text.as_bytes()[..split]);
+                screen.process(&text.as_bytes()[split..]);
+                let lines = screen.render_lines(0, 1);
+                assert_eq!(lines[0].spans[0].content.as_ref(), text, "split {split}");
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_output_batches_are_bounded_without_data_loss() {
+        let mut state = TerminalReaderState {
+            output: (0..10).collect(),
+            exited: false,
+            wake_pending: true,
+            reader_error: None,
+        };
+        assert_eq!(take_output_batch(&mut state, 4), vec![0, 1, 2, 3]);
+        assert_eq!(state.output.len(), 6);
+        assert_eq!(take_output_batch(&mut state, 4), vec![4, 5, 6, 7]);
+        assert_eq!(take_output_batch(&mut state, 4), vec![8, 9]);
+        assert!(state.output.is_empty());
+    }
+
+    #[test]
+    fn terminal_output_queue_is_bounded_and_wakes_are_coalesced() {
+        let mut state = TerminalReaderState::default();
+        assert_eq!(queue_output(&mut state, b"abcd", 6), (4, true));
+        assert_eq!(queue_output(&mut state, b"efgh", 6), (2, false));
+        assert_eq!(state.output.iter().copied().collect::<Vec<_>>(), b"abcdef");
+        assert!(state.wake_pending);
+
+        assert_eq!(take_output_batch(&mut state, 6), b"abcdef");
+        state.wake_pending = false;
+        assert_eq!(queue_output(&mut state, b"gh", 6), (2, true));
+    }
+
+    #[test]
+    fn partial_terminal_drain_rearms_exactly_one_wake() {
+        let mut state = TerminalReaderState::default();
+        assert_eq!(queue_output(&mut state, b"abcdef", 8), (6, true));
+        assert_eq!(take_output_batch(&mut state, 2), b"ab");
+        assert!(update_wake_after_drain(&mut state, true));
+        assert!(state.wake_pending);
+        assert!(!update_wake_after_drain(&mut state, false));
+
+        assert_eq!(take_output_batch(&mut state, 8), b"cdef");
+        assert!(!update_wake_after_drain(&mut state, true));
+        assert!(!state.wake_pending);
+    }
+
+    #[test]
     fn csi_6n_returns_cursor_position_report() {
         let mut screen = TerminalScreen::new(4, 12);
         screen.process(b"abc");
@@ -1585,7 +1808,7 @@ mod tests {
         let mut session =
             TerminalSession::spawn(command, &tmp, 4, 12, wake_tx).expect("spawn terminal");
         for _ in 0..20 {
-            session.poll();
+            session.poll(usize::MAX);
             if session.reaped {
                 break;
             }
@@ -1796,7 +2019,7 @@ mod tests {
         let mut checksum = 0usize;
 
         loop {
-            let changed = session.poll();
+            let changed = session.poll(usize::MAX);
             if changed {
                 let mut buf = FrameBuffer::empty(area);
                 session.render_into(&mut buf, area, 0, 0);

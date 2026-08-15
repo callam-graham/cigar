@@ -360,6 +360,7 @@ fn git_status_shift_a_amends_head_commit() {
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
     app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
     app.handle_key(key(KeyCode::Char('s'), KeyModifiers::NONE));
+    expand_git_section(&mut app, "Recent Commits");
     move_cursor_to_buffer_line_containing(&mut app, " initial");
     app.handle_key(key(KeyCode::Char('A'), KeyModifiers::SHIFT));
 
@@ -421,6 +422,7 @@ fn git_status_z_stashes_tracked_change() {
 
     app.minibuffer.input = "shelve tracked".to_string();
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    expand_git_section(&mut app, "Stashes");
 
     assert_eq!(
         fs::read_to_string(dir.join("tracked.txt")).expect("tracked after stash"),
@@ -466,7 +468,8 @@ fn git_status_u_applies_selected_stash() {
     app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
     app.handle_key(key(KeyCode::Char('z'), KeyModifiers::NONE));
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
-
+    expand_git_section(&mut app, "Stashes");
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
     app.handle_key(key(KeyCode::Char('u'), KeyModifiers::NONE));
 
     assert_eq!(
@@ -495,7 +498,8 @@ fn git_status_z_on_stash_row_pops_top_stash() {
     app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
     app.handle_key(key(KeyCode::Char('z'), KeyModifiers::NONE));
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
-
+    expand_git_section(&mut app, "Stashes");
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
     app.handle_key(key(KeyCode::Char('z'), KeyModifiers::NONE));
 
     assert_eq!(
@@ -571,7 +575,8 @@ fn git_status_enter_on_stash_row_opens_stash_diff_buffer() {
     app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
     app.handle_key(key(KeyCode::Char('z'), KeyModifiers::NONE));
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
-
+    expand_git_section(&mut app, "Stashes");
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
 
     assert!(app.editor.current().name.contains("*git-diff:stash@{0}*"));
@@ -590,6 +595,7 @@ fn git_status_enter_on_recent_commit_row_opens_commit_diff_buffer() {
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
     app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    expand_git_section(&mut app, "Recent Commits");
     move_cursor_to_buffer_line_containing(&mut app, " initial");
 
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
@@ -610,6 +616,7 @@ fn git_status_enter_on_head_reflog_row_opens_commit_diff_buffer() {
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
     app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
     move_cursor_to_buffer_line_containing(&mut app, "HEAD Reflog");
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
     app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
 
     let selected_line_index = app.editor.current().line_col().0;
@@ -702,6 +709,7 @@ fn git_status_branch_popup_n_creates_and_checks_out_branch() {
         .output()
         .expect("git branch");
     assert_eq!(String::from_utf8_lossy(&branch.stdout).trim(), "feature");
+    expand_git_section(&mut app, "Branches");
     assert!(app.editor.current().text.to_string().contains("* feature"));
     let _ = fs::remove_dir_all(dir);
 }
@@ -780,6 +788,7 @@ fn git_status_enter_on_branch_row_checks_it_out() {
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
     app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    expand_git_section(&mut app, "Branches");
     move_cursor_to_buffer_line_containing(&mut app, "topic");
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
 
@@ -823,10 +832,50 @@ fn git_status_shows_recent_branches_section() {
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
     app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
 
+    let initial = app.editor.current().text.to_string();
+    assert!(initial.contains("[+] Recent Branches (0)"));
+    assert!(!initial.contains("topic"));
+    move_cursor_to_buffer_line_containing(&mut app, "Recent Branches");
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+
     let text = app.editor.current().text.to_string();
     assert!(text.contains("Recent Branches (2)"));
     assert!(text.contains("topic"));
     assert!(text.contains("* master"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_status_initial_snapshot_defers_history_sections() {
+    let dir = init_committed_repo();
+    run_git(&dir, &["branch", "topic"]);
+
+    let snapshot = crate::app::git_status::status_snapshot(&dir).expect("snapshot");
+    for title in [
+        "Stashes",
+        "Recent Commits",
+        "HEAD Reflog",
+        "Recent Branches",
+        "Branches",
+    ] {
+        assert!(crate::app::git_status::is_deferred_placeholder(
+            &snapshot.rows,
+            title
+        ));
+    }
+    assert!(!snapshot.rows.iter().any(|row| matches!(
+        row,
+        crate::editor::GitStatusRow::Commit { .. }
+            | crate::editor::GitStatusRow::Branch { .. }
+            | crate::editor::GitStatusRow::Stash { .. }
+    )));
+
+    let branches =
+        crate::app::git_status::deferred_section_rows(&dir, "Branches").expect("deferred branches");
+    assert!(branches.iter().any(|row| matches!(
+        row,
+        crate::editor::GitStatusRow::Branch { name, .. } if name == "topic"
+    )));
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -837,6 +886,7 @@ fn git_status_branch_popup_k_deletes_selected_branch_after_confirmation() {
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
     app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    expand_git_section(&mut app, "Branches");
     move_cursor_to_buffer_line_containing(&mut app, "topic");
     app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE));
     app.handle_key(key(KeyCode::Char('k'), KeyModifiers::NONE));
@@ -866,6 +916,7 @@ fn git_status_branch_popup_m_merges_selected_branch() {
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
     app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    expand_git_section(&mut app, "Branches");
     move_cursor_to_buffer_line_containing(&mut app, "  topic");
     app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE));
     app.handle_key(key(KeyCode::Char('m'), KeyModifiers::NONE));
@@ -2397,4 +2448,90 @@ fn leader_popup_transitions_to_expand_submenu_entries() {
             .any(|entry| entry.contains("expand function"))
     );
     assert!(!entries.iter().any(|entry| entry.contains("find-file")));
+}
+
+#[test]
+fn git_status_rejects_stale_async_results() {
+    let mut app = App::new().expect("app");
+    app.git_status_generation = 2;
+    app.git_status_loading = true;
+    let snapshot = crate::app::git_status::GitStatusSnapshot {
+        repo_root: PathBuf::from("/stale"),
+        branch: Some("old".to_string()),
+        rows: vec![crate::editor::GitStatusRow::Header("stale".to_string())],
+    };
+
+    assert!(!app.apply_git_status_result(1, Ok(snapshot)));
+    assert!(app.git_status_loading);
+    assert!(
+        !app.editor
+            .buffers
+            .iter()
+            .any(|buffer| buffer.name.contains("stale"))
+    );
+}
+
+#[test]
+fn git_status_result_does_not_resurrect_closed_or_abandoned_open() {
+    let mut app = App::new().expect("app");
+    let origin_id = app.editor.current().id;
+    app.git_status_generation = 1;
+    app.git_status_loading = true;
+    app.git_status_request = Some(GitStatusRefreshRequest {
+        path: PathBuf::from("/repo"),
+        opening: true,
+        origin_buffer_id: origin_id,
+        origin_focus: Focus::Editor,
+        success_status: None,
+    });
+    let other_id = app.editor.alloc_id();
+    app.editor
+        .buffers
+        .push(crate::editor::Buffer::empty_for_path(
+            other_id,
+            PathBuf::from("other"),
+        ));
+    app.switch_current_buffer(1, false);
+
+    let snapshot = crate::app::git_status::GitStatusSnapshot {
+        repo_root: PathBuf::from("/repo"),
+        branch: Some("main".to_string()),
+        rows: vec![crate::editor::GitStatusRow::Header("fresh".to_string())],
+    };
+    assert!(app.apply_git_status_result(1, Ok(snapshot)));
+    assert_eq!(app.editor.current().id, other_id);
+    assert!(
+        !app.editor
+            .buffers
+            .iter()
+            .any(|buffer| buffer.is_git_status_mode())
+    );
+}
+
+#[test]
+fn git_status_refresh_requests_coalesce_to_latest_while_worker_is_busy() {
+    let mut app = App::new().expect("app");
+    app.git_status_loading = true;
+    app.start_git_status_refresh(PathBuf::from("/first"), false);
+    app.start_git_status_refresh(PathBuf::from("/latest"), false);
+
+    assert_eq!(
+        app.queued_git_status_request
+            .as_ref()
+            .map(|request| request.path.as_path()),
+        Some(Path::new("/latest"))
+    );
+}
+
+#[test]
+fn terminal_budget_is_global_and_fair_per_poll() {
+    let allowances = fair_terminal_allowances(&[usize::MAX; 5], 64 * 1024, 16 * 1024);
+    assert_eq!(
+        allowances,
+        vec![16 * 1024, 16 * 1024, 16 * 1024, 16 * 1024, 0]
+    );
+    assert_eq!(allowances.iter().sum::<usize>(), 64 * 1024);
+
+    let rotated = fair_terminal_allowances(&[usize::MAX, 7, usize::MAX], 20, 8);
+    assert_eq!(rotated, vec![8, 7, 5]);
 }

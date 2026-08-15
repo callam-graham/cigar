@@ -91,6 +91,7 @@ pub enum GitTarget {
     },
     Stash {
         index: usize,
+        object_id: String,
     },
     Commit {
         id: String,
@@ -116,6 +117,7 @@ pub enum GitStatusRow {
     },
     Stash {
         index: usize,
+        object_id: String,
         name: String,
     },
     Commit {

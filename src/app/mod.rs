@@ -74,11 +74,30 @@ const JUMP_ALPHABET: &str = "123456789";
 const RIPGREP_DEBOUNCE_MS: u64 = 120;
 const LSP_CHANGE_DEBOUNCE_MS: u64 = 200;
 const INLINE_HINT_DEBOUNCE_MS: u64 = 200;
+const TERMINAL_GLOBAL_BYTE_BUDGET: usize = 64 * 1024;
+const TERMINAL_SESSION_QUANTUM: usize = 16 * 1024;
 
-#[derive(Clone, Debug)]
+fn fair_terminal_allowances(pending: &[usize], total: usize, quantum: usize) -> Vec<usize> {
+    let mut remaining = total;
+    pending
+        .iter()
+        .map(|queued| {
+            let allowance = (*queued).min(quantum).min(remaining);
+            remaining -= allowance;
+            allowance
+        })
+        .collect()
+}
+
+#[derive(Debug)]
 pub(crate) enum AppEvent {
     Input(KeyEvent),
     TerminalWake,
+    #[cfg_attr(test, allow(dead_code))]
+    GitStatusReady {
+        generation: u64,
+        result: std::result::Result<git_status::GitStatusSnapshot, String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +105,15 @@ pub enum Focus {
     Editor,
     Minibuffer(MinibufferMode),
     Calendar(MinibufferMode),
+}
+
+#[derive(Clone)]
+struct GitStatusRefreshRequest {
+    path: PathBuf,
+    opening: bool,
+    origin_buffer_id: usize,
+    origin_focus: Focus,
+    success_status: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -695,7 +723,12 @@ pub struct App {
     completion_popup: Option<CompletionPopupState>,
     inline_lsp: InlineLspState,
     terminal_sessions: HashMap<usize, TerminalSession>,
+    terminal_poll_cursor: usize,
     last_terminal_activity: Option<Instant>,
+    git_status_generation: u64,
+    git_status_loading: bool,
+    git_status_request: Option<GitStatusRefreshRequest>,
+    queued_git_status_request: Option<GitStatusRefreshRequest>,
     app_event_tx: Sender<AppEvent>,
     app_event_rx: Receiver<AppEvent>,
     fs: Box<dyn FileSystem>,
@@ -776,7 +809,12 @@ impl App {
             completion_popup: None,
             inline_lsp: InlineLspState::default(),
             terminal_sessions: HashMap::new(),
+            terminal_poll_cursor: 0,
             last_terminal_activity: None,
+            git_status_generation: 0,
+            git_status_loading: false,
+            git_status_request: None,
+            queued_git_status_request: None,
             app_event_tx,
             app_event_rx,
             fs: Box::new(RealFileSystem),
@@ -823,6 +861,10 @@ impl App {
             {
                 Ok(AppEvent::Input(key)) => {
                     self.handle_key(key);
+                    needs_redraw = true;
+                }
+                Ok(AppEvent::GitStatusReady { generation, result }) => {
+                    self.apply_git_status_result(generation, result);
                     needs_redraw = true;
                 }
                 Ok(AppEvent::TerminalWake) | Err(RecvTimeoutError::Timeout) => {}
@@ -1890,18 +1932,7 @@ impl App {
 
     fn open_git_status_command(&mut self) {
         let path = self.git_status_command_path();
-        match status_snapshot(&path) {
-            Ok(snapshot) => {
-                let repo_root = snapshot.repo_root.clone();
-                open_status_buffer(self, snapshot);
-                self.focus = Focus::Editor;
-                self.status = format!("Opened git status for {}", repo_root.display());
-            }
-            Err(err) => {
-                self.focus = Focus::Editor;
-                self.status = format!("Git status unavailable: {err}");
-            }
-        }
+        self.start_git_status_refresh(path, true);
     }
 
     fn refresh_git_status(&mut self) {
@@ -1909,21 +1940,117 @@ impl App {
             self.status = "Not in git status mode".to_string();
             return;
         };
-        match status_snapshot(&repo_root) {
+        self.start_git_status_refresh(repo_root, false);
+    }
+
+    fn start_git_status_refresh(&mut self, path: PathBuf, opening: bool) {
+        self.start_git_status_refresh_with_status(path, opening, None);
+    }
+
+    fn start_git_status_refresh_with_status(
+        &mut self,
+        path: PathBuf,
+        opening: bool,
+        success_status: Option<String>,
+    ) {
+        let request = GitStatusRefreshRequest {
+            path,
+            opening,
+            origin_buffer_id: self.editor.current().id,
+            origin_focus: self.focus,
+            success_status,
+        };
+        if self.git_status_loading {
+            self.queued_git_status_request = Some(request);
+            return;
+        }
+        self.launch_git_status_refresh(request);
+    }
+
+    fn launch_git_status_refresh(&mut self, request: GitStatusRefreshRequest) {
+        self.git_status_generation = self.git_status_generation.wrapping_add(1);
+        let generation = self.git_status_generation;
+        self.git_status_loading = true;
+        self.status = if request.opening {
+            format!("Loading git status for {}…", request.path.display())
+        } else {
+            format!("Refreshing git status for {}…", request.path.display())
+        };
+        let path = request.path.clone();
+        self.git_status_request = Some(request);
+        #[cfg(test)]
+        {
+            let result = status_snapshot(&path).map_err(|err| err.to_string());
+            self.apply_git_status_result(generation, result);
+            return;
+        }
+        #[cfg(not(test))]
+        {
+            let tx = self.app_event_tx.clone();
+            std::thread::spawn(move || {
+                let result = status_snapshot(&path).map_err(|err| err.to_string());
+                let _ = tx.send(AppEvent::GitStatusReady { generation, result });
+            });
+        }
+    }
+
+    fn apply_git_status_result(
+        &mut self,
+        generation: u64,
+        result: std::result::Result<git_status::GitStatusSnapshot, String>,
+    ) -> bool {
+        if generation != self.git_status_generation {
+            return false;
+        }
+        if let Some(queued) = self.queued_git_status_request.take() {
+            self.git_status_loading = false;
+            self.git_status_request = None;
+            self.launch_git_status_refresh(queued);
+            return false;
+        }
+        self.git_status_loading = false;
+        let request = self.git_status_request.take();
+        match result {
             Ok(snapshot) => {
-                let previous_line = self.editor.current().line_col().0;
-                open_status_buffer(self, snapshot);
-                let last_line = self.editor.current().line_count().saturating_sub(1);
-                self.editor
-                    .current_mut()
-                    .set_cursor_line_col(previous_line.min(last_line), 0);
-                self.ensure_cursor_visible();
-                self.status = format!("Refreshed git status for {}", repo_root.display());
+                let repo_root = snapshot.repo_root.clone();
+                let existed = self.editor.buffers.iter().any(|buffer| {
+                    matches!(
+                        &buffer.major_mode,
+                        MajorMode::GitStatus(state) if state.repo_root == repo_root
+                    )
+                });
+                let context_intact = request.as_ref().is_some_and(|request| {
+                    self.editor.current().id == request.origin_buffer_id
+                        && self.focus == request.origin_focus
+                });
+                let opening = request.as_ref().is_some_and(|request| request.opening);
+                let status_buffer_exists = existed;
+                if status_buffer_exists || (opening && context_intact) {
+                    open_status_buffer(self, snapshot, opening && context_intact);
+                    if opening && context_intact {
+                        self.focus = Focus::Editor;
+                        self.ensure_cursor_visible();
+                    }
+                    self.status = request
+                        .and_then(|request| request.success_status)
+                        .unwrap_or_else(|| {
+                            format!(
+                                "{} git status for {}",
+                                if existed { "Refreshed" } else { "Opened" },
+                                repo_root.display()
+                            )
+                        });
+                }
             }
             Err(err) => {
-                self.status = format!("Failed to refresh git status: {err}");
+                let prefix = request
+                    .and_then(|request| request.success_status)
+                    .map(|status| format!("{status}; "))
+                    .unwrap_or_default();
+                self.status = format!("{prefix}git status refresh failed: {err}");
             }
         }
+        true
     }
 
     fn cycle_git_status_visibility(&mut self) {
@@ -1942,6 +2069,21 @@ impl App {
                 })
                 .collect::<Vec<_>>();
             if state.collapsed_sections.len() == section_titles.len() {
+                let repo_root = state.repo_root.clone();
+                let deferred = section_titles
+                    .iter()
+                    .filter(|title| self::git_status::is_deferred_placeholder(&state.rows, title))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                for title in deferred {
+                    let rows = self::git_status::deferred_section_rows(&repo_root, &title)
+                        .unwrap_or_else(|err| {
+                            vec![crate::editor::GitStatusRow::Message(format!(
+                                "Error: {err}"
+                            ))]
+                        });
+                    self::git_status::replace_section_rows(&mut state.rows, &title, rows);
+                }
                 state.collapsed_sections.clear();
                 (
                     render_git_status_rows(&state.rows, &state.collapsed_sections),
@@ -2194,6 +2336,27 @@ impl App {
             self.status = "No section on this row".to_string();
             return;
         };
+        let should_load = match &self.editor.current().major_mode {
+            MajorMode::GitStatus(state) => {
+                state.collapsed_sections.contains(&title)
+                    && self::git_status::is_deferred_placeholder(&state.rows, &title)
+            }
+            _ => false,
+        };
+        if should_load {
+            let repo_root = self
+                .current_git_status_repo_root()
+                .expect("git status repository");
+            let rows =
+                self::git_status::deferred_section_rows(&repo_root, &title).unwrap_or_else(|err| {
+                    vec![crate::editor::GitStatusRow::Message(format!(
+                        "Error: {err}"
+                    ))]
+                });
+            if let MajorMode::GitStatus(state) = &mut self.editor.current_mut().major_mode {
+                self::git_status::replace_section_rows(&mut state.rows, &title, rows);
+            }
+        }
         let (text, collapsed) = {
             let MajorMode::GitStatus(state) = &mut self.editor.current_mut().major_mode else {
                 self.status = "Not in a git status buffer".to_string();
@@ -2368,22 +2531,14 @@ impl App {
         let repo_root = self.current_git_diff_state().map(|state| state.repo_root);
         self.refresh_git_diff_current_item();
         if let Some(repo_root) = repo_root {
-            self.refresh_git_status_buffer_in_place(&repo_root);
+            self.start_git_status_refresh_with_status(
+                repo_root,
+                false,
+                Some(success_status.clone()),
+            );
         }
         if !self.status.starts_with("Diff refresh failed:") {
             self.status = success_status;
-        }
-    }
-
-    fn refresh_git_status_buffer_in_place(&mut self, repo_root: &Path) {
-        let current_id = self.editor.current().id;
-        let Ok(snapshot) = status_snapshot(repo_root) else {
-            return;
-        };
-        open_status_buffer(self, snapshot);
-        if let Some(idx) = self.editor.find_buffer_index_by_id(current_id) {
-            self.switch_current_buffer(idx, false);
-            self.focus = Focus::Editor;
         }
     }
 
@@ -2460,7 +2615,7 @@ impl App {
             self.status = "No active repository".to_string();
             return;
         };
-        if let GitTarget::Stash { index } = target.clone() {
+        if let GitTarget::Stash { index, .. } = target.clone() {
             match self::git_status::apply_stash(&repo_root, index) {
                 Ok(()) => {
                     self.refresh_git_status();
@@ -2554,7 +2709,7 @@ impl App {
             self.status = "No active repository".to_string();
             return;
         };
-        if let Some(GitTarget::Stash { index }) = self.current_git_status_target() {
+        if let Some(GitTarget::Stash { index, .. }) = self.current_git_status_target() {
             match self::git_status::pop_stash(&repo_root, index) {
                 Ok(()) => {
                     self.refresh_git_status();
@@ -2590,17 +2745,7 @@ impl App {
         };
         match result {
             Ok(commit_id) => {
-                match status_snapshot(&pending.repo_root) {
-                    Ok(snapshot) => open_status_buffer(self, snapshot),
-                    Err(err) => {
-                        self.status = if pending.amend {
-                            format!("Amended, but refresh failed: {err}")
-                        } else {
-                            format!("Committed, but refresh failed: {err}")
-                        };
-                        return;
-                    }
-                }
+                self.start_git_status_refresh(pending.repo_root.clone(), false);
                 self.status = if pending.amend {
                     format!("Amended {}", commit_id)
                 } else {
@@ -2631,13 +2776,7 @@ impl App {
 
         match self::git_status::stash_push_repo(&pending.repo_root, Some(message.as_str())) {
             Ok(stash_id) => {
-                match status_snapshot(&pending.repo_root) {
-                    Ok(snapshot) => open_status_buffer(self, snapshot),
-                    Err(err) => {
-                        self.status = format!("Stashed, but refresh failed: {err}");
-                        return;
-                    }
-                }
+                self.start_git_status_refresh(pending.repo_root.clone(), false);
                 self.status = format!("Saved stash {}", stash_id);
             }
             Err(err) => self.status = format!("Stash failed: {err}"),
@@ -2662,13 +2801,7 @@ impl App {
 
         match git_create_branch_and_checkout_repo(&pending.repo_root, &name) {
             Ok(()) => {
-                match status_snapshot(&pending.repo_root) {
-                    Ok(snapshot) => open_status_buffer(self, snapshot),
-                    Err(err) => {
-                        self.status = format!("Created branch, but refresh failed: {err}");
-                        return;
-                    }
-                }
+                self.start_git_status_refresh(pending.repo_root.clone(), false);
                 self.status = format!("Created and checked out {name}");
             }
             Err(err) => self.status = format!("Branch create failed: {err}"),
@@ -2718,7 +2851,11 @@ impl App {
             } => match git_discard_hunk(&repo_root, &target, line) {
                 Ok(()) => {
                     self.refresh_git_diff_current_item();
-                    self.refresh_git_status_buffer_in_place(&repo_root);
+                    self.start_git_status_refresh_with_status(
+                        repo_root,
+                        false,
+                        Some("Discarded current hunk".to_string()),
+                    );
                     if !self.status.starts_with("Diff refresh failed:") {
                         self.status = "Discarded current hunk".to_string();
                     }
@@ -2748,15 +2885,35 @@ impl App {
     }
 
     fn poll_terminal_sessions(&mut self) -> bool {
-        let buffer_ids = self.terminal_sessions.keys().copied().collect::<Vec<_>>();
+        let mut buffer_ids = self.terminal_sessions.keys().copied().collect::<Vec<_>>();
+        buffer_ids.sort_unstable();
+        if !buffer_ids.is_empty() {
+            let start = self.terminal_poll_cursor % buffer_ids.len();
+            buffer_ids.rotate_left(start);
+            self.terminal_poll_cursor = (start + 1) % buffer_ids.len();
+        }
+        let pending = buffer_ids
+            .iter()
+            .map(|id| {
+                self.terminal_sessions
+                    .get(id)
+                    .map(TerminalSession::pending_output_len)
+                    .unwrap_or(0)
+            })
+            .collect::<Vec<_>>();
+        let allowances = fair_terminal_allowances(
+            &pending,
+            TERMINAL_GLOBAL_BYTE_BUDGET,
+            TERMINAL_SESSION_QUANTUM,
+        );
         let mut changed = false;
         let mut active_updated = false;
-        let mut exited_names = Vec::new();
-        for buffer_id in buffer_ids {
+        let mut terminal_outcomes = Vec::new();
+        for (buffer_id, allowance) in buffer_ids.into_iter().zip(allowances) {
             let Some(session) = self.terminal_sessions.get_mut(&buffer_id) else {
                 continue;
             };
-            if !session.poll() {
+            if !session.poll(allowance) {
                 continue;
             }
             changed = true;
@@ -2767,8 +2924,16 @@ impl App {
             if self.editor.current().id == buffer_id {
                 active_updated = true;
             }
-            if session.exited() {
-                exited_names.push(self.editor.buffers[idx].name.clone());
+            if let Some(failure) = session.failure() {
+                terminal_outcomes.push(format!(
+                    "Terminal failure ({}): {failure}",
+                    self.editor.buffers[idx].name
+                ));
+            } else if session.exited() {
+                terminal_outcomes.push(format!(
+                    "Terminal exited: {}",
+                    self.editor.buffers[idx].name
+                ));
             }
         }
         if active_updated {
@@ -2777,8 +2942,8 @@ impl App {
         if changed {
             self.last_terminal_activity = Some(Instant::now());
         }
-        if let Some(name) = exited_names.into_iter().last() {
-            self.status = format!("Terminal exited: {name}");
+        if let Some(outcome) = terminal_outcomes.into_iter().last() {
+            self.status = outcome;
         }
         changed
     }

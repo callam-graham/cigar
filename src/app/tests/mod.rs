@@ -57,6 +57,12 @@ fn move_cursor_to_buffer_line_containing(app: &mut App, needle: &str) {
     app.editor.current_mut().set_cursor_line_col(line_idx, 0);
 }
 
+fn expand_git_section(app: &mut App, title: &str) {
+    let marker = format!("] {title} (");
+    move_cursor_to_buffer_line_containing(app, &marker);
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+}
+
 mod agenda;
 mod core;
 mod dired;

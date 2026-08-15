@@ -800,7 +800,7 @@ fn git_status_text(
                     ];
                     Line::from(spans).style(row_style)
                 }
-                GitStatusRow::Stash { index, name } => Line::from(Span::styled(
+                GitStatusRow::Stash { index, name, .. } => Line::from(Span::styled(
                     format!("stash@{{{index}}} {name}"),
                     Style::default()
                         .fg(app.theme.syntax.string)

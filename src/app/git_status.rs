@@ -43,6 +43,14 @@ pub(crate) struct GitStatusSnapshot {
     pub rows: Vec<GitStatusRow>,
 }
 
+const DEFERRED_SECTIONS: [&str; 5] = [
+    "Stashes",
+    "Recent Commits",
+    "HEAD Reflog",
+    "Recent Branches",
+    "Branches",
+];
+
 pub(crate) fn status_snapshot(path: &Path) -> Result<GitStatusSnapshot> {
     let repo = gix::discover(path)?;
     let repo_root = repo
@@ -50,16 +58,128 @@ pub(crate) fn status_snapshot(path: &Path) -> Result<GitStatusSnapshot> {
         .map(Path::to_path_buf)
         .ok_or_else(|| anyhow!("Bare repositories are not supported"))?;
     let branch = super::helpers::detect_git_branch(&repo_root);
+    let (staged, unstaged, untracked) = worktree_status_rows(&repo)?;
+    let tracking = current_branch_tracking_summary(&repo);
+
+    let mut rows = vec![
+        GitStatusRow::Header(format!("Repository: {}", repo_root.display())),
+        GitStatusRow::Header(format!(
+            "Branch: {}",
+            branch.as_deref().unwrap_or("(detached)")
+        )),
+    ];
+    match tracking {
+        Ok(Some(tracking)) => rows.push(GitStatusRow::Header(format!(
+            "Upstream: {}",
+            tracking.display
+        ))),
+        Ok(None) => {}
+        Err(err) => rows.push(GitStatusRow::Message(format!(
+            "Upstream unavailable: {err}"
+        ))),
+    }
+    append_section(&mut rows, "Staged", staged);
+    append_section(&mut rows, "Unstaged", unstaged);
+    append_section(&mut rows, "Untracked", untracked);
+    for title in DEFERRED_SECTIONS {
+        append_deferred_section(&mut rows, title);
+    }
+
+    Ok(GitStatusSnapshot {
+        repo_root,
+        branch,
+        rows,
+    })
+}
+
+pub(crate) fn deferred_section_rows(repo_root: &Path, title: &str) -> Result<Vec<GitStatusRow>> {
+    let repo = gix::discover(repo_root)?;
+    let mut rows = Vec::new();
+    match title {
+        "Stashes" => append_rows_or_error(&mut rows, list_stashes(&repo), |entry| {
+            GitStatusRow::Stash {
+                index: entry.index,
+                object_id: entry.stash_oid.to_string(),
+                name: entry.name,
+            }
+        }),
+        "Recent Commits" => {
+            append_rows_or_error(&mut rows, list_recent_commits(&repo, 5), |entry| {
+                GitStatusRow::Commit {
+                    id: entry.short_id,
+                    object_id: entry.id.to_string(),
+                    summary: entry.summary,
+                }
+            })
+        }
+        "HEAD Reflog" => {
+            append_rows_or_error(&mut rows, list_head_reflog_commits(&repo, 8), |entry| {
+                GitStatusRow::Commit {
+                    id: entry.short_id,
+                    object_id: entry.id.to_string(),
+                    summary: entry.summary,
+                }
+            })
+        }
+        "Branches" => append_rows_or_error(&mut rows, list_local_branches(&repo), |entry| {
+            GitStatusRow::Branch {
+                name: entry.name,
+                current: entry.current,
+            }
+        }),
+        "Recent Branches" => {
+            let local = list_local_branches(&repo);
+            let recent = local
+                .as_ref()
+                .map(|entries| list_recent_branches(&repo, entries, 5))
+                .unwrap_or_else(|err| Err(anyhow!(err.to_string())));
+            append_rows_or_error(&mut rows, recent, |entry| GitStatusRow::Branch {
+                name: entry.name,
+                current: entry.current,
+            });
+        }
+        _ => return Err(anyhow!("Unknown deferred git section: {title}")),
+    }
+    Ok(rows)
+}
+
+pub(crate) fn is_deferred_placeholder(rows: &[GitStatusRow], title: &str) -> bool {
+    rows.windows(2).any(|pair| {
+        matches!(
+            pair,
+            [GitStatusRow::Section { title: found, .. }, GitStatusRow::Message(message)]
+                if found == title && message == "(not loaded)"
+        )
+    })
+}
+
+pub(crate) fn replace_section_rows(
+    rows: &mut Vec<GitStatusRow>,
+    title: &str,
+    section_rows: Vec<GitStatusRow>,
+) {
+    let Some(start) = rows.iter().position(
+        |row| matches!(row, GitStatusRow::Section { title: found, .. } if found == title),
+    ) else {
+        return;
+    };
+    let end = rows[start + 1..]
+        .iter()
+        .position(|row| matches!(row, GitStatusRow::Section { .. } | GitStatusRow::Header(_)))
+        .map(|offset| start + 1 + offset)
+        .unwrap_or(rows.len());
+    rows.drain(start..end);
+    let mut replacement = Vec::new();
+    append_section(&mut replacement, title, section_rows);
+    rows.splice(start..start, replacement);
+}
+
+fn worktree_status_rows(
+    repo: &gix::Repository,
+) -> Result<(Vec<GitStatusRow>, Vec<GitStatusRow>, Vec<GitStatusRow>)> {
     let mut staged = Vec::new();
     let mut unstaged = Vec::new();
     let mut untracked = Vec::new();
-    let mut stashes = Vec::new();
-    let mut commits = Vec::new();
-    let mut reflog_commits = Vec::new();
-    let mut branches = Vec::new();
-    let mut recent_branches = Vec::new();
-    let tracking = current_branch_tracking_summary(&repo).ok().flatten();
-
     let iter = repo
         .status(gix::progress::Discard)?
         .untracked_files(gix::status::UntrackedFiles::Files)
@@ -91,80 +211,18 @@ pub(crate) fn status_snapshot(path: &Path) -> Result<GitStatusSnapshot> {
         }
     }
 
-    if let Ok(entries) = list_stashes(&repo) {
-        for entry in entries {
-            stashes.push(GitStatusRow::Stash {
-                index: entry.index,
-                name: entry.name,
-            });
-        }
-    }
+    Ok((staged, unstaged, untracked))
+}
 
-    if let Ok(entries) = list_recent_commits(&repo, 5) {
-        for entry in entries {
-            commits.push(GitStatusRow::Commit {
-                id: entry.short_id,
-                object_id: entry.id.to_string(),
-                summary: entry.summary,
-            });
-        }
+fn append_rows_or_error<T>(
+    rows: &mut Vec<GitStatusRow>,
+    result: Result<Vec<T>>,
+    map: impl Fn(T) -> GitStatusRow,
+) {
+    match result {
+        Ok(entries) => rows.extend(entries.into_iter().map(map)),
+        Err(err) => rows.push(GitStatusRow::Message(format!("Error: {err}"))),
     }
-
-    if let Ok(entries) = list_head_reflog_commits(&repo, 8) {
-        for entry in entries {
-            reflog_commits.push(GitStatusRow::Commit {
-                id: entry.short_id,
-                object_id: entry.id.to_string(),
-                summary: entry.summary,
-            });
-        }
-    }
-
-    if let Ok(entries) = list_local_branches(&repo) {
-        for entry in entries {
-            branches.push(GitStatusRow::Branch {
-                name: entry.name,
-                current: entry.current,
-            });
-        }
-    }
-
-    if let Ok(entries) = list_recent_branches(&repo, 5) {
-        for entry in entries {
-            recent_branches.push(GitStatusRow::Branch {
-                name: entry.name,
-                current: entry.current,
-            });
-        }
-    }
-
-    let mut rows = vec![
-        GitStatusRow::Header(format!("Repository: {}", repo_root.display())),
-        GitStatusRow::Header(format!(
-            "Branch: {}",
-            branch.as_deref().unwrap_or("(detached)")
-        )),
-    ];
-    if let Some(tracking) = tracking {
-        rows.push(GitStatusRow::Header(format!(
-            "Upstream: {}",
-            tracking.display
-        )));
-    }
-    append_section(&mut rows, "Staged", staged);
-    append_section(&mut rows, "Unstaged", unstaged);
-    append_section(&mut rows, "Untracked", untracked);
-    append_section(&mut rows, "Stashes", stashes);
-    append_section(&mut rows, "Recent Commits", commits);
-    append_section(&mut rows, "HEAD Reflog", reflog_commits);
-    append_section(&mut rows, "Recent Branches", recent_branches);
-    append_section(&mut rows, "Branches", branches);
-
-    Ok(GitStatusSnapshot {
-        repo_root,
-        branch,
-        rows,
-    })
 }
 
 pub(crate) fn visible_rows<'a>(
@@ -207,7 +265,7 @@ pub(crate) fn render_rows(rows: &[GitStatusRow], collapsed_sections: &HashSet<St
                 let prefix = if *staged { "  S" } else { "  W" };
                 format!("{prefix} {} {}", kind_label(*kind), path.display())
             }
-            GitStatusRow::Stash { index, name } => format!("  stash@{{{index}}} {name}"),
+            GitStatusRow::Stash { index, name, .. } => format!("  stash@{{{index}}} {name}"),
             GitStatusRow::Commit { id, summary, .. } => format!("  {id} {summary}"),
             GitStatusRow::Branch { name, current } => {
                 let marker = if *current { "*" } else { " " };
@@ -219,7 +277,7 @@ pub(crate) fn render_rows(rows: &[GitStatusRow], collapsed_sections: &HashSet<St
         .join("\n")
 }
 
-pub(crate) fn open_status_buffer(app: &mut App, snapshot: GitStatusSnapshot) {
+pub(crate) fn open_status_buffer(app: &mut App, snapshot: GitStatusSnapshot, activate: bool) {
     if let Some((idx, buffer)) = app
         .editor
         .buffers
@@ -230,12 +288,23 @@ pub(crate) fn open_status_buffer(app: &mut App, snapshot: GitStatusSnapshot) {
             _ => false,
         })
     {
-        let collapsed_sections = match &buffer.major_mode {
+        let selected_target = match &buffer.major_mode {
+            MajorMode::GitStatus(state) => visible_rows(&state.rows, &state.collapsed_sections)
+                .into_iter()
+                .nth(buffer.line_col().0)
+                .and_then(target_for_row),
+            _ => None,
+        };
+        let mut collapsed_sections = match &buffer.major_mode {
             MajorMode::GitStatus(state) => state.collapsed_sections.clone(),
             _ => HashSet::new(),
         };
+        collapsed_sections.extend(deferred_placeholder_titles(&snapshot.rows));
         let text = render_rows(&snapshot.rows, &collapsed_sections);
-        let initial_line = first_actionable_row(&snapshot.rows, &collapsed_sections);
+        let initial_line = selected_target
+            .as_ref()
+            .and_then(|target| visible_row_for_target(&snapshot.rows, &collapsed_sections, target))
+            .unwrap_or_else(|| first_actionable_row(&snapshot.rows, &collapsed_sections));
         buffer.name = format!("*git-status:{}*", snapshot.repo_root.display());
         buffer.path = Some(snapshot.repo_root.clone());
         buffer.major_mode = MajorMode::GitStatus(crate::editor::GitStatusState {
@@ -245,15 +314,15 @@ pub(crate) fn open_status_buffer(app: &mut App, snapshot: GitStatusSnapshot) {
             collapsed_sections,
         });
         buffer.replace_text(&text, false);
-        app.switch_current_buffer(idx, true);
-        app.editor
-            .current_mut()
-            .set_cursor_line_col(initial_line, 0);
-        app.center_cursor_in_view();
+        buffer.set_cursor_line_col(initial_line, 0);
+        if activate {
+            app.switch_current_buffer(idx, true);
+            app.center_cursor_in_view();
+        }
         return;
     }
 
-    let collapsed_sections = HashSet::new();
+    let collapsed_sections = deferred_placeholder_titles(&snapshot.rows);
     let text = render_rows(&snapshot.rows, &collapsed_sections);
     let initial_line = first_actionable_row(&snapshot.rows, &collapsed_sections);
     let id = app.editor.alloc_id();
@@ -272,6 +341,55 @@ pub(crate) fn open_status_buffer(app: &mut App, snapshot: GitStatusSnapshot) {
         .current_mut()
         .set_cursor_line_col(initial_line, 0);
     app.center_cursor_in_view();
+}
+
+fn deferred_placeholder_titles(rows: &[GitStatusRow]) -> HashSet<String> {
+    DEFERRED_SECTIONS
+        .into_iter()
+        .filter(|title| is_deferred_placeholder(rows, title))
+        .map(str::to_string)
+        .collect()
+}
+
+fn visible_row_for_target(
+    rows: &[GitStatusRow],
+    collapsed_sections: &HashSet<String>,
+    target: &GitTarget,
+) -> Option<usize> {
+    visible_rows(rows, collapsed_sections)
+        .into_iter()
+        .position(|row| {
+            target_for_row(row)
+                .as_ref()
+                .is_some_and(|candidate| same_git_identity(candidate, target))
+        })
+}
+
+fn same_git_identity(left: &GitTarget, right: &GitTarget) -> bool {
+    match (left, right) {
+        (GitTarget::Section { title: left }, GitTarget::Section { title: right }) => left == right,
+        (GitTarget::File { path: left, .. }, GitTarget::File { path: right, .. }) => left == right,
+        (
+            GitTarget::Stash {
+                object_id: left, ..
+            },
+            GitTarget::Stash {
+                object_id: right, ..
+            },
+        ) => left == right,
+        (
+            GitTarget::Commit {
+                object_id: left, ..
+            },
+            GitTarget::Commit {
+                object_id: right, ..
+            },
+        ) => left == right,
+        (GitTarget::Branch { name: left, .. }, GitTarget::Branch { name: right, .. }) => {
+            left == right
+        }
+        _ => false,
+    }
 }
 
 pub(crate) fn current_row(app: &App) -> Option<&GitStatusRow> {
@@ -294,7 +412,12 @@ pub(crate) fn target_for_row(row: &GitStatusRow) -> Option<GitTarget> {
             kind: *kind,
             staged: *staged,
         }),
-        GitStatusRow::Stash { index, .. } => Some(GitTarget::Stash { index: *index }),
+        GitStatusRow::Stash {
+            index, object_id, ..
+        } => Some(GitTarget::Stash {
+            index: *index,
+            object_id: object_id.clone(),
+        }),
         GitStatusRow::Commit { id, object_id, .. } => Some(GitTarget::Commit {
             id: id.clone(),
             object_id: object_id.clone(),
@@ -338,10 +461,11 @@ pub(crate) fn stage_path(repo_root: &Path, rel_path: &Path) -> Result<()> {
 }
 
 pub(crate) fn stage_all_unstaged_paths(repo_root: &Path) -> Result<usize> {
-    let snapshot = status_snapshot(repo_root)?;
-    let paths = snapshot
-        .rows
+    let repo = gix::discover(repo_root)?;
+    let (_, unstaged, untracked) = worktree_status_rows(&repo)?;
+    let paths = unstaged
         .into_iter()
+        .chain(untracked)
         .filter_map(|row| match row {
             GitStatusRow::File { path, staged, .. } if !staged => Some(path),
             _ => None,
@@ -579,19 +703,20 @@ pub(crate) fn stash_push_repo(
     let index = repo.index_or_empty()?;
     let index_tree_id = write_tree_from_index(&repo, &index)?;
 
-    let snapshot = status_snapshot(repo_root)?;
+    let (staged_rows, unstaged_rows, _) = worktree_status_rows(&repo)?;
+    let status_rows = staged_rows.into_iter().chain(unstaged_rows);
     let mut tracked_paths = HashSet::new();
     let mut unstaged_tracked_paths = Vec::new();
-    for row in &snapshot.rows {
+    for row in status_rows {
         let GitStatusRow::File { path, kind, staged } = row else {
             continue;
         };
-        if !*staged && matches!(kind, GitChangeKind::Added) {
+        if !staged && matches!(kind, GitChangeKind::Added) {
             continue;
         }
         tracked_paths.insert(path.clone());
-        if !*staged {
-            unstaged_tracked_paths.push(path.clone());
+        if !staged {
+            unstaged_tracked_paths.push(path);
         }
     }
     if tracked_paths.is_empty() {
@@ -607,7 +732,8 @@ pub(crate) fn stash_push_repo(
         return Err(anyhow!("No tracked changes to stash"));
     }
 
-    let label = stash_label(&snapshot.branch, message);
+    let branch = super::helpers::detect_git_branch(repo_root);
+    let label = stash_label(&branch, message);
     let index_commit = repo.new_commit(format!("index on {label}"), index_tree_id, [head_id])?;
     let stash_commit = repo.new_commit(
         format!("WIP on {label}"),
@@ -722,6 +848,14 @@ fn append_section(rows: &mut Vec<GitStatusRow>, title: &str, section_rows: Vec<G
     }
 }
 
+fn append_deferred_section(rows: &mut Vec<GitStatusRow>, title: &str) {
+    rows.push(GitStatusRow::Section {
+        title: title.to_string(),
+        count: 0,
+    });
+    rows.push(GitStatusRow::Message("(not loaded)".to_string()));
+}
+
 #[derive(Clone, Debug)]
 struct DiffHunk {
     display_start_line: usize,
@@ -784,7 +918,7 @@ fn diff_preview_for_target(repo_root: &Path, target: &GitTarget) -> Result<DiffP
                 hunks: rendered.hunks,
             })
         }
-        GitTarget::Stash { index } => {
+        GitTarget::Stash { index, .. } => {
             let entry = stash_entry(&repo, *index)?;
             let diff = stash_diff(&repo, &entry)?;
             Ok(DiffPreview {
@@ -955,17 +1089,15 @@ fn list_head_reflog_commits(repo: &gix::Repository, limit: usize) -> Result<Vec<
     let mut seen = BTreeSet::new();
     let mut entries = Vec::new();
     let mut log_iter = head.log_iter();
-    let lines = log_iter
-        .all()?
-        .map(|iter| iter.filter_map(Result::ok).collect::<Vec<_>>())
-        .unwrap_or_default();
-    for line in lines.into_iter().rev() {
+    let Some(lines) = log_iter.rev()? else {
+        return Ok(entries);
+    };
+    for line in lines {
         if entries.len() >= limit {
             break;
         }
-        let Ok(oid) = gix::hash::ObjectId::from_hex(line.new_oid.as_ref()) else {
-            continue;
-        };
+        let line = line?;
+        let oid = line.new_oid;
         if oid.is_null() || !seen.insert(oid) {
             continue;
         }
@@ -1031,11 +1163,15 @@ fn list_local_branches(repo: &gix::Repository) -> Result<Vec<BranchEntry>> {
     Ok(branches)
 }
 
-fn list_recent_branches(repo: &gix::Repository, limit: usize) -> Result<Vec<BranchEntry>> {
+fn list_recent_branches(
+    repo: &gix::Repository,
+    local: &[BranchEntry],
+    limit: usize,
+) -> Result<Vec<BranchEntry>> {
     let current = repo.head_name()?.map(|name| name.shorten().to_string());
-    let existing = list_local_branches(repo)?
-        .into_iter()
-        .map(|entry| entry.name)
+    let existing = local
+        .iter()
+        .map(|entry| entry.name.clone())
         .collect::<BTreeSet<_>>();
     let head = repo.head()?;
     let mut seen = BTreeSet::new();
@@ -1421,12 +1557,7 @@ fn clear_index_extensions(index: &mut gix::index::File) {
 }
 
 fn ensure_repo_clean_for_stash_apply(repo_root: &Path) -> Result<()> {
-    let snapshot = status_snapshot(repo_root)?;
-    if snapshot
-        .rows
-        .iter()
-        .any(|row| matches!(row, GitStatusRow::File { .. }))
-    {
+    if repo_has_changes(repo_root)? {
         return Err(anyhow!(
             "Stash apply/pop requires a clean worktree and index"
         ));
@@ -1435,17 +1566,21 @@ fn ensure_repo_clean_for_stash_apply(repo_root: &Path) -> Result<()> {
 }
 
 fn ensure_repo_clean_for_checkout(repo_root: &Path) -> Result<()> {
-    let snapshot = status_snapshot(repo_root)?;
-    if snapshot
-        .rows
-        .iter()
-        .any(|row| matches!(row, GitStatusRow::File { .. }))
-    {
+    if repo_has_changes(repo_root)? {
         return Err(anyhow!(
             "Branch checkout requires a clean worktree and index"
         ));
     }
     Ok(())
+}
+
+fn repo_has_changes(repo_root: &Path) -> Result<bool> {
+    let repo = gix::discover(repo_root)?;
+    let mut iter = repo
+        .status(gix::progress::Discard)?
+        .untracked_files(gix::status::UntrackedFiles::Files)
+        .into_iter(Vec::<BString>::new())?;
+    Ok(iter.next().transpose()?.is_some())
 }
 
 fn stash_label(branch: &Option<String>, message: Option<&str>) -> String {
@@ -2023,8 +2158,9 @@ fn kind_label(kind: GitChangeKind) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::render_rows;
-    use crate::editor::{GitChangeKind, GitStatusRow};
+    use super::{append_rows_or_error, render_rows, visible_row_for_target};
+    use crate::editor::{GitChangeKind, GitStatusRow, GitTarget};
+    use anyhow::anyhow;
     use std::collections::HashSet;
     use std::path::PathBuf;
 
@@ -2049,5 +2185,52 @@ mod tests {
         assert!(text.contains("Repository: /tmp/demo"));
         assert!(text.contains("Staged (1)"));
         assert!(text.contains("S M src/main.rs"));
+    }
+
+    #[test]
+    fn semantic_target_survives_rows_inserted_before_it() {
+        let target = GitTarget::File {
+            path: PathBuf::from("keep.rs"),
+            kind: GitChangeKind::Modified,
+            staged: false,
+        };
+        let rows = vec![
+            GitStatusRow::Header("new header".to_string()),
+            GitStatusRow::Section {
+                title: "Unstaged".to_string(),
+                count: 2,
+            },
+            GitStatusRow::File {
+                path: PathBuf::from("new.rs"),
+                kind: GitChangeKind::Added,
+                staged: false,
+            },
+            GitStatusRow::File {
+                path: PathBuf::from("keep.rs"),
+                kind: GitChangeKind::Added,
+                staged: true,
+            },
+        ];
+        assert_eq!(
+            visible_row_for_target(&rows, &HashSet::new(), &target),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn partial_section_failures_render_as_errors() {
+        let mut rows = Vec::new();
+        append_rows_or_error::<usize>(
+            &mut rows,
+            Err(anyhow!("reflog unreadable")),
+            |_| unreachable!(),
+        );
+        assert_eq!(
+            rows,
+            vec![GitStatusRow::Message(
+                "Error: reflog unreadable".to_string()
+            )]
+        );
+        assert!(render_rows(&rows, &HashSet::new()).contains("Error: reflog unreadable"));
     }
 }
