@@ -1,8 +1,7 @@
 #!/bin/sh
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$root/Cargo.toml" | head -1)
-: "${version:?unable to determine package version}"
+version=$($root/packaging/version.sh)
 binary="$root/target/release/cigar"
 test -x "$binary" || {
     echo "error: $binary is missing or is not executable; run cargo build --release first" >&2
