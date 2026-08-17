@@ -3,6 +3,7 @@ name: Cigar CI
 on:
   push:
     branches: [master, main]
+    tags: ['*']
   pull_request:
   workflow_dispatch:
 
@@ -10,13 +11,13 @@ jobs:
   test:
     runs-on: linux-amd64
     container:
-      image: docker.io/library/node:22-bookworm
+      image: docker.io/library/node:22-trixie
     steps:
       - uses: actions/checkout@v4
       - name: Install build tools
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends curl build-essential dpkg-dev tar gzip gcc-mingw-w64-x86-64 file
+          apt-get install -y --no-install-recommends curl build-essential dpkg-dev apt-utils makepkg pacman-package-manager libarchive-tools gcc-mingw-w64-x86-64 file
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
           . "$HOME/.cargo/env"
           rustup target add x86_64-pc-windows-gnu
@@ -33,14 +34,25 @@ jobs:
           . "$HOME/.cargo/env"
           mkdir -p dist
           packaging/debian/build.sh
+          version="$(packaging/version.sh)"
+          test -f "dist/cigar_${version}_amd64.deb"
+          repo="$(mktemp -d)/repository"
+          packaging/debian/generate-repository.sh "dist/cigar_${version}_amd64.deb" "$repo"
+          packaging/debian/validate-repository.sh "$repo"
       - name: Build Arch package for validation
         run: |
           . "$HOME/.cargo/env"
           packaging/arch/build.sh
+          version="$(packaging/version.sh)"
+          package="dist/cigar-${version}-1-x86_64.pkg.tar.gz"
+          test -f "$package"
+          packaging/arch/validate-package.sh "$package"
+          packaging/arch/validate-repository.sh "$package"
       - name: Verify artifacts
         run: |
-          test -n "$(find dist -maxdepth 1 -name '*.deb' -print -quit)"
-          test -n "$(find dist -maxdepth 1 -name '*.pkg.tar.gz' -print -quit)"
+          version="$(packaging/version.sh)"
+          test -f "dist/cigar_${version}_amd64.deb"
+          test -f "dist/cigar-${version}-1-x86_64.pkg.tar.gz"
           test -f dist/windows/cigar.exe
           file dist/windows/cigar.exe | grep -q 'PE32+ executable.*x86-64'
           ls -lh dist
@@ -51,20 +63,11 @@ jobs:
     needs: test
     runs-on: linux-amd64
     container:
-      image: docker.io/library/node:22-bookworm
+      image: docker.io/library/node:22-trixie
     steps:
       - uses: actions/checkout@v4
       - name: Verify release tag matches Cargo version
-        shell: bash
-        run: |
-          tag_version="${GITHUB_REF_NAME#v}"
-          cargo_version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)"
-          test -n "$cargo_version"
-          test "$tag_version" = "$cargo_version" || {
-            echo "Tag $GITHUB_REF_NAME does not match Cargo version $cargo_version"
-            exit 1
-          }
-          echo "Validated release version $cargo_version"
+        run: packaging/validate-release-tag.sh "$GITHUB_REF_NAME"
 
   reject-branch-release:
     if: startsWith(github.ref, 'refs/heads/') && github.event_name == 'push'
@@ -73,7 +76,7 @@ jobs:
     steps:
       - run: echo "Build/test completed; no package publication occurs for branch pushes."
 
-  reject-numeric-tag:
+  reject-invalid-tag:
     if: startsWith(github.ref, 'refs/tags/') && !startsWith(github.ref, 'refs/tags/v')
     runs-on: linux-amd64
     steps:

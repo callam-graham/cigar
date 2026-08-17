@@ -1,0 +1,15 @@
+pkgname=cigar
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc='Cigar terminal text editor'
+arch=('x86_64')
+url='https://github.com/callam-graham/cigar'
+license=('MIT')
+depends=('glibc' 'gcc-libs')
+source=('cigar' 'LICENSE')
+sha256sums=('SKIP' 'SKIP')
+
+package() {
+    install -Dm755 "$srcdir/cigar" "$pkgdir/usr/bin/cigar"
+    install -Dm644 "$srcdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
