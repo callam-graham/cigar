@@ -63,6 +63,12 @@ fn expand_git_section(app: &mut App, title: &str) {
     app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
 }
 
+#[test]
+fn keyboard_enhancement_push_follows_terminal_capability() {
+    assert!(should_push_keyboard_enhancement(true));
+    assert!(!should_push_keyboard_enhancement(false));
+}
+
 mod agenda;
 mod core;
 mod dired;

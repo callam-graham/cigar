@@ -19,6 +19,7 @@ use crossterm::event::{
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    supports_keyboard_enhancement,
 };
 use ignore::WalkBuilder;
 use ratatui::Terminal;
@@ -830,7 +831,7 @@ impl App {
     pub fn run(&mut self) -> Result<()> {
         let mut terminal = setup_terminal()?;
         spawn_input_reader(self.app_event_tx.clone());
-        let result = self.run_loop(&mut terminal);
+        let result = self.run_loop(&mut terminal.terminal);
         let restore = restore_terminal(terminal);
         result.and(restore)
     }
@@ -4817,19 +4818,76 @@ fn expand_home_path(input: &str) -> PathBuf {
     PathBuf::from(input)
 }
 
-fn setup_terminal() -> Result<Terminal<CrosstermBackend<Stdout>>> {
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TerminalSetupState {
+    raw_mode_enabled: bool,
+    alternate_screen_entered: bool,
+    keyboard_enhancement_pushed: bool,
+}
+
+struct UiTerminalSession {
+    terminal: Terminal<CrosstermBackend<Stdout>>,
+    state: TerminalSetupState,
+}
+
+fn should_push_keyboard_enhancement(supported: bool) -> bool {
+    supported
+}
+
+fn unwind_terminal_setup(stdout: &mut Stdout, state: &TerminalSetupState) {
+    if state.keyboard_enhancement_pushed {
+        let _ = execute!(stdout, PopKeyboardEnhancementFlags);
+    }
+    if state.alternate_screen_entered {
+        let _ = execute!(stdout, LeaveAlternateScreen);
+    }
+    if state.raw_mode_enabled {
+        let _ = disable_raw_mode();
+    }
+}
+
+fn setup_terminal() -> Result<UiTerminalSession> {
+    let mut state = TerminalSetupState::default();
     enable_raw_mode()?;
+    state.raw_mode_enabled = true;
+
     let mut stdout = io::stdout();
-    execute!(
-        stdout,
-        EnterAlternateScreen,
-        PushKeyboardEnhancementFlags(
-            KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
-        )
-    )?;
+    if let Err(error) = execute!(stdout, EnterAlternateScreen) {
+        unwind_terminal_setup(&mut stdout, &state);
+        return Err(error.into());
+    }
+    state.alternate_screen_entered = true;
+
+    let keyboard_enhancement_supported = match supports_keyboard_enhancement() {
+        Ok(supported) => supported,
+        Err(error) => {
+            unwind_terminal_setup(&mut stdout, &state);
+            return Err(error.into());
+        }
+    };
+    if should_push_keyboard_enhancement(keyboard_enhancement_supported) {
+        if let Err(error) = execute!(
+            stdout,
+            PushKeyboardEnhancementFlags(
+                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                    | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+            )
+        ) {
+            unwind_terminal_setup(&mut stdout, &state);
+            return Err(error.into());
+        }
+        state.keyboard_enhancement_pushed = true;
+    }
+
     let backend = CrosstermBackend::new(stdout);
-    Ok(Terminal::new(backend)?)
+    match Terminal::new(backend) {
+        Ok(terminal) => Ok(UiTerminalSession { terminal, state }),
+        Err(error) => {
+            let mut stdout = io::stdout();
+            unwind_terminal_setup(&mut stdout, &state);
+            Err(error.into())
+        }
+    }
 }
 
 fn spawn_input_reader(tx: Sender<AppEvent>) {
@@ -4973,15 +5031,28 @@ fn find_literal_matches(buffer: &Buffer, needle: &str) -> Vec<(usize, usize)> {
     out
 }
 
-fn restore_terminal(mut terminal: Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        PopKeyboardEnhancementFlags,
-        LeaveAlternateScreen
-    )?;
-    terminal.show_cursor()?;
-    Ok(())
+fn restore_terminal(mut session: UiTerminalSession) -> Result<()> {
+    let mut first_error = disable_raw_mode().err();
+
+    if session.state.keyboard_enhancement_pushed
+        && let Err(error) = execute!(session.terminal.backend_mut(), PopKeyboardEnhancementFlags)
+        && first_error.is_none()
+    {
+        first_error = Some(error);
+    }
+    if session.state.alternate_screen_entered
+        && let Err(error) = execute!(session.terminal.backend_mut(), LeaveAlternateScreen)
+        && first_error.is_none()
+    {
+        first_error = Some(error);
+    }
+    if let Err(error) = session.terminal.show_cursor()
+        && first_error.is_none()
+    {
+        first_error = Some(error);
+    }
+
+    first_error.map_or(Ok(()), |error| Err(error.into()))
 }
 
 #[cfg(test)]

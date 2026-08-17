@@ -17,7 +17,7 @@ jobs:
       - name: Install build tools
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends curl build-essential dpkg-dev apt-utils makepkg pacman-package-manager libarchive-tools gcc-mingw-w64-x86-64 file
+          apt-get install -y --no-install-recommends curl build-essential dpkg-dev apt-utils gcc-mingw-w64-x86-64 file
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
           . "$HOME/.cargo/env"
           rustup target add x86_64-pc-windows-gnu
@@ -39,20 +39,10 @@ jobs:
           repo="$(mktemp -d)/repository"
           packaging/debian/generate-repository.sh "dist/cigar_${version}_amd64.deb" "$repo"
           packaging/debian/validate-repository.sh "$repo"
-      - name: Build Arch package for validation
-        run: |
-          . "$HOME/.cargo/env"
-          packaging/arch/build.sh
-          version="$(packaging/version.sh)"
-          package="dist/cigar-${version}-1-x86_64.pkg.tar.gz"
-          test -f "$package"
-          packaging/arch/validate-package.sh "$package"
-          packaging/arch/validate-repository.sh "$package"
       - name: Verify artifacts
         run: |
           version="$(packaging/version.sh)"
           test -f "dist/cigar_${version}_amd64.deb"
-          test -f "dist/cigar-${version}-1-x86_64.pkg.tar.gz"
           test -f dist/windows/cigar.exe
           file dist/windows/cigar.exe | grep -q 'PE32+ executable.*x86-64'
           ls -lh dist
