@@ -382,6 +382,12 @@ fn dired_add_file_and_directory_via_minibuffer_prompt() {
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
     assert!(dir.join("created.txt").exists());
     assert_eq!(app.focus, Focus::Editor);
+    assert_eq!(
+        app.current_dired_state()
+            .and_then(|state| state.entries.get(app.editor.current().line_col().0))
+            .map(|entry| entry.path.as_path()),
+        Some(dir.join("created.txt").as_path())
+    );
 
     app.handle_key(key(KeyCode::Char('a'), KeyModifiers::NONE));
     assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::DiredAdd));
@@ -389,6 +395,12 @@ fn dired_add_file_and_directory_via_minibuffer_prompt() {
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
     assert!(dir.join("new_dir").is_dir());
     assert_eq!(app.focus, Focus::Editor);
+    assert_eq!(
+        app.current_dired_state()
+            .and_then(|state| state.entries.get(app.editor.current().line_col().0))
+            .map(|entry| entry.path.as_path()),
+        Some(dir.join("new_dir").as_path())
+    );
     let _ = fs::remove_dir_all(tmp);
 }
 
@@ -655,12 +667,14 @@ fn dired_filter_updates_live_and_cancel_restores_entries() {
     let filtered = app.editor.current().text.to_string();
     assert!(filtered.contains("alpha.txt"));
     assert!(!filtered.contains("beta.txt"));
+    assert_eq!(app.dired_filter_indicator(), Some("^a"));
 
     app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
     let restored = app.editor.current().text.to_string();
     assert!(restored.contains("alpha.txt"));
     assert!(restored.contains("beta.txt"));
     assert_eq!(app.focus, Focus::Editor);
+    assert_eq!(app.dired_filter_indicator(), None);
     let _ = fs::remove_dir_all(tmp);
 }
 

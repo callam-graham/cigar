@@ -12,7 +12,7 @@
 - `F6`: Open the git status porcelain for the current repository
 - `F7`: Open a terminal buffer
 - `Ctrl+Alt+Shift+D`: Open dired in the current working directory
-- `Ctrl+Alt+Z`: Comment the current line using a file-type-aware comment token (fallback `#`)
+- `Ctrl+Alt+Z`: Toggle a comment on the current line using a file-type-aware comment token (fallback `#`)
 - `F5`: Close split and keep the focused pane
 - `F8`: Kill-buffer picker (tag buffers, then close with save prompts for unsaved)
 - `M-x dired`: Open dired command (same behavior as `Ctrl+Alt+Shift+D`)
@@ -54,7 +54,7 @@
 - `Shift+D`: Delete marked entries (or current entry) recursively, with confirmation
 - `r`: Rename current entry (prompts for new filename)
 - `a`: Add entry (creates file; trailing `/` creates directory)
-- `f`: Filter visible entries by regex in the minibuffer; updates live while typing
+- `f`: Filter visible entries by regex in the minibuffer; updates live while typing, the active filter is shown in the status bar, and `Esc` restores the previous filter
 - `z`: Archive marked entries (or current entry) into a `.zip` file with confirmation
 - `Shift+Z`: Archive marked entries (or current entry) into a `.tar.gz` file with confirmation
 - `g`: Dired goto leader popup

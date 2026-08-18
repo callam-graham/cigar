@@ -359,6 +359,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         .and_then(|idx| app.editor.buffers.get(idx))
         .filter(|buffer| buffer.is_dired_mode())
         .map(|_| app.dired_sort_label());
+    let dired_filter = active_buffer_index
+        .and_then(|idx| app.editor.buffers.get(idx))
+        .filter(|buffer| buffer.is_dired_mode())
+        .and_then(|_| app.dired_filter_indicator());
     let status_left = status_left_text(
         &active_buffer_name,
         app.git_branch(),
@@ -366,6 +370,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         app.is_macro_recording(),
         dired_clipboard.as_deref(),
         dired_sort,
+        dired_filter,
     );
     let status_style = Style::default().fg(app.theme.ui.gutter_current);
     let status_block = Block::default()
@@ -1550,6 +1555,7 @@ fn status_left_text(
     macro_recording: bool,
     dired_clipboard: Option<&str>,
     dired_sort: Option<&str>,
+    dired_filter: Option<&str>,
 ) -> String {
     let mut status = match git_branch {
         Some(branch) => format!(" {} | {} | {}", buffer_name, branch, lsp_brief),
@@ -1565,6 +1571,10 @@ fn status_left_text(
     if let Some(sort) = dired_sort {
         status.push_str(" | sort:");
         status.push_str(sort);
+    }
+    if let Some(filter) = dired_filter {
+        status.push_str(" | filter:");
+        status.push_str(filter);
     }
     status
 }
@@ -1597,7 +1607,7 @@ mod tests {
 
     #[test]
     fn status_text_includes_macro_recording_indicator() {
-        let status = status_left_text("file.rs", Some("main"), "lsp:ready", true, None, None);
+        let status = status_left_text("file.rs", Some("main"), "lsp:ready", true, None, None, None);
         assert!(status.contains("| REC"));
     }
 
@@ -1610,9 +1620,11 @@ mod tests {
             false,
             Some("Copy: file.txt"),
             Some("modified"),
+            Some("\\.rs$"),
         );
         assert!(status.contains("| Copy: file.txt"));
         assert!(status.contains("| sort:modified"));
+        assert!(status.contains("| filter:\\.rs$"));
     }
 
     #[test]

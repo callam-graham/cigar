@@ -1064,6 +1064,11 @@ impl App {
         let _ = self.refresh_current_dired_buffer();
     }
 
+    pub(crate) fn dired_filter_indicator(&self) -> Option<&str> {
+        self.current_dired_state()
+            .and(self.dired_filter_query.as_deref())
+    }
+
     pub(super) fn dired_goto_from_leader_key(&mut self, key: KeyEvent) {
         if key.code == KeyCode::Esc {
             self.status_warn("Dired goto cancelled");
@@ -1318,7 +1323,7 @@ impl App {
                 self.pending_dired = None;
                 self.focus = Focus::Editor;
                 self.invalidate_project_search_cache();
-                let _ = self.refresh_current_dired_buffer();
+                let _ = self.refresh_current_dired_buffer_with_selection(Some(&target));
                 self.status = if create_dir {
                     format!("Created directory {}", target.display())
                 } else {

@@ -28,7 +28,7 @@ High-level orchestration of editor behavior.
   - opening directories into dired buffers
   - single-dired-buffer invariant
   - dired entry refresh/render text model helpers
-  - regex-based dired filtering via minibuffer, with live updates while typing
+  - regex-based dired filtering via minibuffer, with live updates while typing, a persistent status-bar indicator, and `Esc` restoration of the prior filter
   - file operations (mark/copy/cut/paste/delete)
   - dired toggles (dotfiles/details), with dotfiles hidden by default and toggle state persisted for the editor session
   - dired goto-leader destination mapping
@@ -176,7 +176,9 @@ Syntax highlighting engine.
 - Marking via `Space` toggles mark and advances to next row when possible.
 - File operations requiring confirmation are confirmation-gated in minibuffer (`y/n`), including delete and archive.
 - `Ctrl+V` clears staged dired file clipboard for both copy and cut flows after paste.
-- Dired regex filtering is live while the minibuffer is open; `Enter` keeps the filter and `Esc` restores the previous filter.
+- Dired regex filtering is live while the minibuffer is open; `Enter` keeps the filter, its active regex is shown in the status bar, and `Esc` restores the previous filter.
+- Dired creation refreshes with the newly created file or directory selected.
+- `Ctrl+Alt+Z` / `M-x comment-current-line` toggles a file-type-aware comment on the current text line.
 - `Enter` on image files launches `feh`; `Enter` on video files launches `mpv`; on Linux `Enter` on PDF files launches `evince`; missing programs surface an error in the status line.
 - Dired goto leader paths that depend on home should be derived from `$HOME` (e.g. `g t` -> `~/Projects/project`).
 - Text buffers show a cursor-anchored LSP completion popup, inline diagnostics, and dim inlay hints when the active server supports them.

@@ -1446,6 +1446,7 @@ fn leader_ctrl_alt_n_opens_file_at_point() {
     fs::write(&target, "task\n").expect("write target");
 
     let mut app = App::new().expect("app");
+    app.root_dir = tmp.clone();
     app.open_path(&current).expect("open current");
     app.editor.current_mut().set_cursor_line_col(0, 5);
 
@@ -1475,6 +1476,7 @@ fn leader_ctrl_alt_n_falls_back_to_absolute_suffix_search() {
     fs::write(&target, "task\n").expect("write target");
 
     let mut app = App::new().expect("app");
+    app.root_dir = tmp.clone();
     app.open_path(&current).expect("open current");
     app.editor.current_mut().set_cursor_line_col(0, 5);
 
@@ -1520,6 +1522,53 @@ fn ctrl_alt_z_comments_current_python_line_with_hash() {
 
     assert_eq!(app.editor.current().text.to_string(), "    # print('x')\n");
     assert_eq!(app.editor.current().line_col(), (0, 6));
+
+    app.handle_key(key(
+        KeyCode::Char('z'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ));
+    assert_eq!(app.editor.current().text.to_string(), "    print('x')\n");
+    assert_eq!(app.editor.current().line_col(), (0, 4));
+}
+
+#[test]
+fn comment_current_line_is_available_from_the_command_picker() {
+    let mut app = App::new().expect("app");
+    app.handle_key(key(KeyCode::F(4), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('c'), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('o'), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('m'), KeyModifiers::NONE));
+
+    assert!(
+        app.minibuffer
+            .candidates
+            .iter()
+            .any(|candidate| candidate.label == "comment-current-line")
+    );
+}
+
+#[test]
+fn consult_find_uses_the_current_files_git_repository_root() {
+    let tmp = unique_tmp_dir();
+    let repo = tmp.join("repo");
+    let nested = repo.join("nested");
+    fs::create_dir_all(&nested).expect("mkdir");
+    Command::new("git")
+        .args(["init", "--quiet", repo.to_str().expect("repo path")])
+        .status()
+        .expect("git init");
+    let current = nested.join("current.txt");
+    let sibling = repo.join("sibling.txt");
+    fs::write(&current, "current\n").expect("write current");
+    fs::write(&sibling, "sibling\n").expect("write sibling");
+
+    let mut app = App::new_with_initial_path(Some(current)).expect("app");
+    app.root_dir = tmp.clone();
+    let paths = app.project_file_paths();
+
+    assert!(paths.contains(&sibling));
+    assert!(paths.iter().all(|path| path.starts_with(&repo)));
+    let _ = fs::remove_dir_all(tmp);
 }
 
 #[test]

@@ -211,6 +211,7 @@ pub enum CommandId {
     LspDiagnostics,
     LspDiagnosticNext,
     LspDiagnosticPrev,
+    CommentCurrentLine,
     ExpandRegion,
     ExpandRegionFunction,
     ExpandRegionArgument,
@@ -3311,30 +3312,58 @@ impl App {
             break;
         }
 
+        let uncomment = {
+            let buffer = self.editor.current();
+            let remaining = buffer.text.slice(insert_at..line_end).to_string();
+            remaining.starts_with(prefix)
+                && (suffix.is_empty()
+                    || trim_line_ending(&remaining[prefix.len()..]).ends_with(suffix))
+        };
+
         {
             let buffer = self.editor.current_mut();
             buffer.record_undo_snapshot();
-            if !suffix.is_empty() {
-                let mut suffix_at = line_end;
-                if suffix_at > line_start {
-                    let ch = buffer.text.char(suffix_at.saturating_sub(1));
-                    if ch == '\n' {
-                        suffix_at = suffix_at.saturating_sub(1);
-                        if suffix_at > line_start
-                            && buffer.text.char(suffix_at.saturating_sub(1)) == '\r'
-                        {
-                            suffix_at = suffix_at.saturating_sub(1);
-                        }
+            if uncomment {
+                buffer
+                    .text
+                    .remove(insert_at..insert_at + prefix.chars().count());
+                if !suffix.is_empty() {
+                    let line_end = buffer.text.line_to_char(line + 1);
+                    let mut content_end = line_end;
+                    while content_end > 0
+                        && matches!(buffer.text.char(content_end - 1), '\r' | '\n')
+                    {
+                        content_end -= 1;
+                    }
+                    let suffix_start = content_end.saturating_sub(suffix.chars().count());
+                    if buffer.text.slice(suffix_start..content_end).to_string() == suffix {
+                        buffer.text.remove(suffix_start..content_end);
                     }
                 }
-                buffer.text.insert(suffix_at, suffix);
-            }
-            buffer.text.insert(insert_at, prefix);
-            buffer.cursor = if buffer.cursor >= insert_at {
-                buffer.cursor + prefix.chars().count()
+                buffer.cursor = buffer.cursor.saturating_sub(prefix.chars().count());
             } else {
-                buffer.cursor
-            };
+                if !suffix.is_empty() {
+                    let mut suffix_at = line_end;
+                    if suffix_at > line_start {
+                        let ch = buffer.text.char(suffix_at.saturating_sub(1));
+                        if ch == '\n' {
+                            suffix_at = suffix_at.saturating_sub(1);
+                            if suffix_at > line_start
+                                && buffer.text.char(suffix_at.saturating_sub(1)) == '\r'
+                            {
+                                suffix_at = suffix_at.saturating_sub(1);
+                            }
+                        }
+                    }
+                    buffer.text.insert(suffix_at, suffix);
+                }
+                buffer.text.insert(insert_at, prefix);
+                buffer.cursor = if buffer.cursor >= insert_at {
+                    buffer.cursor + prefix.chars().count()
+                } else {
+                    buffer.cursor
+                };
+            }
             buffer.dirty = true;
             buffer.text_revision = buffer.text_revision.saturating_add(1);
             buffer.clear_selection();
@@ -3342,12 +3371,29 @@ impl App {
 
         self.on_current_buffer_changed();
         self.ensure_cursor_visible();
-        self.status = "Commented current line".to_string();
+        self.status = if uncomment {
+            "Uncommented current line".to_string()
+        } else {
+            "Commented current line".to_string()
+        };
     }
 
     fn working_context(&self) -> WorkingContext {
+        if self.editor.current().is_dired_mode() {
+            return WorkingContext {
+                search_root: self.active_working_dir(),
+            };
+        }
+        if let Some(path) = self.editor.current().path.as_deref()
+            && let Some(directory) = path.parent()
+        {
+            return WorkingContext {
+                search_root: git_repository_root(directory)
+                    .unwrap_or_else(|| directory.to_path_buf()),
+            };
+        }
         WorkingContext {
-            search_root: self.active_working_dir(),
+            search_root: self.root_dir.clone(),
         }
     }
 
@@ -5011,6 +5057,24 @@ fn comment_tokens_for_path(path: Option<&Path>) -> (&'static str, &'static str) 
         Some("tex" | "cls" | "sty") => ("% ", ""),
         _ => ("# ", ""),
     }
+}
+
+fn trim_line_ending(line: &str) -> &str {
+    line.trim_end_matches(['\r', '\n'])
+}
+
+fn git_repository_root(directory: &Path) -> Option<PathBuf> {
+    let output = ProcessCommand::new("git")
+        .arg("-C")
+        .arg(directory)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let root = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!root.is_empty()).then(|| PathBuf::from(root))
 }
 
 fn find_literal_matches(buffer: &Buffer, needle: &str) -> Vec<(usize, usize)> {

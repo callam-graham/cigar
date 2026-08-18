@@ -200,6 +200,14 @@ pub(super) const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         spec: CommandSpec {
+            id: CommandId::CommentCurrentLine,
+            name: "comment-current-line",
+            annotation: "Toggle a file-type-aware comment on the current line",
+        },
+        handler: App::comment_current_line,
+    },
+    CommandEntry {
+        spec: CommandSpec {
             id: CommandId::Terminal,
             name: "terminal",
             annotation: "Open an interactive shell in a terminal buffer",
