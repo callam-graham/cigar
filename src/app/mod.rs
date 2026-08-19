@@ -49,9 +49,12 @@ use self::git_status::{
     create_branch_and_checkout_repo as git_create_branch_and_checkout_repo,
     current_row as current_git_status_row, delete_branch_repo as git_delete_branch_repo,
     diff_for_target as git_diff_for_target, discard_hunk as git_discard_hunk,
-    discard_path as git_discard_path, merge_branch_repo as git_merge_branch_repo,
-    open_status_buffer, pull_current_branch_repo as git_pull_current_branch_repo,
+    discard_path as git_discard_path, has_http_remote as git_has_http_remote,
+    merge_branch_repo as git_merge_branch_repo, open_status_buffer,
+    pull_current_branch_repo as git_pull_current_branch_repo,
+    pull_current_branch_with_http_auth as git_pull_current_branch_with_http_auth,
     push_current_branch_repo as git_push_current_branch_repo,
+    push_current_branch_with_http_auth as git_push_current_branch_with_http_auth,
     render_rows as render_git_status_rows, stage_hunk as git_stage_hunk,
     stage_path as git_stage_path, status_snapshot, target_for_row as git_target_for_row,
     unstage_hunk as git_unstage_hunk, unstage_path as git_unstage_path,
@@ -98,6 +101,11 @@ pub(crate) enum AppEvent {
     GitStatusReady {
         generation: u64,
         result: std::result::Result<git_status::GitStatusSnapshot, String>,
+    },
+    #[cfg_attr(test, allow(dead_code))]
+    GitRemoteReady {
+        operation: GitRemoteOperation,
+        result: std::result::Result<String, String>,
     },
 }
 
@@ -165,6 +173,30 @@ pub enum MinibufferMode {
     GitStashMessage,
     GitBranchName,
     GitBranchCheckout,
+    GitHttpUsername,
+    GitHttpPassword,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GitRemoteOperation {
+    Push,
+    Pull,
+}
+
+impl GitRemoteOperation {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Push => "Push",
+            Self::Pull => "Pull",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PendingGitHttpAuth {
+    repo_root: PathBuf,
+    operation: GitRemoteOperation,
+    username: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -709,6 +741,7 @@ pub struct App {
     pending_git_commit: Option<PendingGitCommit>,
     pending_git_stash: Option<PendingGitStash>,
     pending_git_branch_create: Option<PendingGitBranchCreate>,
+    pending_git_http_auth: Option<PendingGitHttpAuth>,
     pub calendar_popup: Option<CalendarPopupState>,
     dired_filter_query: Option<String>,
     dired_filter_preview_origin: Option<Option<String>>,
@@ -795,6 +828,7 @@ impl App {
             pending_git_commit: None,
             pending_git_stash: None,
             pending_git_branch_create: None,
+            pending_git_http_auth: None,
             calendar_popup: None,
             dired_filter_query: None,
             dired_filter_preview_origin: None,
@@ -867,6 +901,10 @@ impl App {
                 }
                 Ok(AppEvent::GitStatusReady { generation, result }) => {
                     self.apply_git_status_result(generation, result);
+                    needs_redraw = true;
+                }
+                Ok(AppEvent::GitRemoteReady { operation, result }) => {
+                    self.apply_git_remote_result(operation, result);
                     needs_redraw = true;
                 }
                 Ok(AppEvent::TerminalWake) | Err(RecvTimeoutError::Timeout) => {}
@@ -1646,6 +1684,7 @@ impl App {
         self.pending_git_commit = None;
         self.pending_git_stash = None;
         self.pending_git_branch_create = None;
+        self.pending_git_http_auth = None;
         self.dired_filter_preview_origin = None;
         self.quit_unsaved_queue.clear();
         self.kill_buffer_queue.clear();
@@ -2229,13 +2268,7 @@ impl App {
             self.status = "No active repository".to_string();
             return;
         };
-        match git_push_current_branch_repo(&repo_root) {
-            Ok(summary) => {
-                self.refresh_git_status();
-                self.status = summary;
-            }
-            Err(err) => self.status = format!("Push failed: {err}"),
-        }
+        self.start_git_remote_operation(repo_root, GitRemoteOperation::Push);
     }
 
     fn pull_current_branch_from_git_status(&mut self) {
@@ -2243,13 +2276,115 @@ impl App {
             self.status = "No active repository".to_string();
             return;
         };
-        match git_pull_current_branch_repo(&repo_root) {
+        self.start_git_remote_operation(repo_root, GitRemoteOperation::Pull);
+    }
+
+    fn start_git_remote_operation(&mut self, repo_root: PathBuf, operation: GitRemoteOperation) {
+        match git_has_http_remote(&repo_root) {
+            Ok(true) => self.open_git_http_username_prompt(repo_root, operation),
+            Ok(false) => self.launch_git_remote_operation(repo_root, operation, None),
+            Err(err) => {
+                self.status = format!("{} setup failed: {err}", operation.label());
+            }
+        }
+    }
+
+    fn open_git_http_username_prompt(&mut self, repo_root: PathBuf, operation: GitRemoteOperation) {
+        self.pending_git_http_auth = Some(PendingGitHttpAuth {
+            repo_root,
+            operation,
+            username: String::new(),
+        });
+        self.focus = Focus::Minibuffer(MinibufferMode::GitHttpUsername);
+        self.minibuffer.prompt = format!("{} HTTP username: ", operation.label());
+        self.minibuffer.input.clear();
+        self.minibuffer.candidates.clear();
+        self.minibuffer.selected = 0;
+        self.status = "Enter Git HTTP username and press Enter (Esc cancels)".to_string();
+    }
+
+    fn resolve_git_http_username_submit(&mut self) {
+        let username = self.minibuffer.input.trim().to_string();
+        if username.is_empty() {
+            self.status = "Git HTTP username is required".to_string();
+            return;
+        }
+        let Some(pending) = &mut self.pending_git_http_auth else {
+            self.status = "No pending Git HTTP operation".to_string();
+            self.focus = Focus::Editor;
+            return;
+        };
+        pending.username = username;
+        self.focus = Focus::Minibuffer(MinibufferMode::GitHttpPassword);
+        self.minibuffer.prompt = format!("{} HTTP password: ", pending.operation.label());
+        self.minibuffer.input.clear();
+        self.minibuffer.candidates.clear();
+        self.minibuffer.selected = 0;
+        self.status = "Enter Git HTTP password and press Enter (Esc cancels)".to_string();
+    }
+
+    fn resolve_git_http_password_submit(&mut self) {
+        let password = std::mem::take(&mut self.minibuffer.input);
+        let Some(pending) = self.pending_git_http_auth.take() else {
+            self.status = "No pending Git HTTP operation".to_string();
+            self.focus = Focus::Editor;
+            return;
+        };
+        self.minibuffer.candidates.clear();
+        self.minibuffer.selected = 0;
+        self.focus = Focus::Editor;
+        self.launch_git_remote_operation(
+            pending.repo_root,
+            pending.operation,
+            Some((pending.username, password)),
+        );
+    }
+
+    fn launch_git_remote_operation(
+        &mut self,
+        repo_root: PathBuf,
+        operation: GitRemoteOperation,
+        credentials: Option<(String, String)>,
+    ) {
+        self.status = format!("{} in progress…", operation.label());
+        #[cfg(test)]
+        let result = run_git_remote_operation(&repo_root, operation, credentials)
+            .map_err(|err| err.to_string());
+        #[cfg(test)]
+        {
+            self.apply_git_remote_result(operation, result);
+            return;
+        }
+        #[cfg(not(test))]
+        {
+            let tx = self.app_event_tx.clone();
+            std::thread::spawn(move || {
+                let result = run_git_remote_operation(&repo_root, operation, credentials)
+                    .map_err(|err| err.to_string());
+                let _ = tx.send(AppEvent::GitRemoteReady { operation, result });
+            });
+        }
+    }
+
+    fn apply_git_remote_result(
+        &mut self,
+        operation: GitRemoteOperation,
+        result: std::result::Result<String, String>,
+    ) {
+        match result {
             Ok(summary) => {
                 self.refresh_git_status();
                 self.status = summary;
             }
-            Err(err) => self.status = format!("Pull failed: {err}"),
+            Err(err) => self.status = format!("{} failed: {err}", operation.label()),
         }
+    }
+
+    pub(crate) fn minibuffer_input_is_sensitive(&self) -> bool {
+        matches!(
+            self.focus,
+            Focus::Minibuffer(MinibufferMode::GitHttpPassword)
+        )
     }
 
     fn current_git_status_repo_root(&self) -> Option<PathBuf> {
@@ -4957,6 +5092,23 @@ fn spawn_input_reader(tx: Sender<AppEvent>) {
 fn is_in_git_dir(path: &Path) -> bool {
     path.components()
         .any(|component| component.as_os_str() == ".git")
+}
+
+fn run_git_remote_operation(
+    repo_root: &Path,
+    operation: GitRemoteOperation,
+    credentials: Option<(String, String)>,
+) -> Result<String> {
+    match (operation, credentials) {
+        (GitRemoteOperation::Push, Some((username, password))) => {
+            git_push_current_branch_with_http_auth(repo_root, &username, &password)
+        }
+        (GitRemoteOperation::Pull, Some((username, password))) => {
+            git_pull_current_branch_with_http_auth(repo_root, &username, &password)
+        }
+        (GitRemoteOperation::Push, None) => git_push_current_branch_repo(repo_root),
+        (GitRemoteOperation::Pull, None) => git_pull_current_branch_repo(repo_root),
+    }
 }
 
 fn current_path_uses_smart_indent(path: Option<&Path>) -> bool {

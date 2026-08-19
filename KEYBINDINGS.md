@@ -128,8 +128,8 @@
   - `p`: Checkout the previous branch from `HEAD` reflog history
   - `k`: Delete the selected non-current branch, with confirmation
 - Remote popup:
-  - `p`: Push the current branch using the configured upstream
-  - `l`: Pull the current branch from upstream using `git pull --ff-only`
+  - `p`: Push the current branch using the configured upstream; HTTP(S) remotes prompt for a username and masked password
+  - `l`: Pull the current branch from upstream using `git pull --ff-only`; HTTP(S) remotes prompt for a username and masked password
 - `z`: Start a stash flow on file rows, or pop `stash@{0}` on the selected top stash row
 - `d`: Preview a diff for the current change, stash row, or commit-like row
 - Recent branches are shown from `HEAD` reflog history and can be checked out like normal branch rows

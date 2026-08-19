@@ -682,12 +682,54 @@ pub(crate) fn push_current_branch_repo(repo_root: &Path) -> Result<String> {
     run_git_cli(repo_root, &["push"], "Pushed current branch".to_string())
 }
 
+pub(crate) fn push_current_branch_with_http_auth(
+    repo_root: &Path,
+    username: &str,
+    password: &str,
+) -> Result<String> {
+    run_git_cli_with_http_auth(
+        repo_root,
+        &["push"],
+        "Pushed current branch".to_string(),
+        username,
+        password,
+    )
+}
+
 pub(crate) fn pull_current_branch_repo(repo_root: &Path) -> Result<String> {
     run_git_cli(
         repo_root,
         &["pull", "--ff-only"],
         "Pulled current branch".to_string(),
     )
+}
+
+pub(crate) fn pull_current_branch_with_http_auth(
+    repo_root: &Path,
+    username: &str,
+    password: &str,
+) -> Result<String> {
+    run_git_cli_with_http_auth(
+        repo_root,
+        &["pull", "--ff-only"],
+        "Pulled current branch".to_string(),
+        username,
+        password,
+    )
+}
+
+pub(crate) fn has_http_remote(repo_root: &Path) -> Result<bool> {
+    let output = Command::new("git")
+        .args(["config", "--get-regexp", r"^remote\..*\.(url|pushurl)$"])
+        .current_dir(repo_root)
+        .output()?;
+    if !output.status.success() {
+        return Ok(false);
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.split_once(char::is_whitespace).map(|(_, url)| url.trim()))
+        .any(|url| matches!(url.to_ascii_lowercase().as_str(), value if value.starts_with("http://") || value.starts_with("https://"))))
 }
 
 pub(crate) fn stash_push_repo(
@@ -1266,6 +1308,34 @@ fn run_git_cli(repo_root: &Path, args: &[&str], success_message: String) -> Resu
         .args(args)
         .current_dir(repo_root)
         .output()?;
+    git_output_result(output, args, success_message)
+}
+
+fn run_git_cli_with_http_auth(
+    repo_root: &Path,
+    args: &[&str],
+    success_message: String,
+    username: &str,
+    password: &str,
+) -> Result<String> {
+    let askpass = std::env::current_exe()?;
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(repo_root)
+        .env("GIT_ASKPASS", askpass)
+        .env("GIT_ASKPASS_REQUIRE", "force")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("CIGAR_GIT_USERNAME", username)
+        .env("CIGAR_GIT_PASSWORD", password)
+        .output()?;
+    git_output_result(output, args, success_message)
+}
+
+fn git_output_result(
+    output: std::process::Output,
+    args: &[&str],
+    success_message: String,
+) -> Result<String> {
     if output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
         if stdout.is_empty() {

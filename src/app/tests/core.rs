@@ -961,6 +961,49 @@ fn git_status_shift_p_opens_remote_popup() {
 }
 
 #[test]
+fn git_status_http_push_prompts_for_masked_credentials_and_can_cancel() {
+    let (dir, remote) = init_tracking_repo_pair();
+    run_git(
+        &dir,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "http://git.example.test/cigar.git",
+        ],
+    );
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('P'), KeyModifiers::SHIFT));
+    app.handle_key(key(KeyCode::Char('p'), KeyModifiers::NONE));
+
+    assert_eq!(
+        app.focus,
+        Focus::Minibuffer(MinibufferMode::GitHttpUsername)
+    );
+    assert!(app.minibuffer.prompt.contains("HTTP username"));
+
+    for ch in "callam".chars() {
+        app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    assert_eq!(
+        app.focus,
+        Focus::Minibuffer(MinibufferMode::GitHttpPassword)
+    );
+    assert!(app.minibuffer_input_is_sensitive());
+    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.focus, Focus::Editor);
+    assert!(!app.minibuffer_input_is_sensitive());
+
+    let _ = fs::remove_dir_all(dir);
+    let _ = fs::remove_dir_all(remote);
+}
+
+#[test]
 fn git_status_remote_popup_p_pushes_current_branch() {
     let (dir, remote) = init_tracking_repo_pair();
     fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");

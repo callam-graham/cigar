@@ -187,6 +187,8 @@ impl MinibufferController {
             MinibufferMode::GitCommitMessage => app.resolve_git_commit_submit(),
             MinibufferMode::GitStashMessage => app.resolve_git_stash_submit(),
             MinibufferMode::GitBranchName => app.resolve_git_branch_submit(),
+            MinibufferMode::GitHttpUsername => app.resolve_git_http_username_submit(),
+            MinibufferMode::GitHttpPassword => app.resolve_git_http_password_submit(),
             MinibufferMode::GitBranchCheckout => {
                 let action = app.selected_minibuffer_candidate_action(mode);
                 if let Some(action) = action {
@@ -364,6 +366,8 @@ impl MinibufferController {
             | MinibufferMode::GitCommitMessage
             | MinibufferMode::GitStashMessage
             | MinibufferMode::GitBranchName
+            | MinibufferMode::GitHttpUsername
+            | MinibufferMode::GitHttpPassword
             | MinibufferMode::QueryReplaceSearch
             | MinibufferMode::QueryReplaceReplace
             | MinibufferMode::QueryReplaceConfirm => Vec::new(),

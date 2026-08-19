@@ -419,8 +419,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 .split(mini_inner);
             mini_input_area = Some(inner_mini[0]);
 
-            let input =
-                Paragraph::new(format!("{}{}", app.minibuffer.prompt, app.minibuffer.input));
+            let input = Paragraph::new(format!(
+                "{}{}",
+                app.minibuffer.prompt,
+                minibuffer_display_input(app)
+            ));
             frame.render_widget(input, inner_mini[0]);
 
             let max_rows = inner_mini[1].height as usize;
@@ -522,7 +525,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             frame.render_widget(List::new(preview), inner_mini[1]);
         } else {
             mini_input_area = Some(mini_area);
-            let line = Paragraph::new(format!("{}{}", app.minibuffer.prompt, app.minibuffer.input));
+            let line = Paragraph::new(format!(
+                "{}{}",
+                app.minibuffer.prompt,
+                minibuffer_display_input(app)
+            ));
             frame.render_widget(line, mini_area);
         }
     }
@@ -582,7 +589,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             if let Some(area) = mini_input_area {
                 let x_off = UnicodeWidthStr::width(app.minibuffer.prompt.as_str()).saturating_add(
                     UnicodeWidthStr::width(
-                        &app.minibuffer.input[..app.minibuffer.cursor_byte_index()],
+                        minibuffer_display_input(app)
+                            .chars()
+                            .take(app.minibuffer.cursor)
+                            .collect::<String>()
+                            .as_str(),
                     ),
                 ) as u16;
                 let x = area
@@ -592,6 +603,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             }
         }
         Focus::Calendar(_) => {}
+    }
+}
+
+fn minibuffer_display_input(app: &App) -> String {
+    if app.minibuffer_input_is_sensitive() {
+        "*".repeat(app.minibuffer.input.chars().count())
+    } else {
+        app.minibuffer.input.clone()
     }
 }
 
