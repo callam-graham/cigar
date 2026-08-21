@@ -33,6 +33,7 @@ pub(crate) mod dired;
 mod editor_input;
 pub(crate) mod git_status;
 mod helpers;
+pub(crate) mod keybindings;
 mod minibuffer;
 mod panes;
 mod terminal;
@@ -256,6 +257,7 @@ pub enum CommandId {
     ExpandRegionClass,
     QueryReplace,
     ShowKeybinds,
+    Keybindings,
     CopyToSystemClipboard,
     PasteFromSystemClipboard,
     Quit,
@@ -1130,6 +1132,7 @@ impl App {
                     MajorMode::Terminal(_) => "Terminal Keybinds",
                     MajorMode::GitStatus(_) => "Git Status Keybinds",
                     MajorMode::GitDiff(_) => "Git Diff Keybinds",
+                    MajorMode::Keybindings(_) => "Keybindings Manual",
                 }
             }
             PendingInput::GitCommitPopup => "Git Commit",
@@ -1199,6 +1202,7 @@ impl App {
             "M-x / F4     commands",
             "F5 / F8      close split / buffers",
             "F6 / F7      git status / terminal",
+            "F1           keybinding manual",
             "C-A-c        leader",
             "?            mode help",
         ];
@@ -1252,6 +1256,13 @@ impl App {
                 "s / u / k    stage / unstage / discard hunk",
                 "g            refresh diff",
                 "q            return to status",
+            ]);
+        } else if self.editor.current().is_keybindings_mode() {
+            entries.extend([
+                "↑/↓/Pg/Home  scroll the manual",
+                "n / p        next / previous section",
+                "q            close the manual",
+                "F1           reopen from any buffer",
             ]);
         } else if self.editor.current().is_terminal_mode() {
             entries.extend([

@@ -10,8 +10,11 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::dired::{self, DiredStyleKey};
 use crate::app::git_status::visible_rows as visible_git_status_rows;
+use crate::app::keybindings::{
+    entry_columns as keybindings_entry_columns, row_text as keybindings_row_text,
+};
 use crate::app::{App, Focus, LineNumberMode, MinibufferMode, SplitOrientation};
-use crate::editor::{AgendaRow, Buffer, DiredEntry, GitStatusRow, MajorMode};
+use crate::editor::{AgendaRow, Buffer, DiredEntry, GitStatusRow, KeybindingsRow, MajorMode};
 use crate::text_metrics::char_col_to_screen_col;
 const EDITOR_HORIZONTAL_PADDING: u16 = 1;
 
@@ -196,6 +199,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                             cursor_line,
                         ),
                         MajorMode::GitDiff(_) => git_diff_text(app, buffer, cursor_line),
+                        MajorMode::Keybindings(state) => {
+                            keybindings_text(app, &state.rows, cursor_line)
+                        }
                         MajorMode::Text | MajorMode::Terminal(_) => unreachable!(),
                     };
                     let mut text_lines = Vec::new();
@@ -927,6 +933,68 @@ fn git_diff_text(app: &App, buffer: &Buffer, cursor_line: usize) -> Text<'static
     Text::from(lines)
 }
 
+fn keybindings_text(app: &App, rows: &[KeybindingsRow], cursor_line: usize) -> Text<'static> {
+    let lines = rows
+        .iter()
+        .enumerate()
+        .map(|(idx, row)| {
+            let row_style = if idx == cursor_line {
+                Style::default().bg(app.theme.ui.selection_bg)
+            } else {
+                Style::default()
+            };
+            let spans = match row {
+                KeybindingsRow::Title(title) => vec![Span::styled(
+                    title.clone(),
+                    Style::default()
+                        .fg(app.theme.syntax.markup)
+                        .add_modifier(Modifier::BOLD)
+                        .patch(row_style),
+                )],
+                KeybindingsRow::Section(title) => vec![Span::styled(
+                    title.clone(),
+                    Style::default()
+                        .fg(app.theme.ui.gutter_current)
+                        .add_modifier(Modifier::BOLD)
+                        .patch(row_style),
+                )],
+                KeybindingsRow::Entry {
+                    keys,
+                    description,
+                    key_width,
+                } => {
+                    let (keys, description) =
+                        keybindings_entry_columns(keys, description, *key_width);
+                    vec![
+                        Span::styled(
+                            keys,
+                            Style::default()
+                                .fg(app.theme.syntax.keyword)
+                                .patch(row_style),
+                        ),
+                        Span::styled(
+                            description,
+                            Style::default()
+                                .fg(app.theme.syntax.variable)
+                                .patch(row_style),
+                        ),
+                    ]
+                }
+                KeybindingsRow::Note(_) => vec![Span::styled(
+                    keybindings_row_text(row),
+                    Style::default()
+                        .fg(app.theme.syntax.comment)
+                        .add_modifier(Modifier::ITALIC)
+                        .patch(row_style),
+                )],
+                KeybindingsRow::Blank => vec![Span::styled(String::new(), row_style)],
+            };
+            Line::from(spans).style(row_style)
+        })
+        .collect::<Vec<_>>();
+    Text::from(lines)
+}
+
 fn dired_name_style(app: &App, style_key: DiredStyleKey) -> Style {
     let color = match style_key {
         DiredStyleKey::Directory => app.theme.syntax.tag,
@@ -1609,9 +1677,11 @@ fn status_left_text(
 
 #[cfg(test)]
 mod tests {
-    use super::{agenda_text, dired_text, draw, status_left_text};
+    use super::{agenda_text, dired_text, draw, keybindings_text, status_left_text};
     use crate::app::App;
-    use crate::editor::{AgendaPriority, AgendaRow, AgendaTask, Buffer, DiredEntry, MajorMode};
+    use crate::editor::{
+        AgendaPriority, AgendaRow, AgendaTask, Buffer, DiredEntry, KeybindingsRow, MajorMode,
+    };
     use crate::text_metrics::char_col_to_screen_col;
     use ratatui::{Terminal, backend::TestBackend};
     use ropey::Rope;
@@ -1718,6 +1788,49 @@ mod tests {
         assert!(task_text.contains("[x]"));
         assert!(task_text.contains("Ship release"));
         assert!(task_text.contains("high"));
+    }
+
+    #[test]
+    fn keybindings_rendering_matches_the_buffer_text() {
+        let app = App::new().expect("app");
+        let rows = crate::app::keybindings::manual_rows();
+        let buffer_text = crate::app::keybindings::rows_to_text(&rows);
+
+        let text = keybindings_text(&app, &rows, 0);
+
+        // Styling may lag or vary, but rendered text must always equal the buffer.
+        let rendered = text
+            .lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(rendered, buffer_text);
+    }
+
+    #[test]
+    fn keybindings_entry_splits_keys_from_description() {
+        let app = App::new().expect("app");
+
+        let text = keybindings_text(
+            &app,
+            &[KeybindingsRow::Entry {
+                keys: "Ctrl+Q".to_string(),
+                description: "Quit".to_string(),
+                key_width: 12,
+            }],
+            0,
+        );
+
+        let spans = &text.lines.first().expect("entry line").spans;
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].content.as_ref(), "  Ctrl+Q");
+        assert!(spans[1].content.ends_with("Quit"));
     }
 
     #[test]

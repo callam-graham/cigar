@@ -344,6 +344,14 @@ pub(super) const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         spec: CommandSpec {
+            id: CommandId::Keybindings,
+            name: "keybindings",
+            annotation: "Open the full keybinding manual in a read-only buffer",
+        },
+        handler: App::open_keybindings_command,
+    },
+    CommandEntry {
+        spec: CommandSpec {
             id: CommandId::CopyToSystemClipboard,
             name: "copy-to-system-clipboard",
             annotation: "Copy selected text to the OS clipboard",

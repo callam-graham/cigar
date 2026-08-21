@@ -6,6 +6,9 @@ use std::time::Instant;
 use anyhow::Result;
 use ropey::Rope;
 
+/// Name of the single shared keybinding-manual buffer.
+pub const KEYBINDINGS_BUFFER_NAME: &str = "*keybindings*";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiredEntry {
     pub path: PathBuf,
@@ -148,6 +151,32 @@ pub struct GitDiffState {
     pub hunk_lines: Vec<usize>,
 }
 
+/// One rendered line of the keybinding manual. Rows map 1:1 to buffer lines, so
+/// the cursor line indexes straight into `KeybindingsState::rows`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeybindingsRow {
+    Title(String),
+    Section(String),
+    Entry {
+        keys: String,
+        description: String,
+        /// Width of the key column for this row's section, so descriptions line
+        /// up within a section without one long key pushing every other section
+        /// out.
+        key_width: usize,
+    },
+    Note(String),
+    Blank,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeybindingsState {
+    pub rows: Vec<KeybindingsRow>,
+    /// Buffer lines holding a section heading, ascending. Used by `n`/`p`.
+    pub section_lines: Vec<usize>,
+    pub origin_buffer_id: Option<usize>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MajorMode {
     Text,
@@ -156,6 +185,7 @@ pub enum MajorMode {
     GitStatus(GitStatusState),
     GitDiff(GitDiffState),
     Terminal(TerminalState),
+    Keybindings(KeybindingsState),
 }
 
 impl MajorMode {
@@ -181,6 +211,10 @@ impl MajorMode {
 
     pub fn is_git_diff(&self) -> bool {
         matches!(self, Self::GitDiff(_))
+    }
+
+    pub fn is_keybindings(&self) -> bool {
+        matches!(self, Self::Keybindings(_))
     }
 
     pub fn shows_editor_cursor(&self) -> bool {
@@ -444,6 +478,42 @@ impl Buffer {
         }
     }
 
+    pub fn keybindings(
+        id: usize,
+        text: String,
+        rows: Vec<KeybindingsRow>,
+        origin_buffer_id: Option<usize>,
+    ) -> Self {
+        let section_lines = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| matches!(row, KeybindingsRow::Section(_)))
+            .map(|(idx, _)| idx)
+            .collect();
+        Self {
+            id,
+            name: KEYBINDINGS_BUFFER_NAME.to_string(),
+            path: None,
+            major_mode: MajorMode::Keybindings(KeybindingsState {
+                rows,
+                section_lines,
+                origin_buffer_id,
+            }),
+            text: Rope::from_str(&text),
+            cursor: 0,
+            secondary_cursors: Vec::new(),
+            selection_anchor: None,
+            secondary_selection_anchors: Vec::new(),
+            mark_ring: Vec::new(),
+            dirty: false,
+            lsp_version: 1,
+            text_revision: 0,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            goal_col: None,
+        }
+    }
+
     pub fn display_name(&self) -> String {
         if self.dirty {
             format!("{}*", self.name)
@@ -474,6 +544,10 @@ impl Buffer {
 
     pub fn is_git_status_mode(&self) -> bool {
         self.major_mode.is_git_status()
+    }
+
+    pub fn is_keybindings_mode(&self) -> bool {
+        self.major_mode.is_keybindings()
     }
 
     pub fn is_git_diff_mode(&self) -> bool {

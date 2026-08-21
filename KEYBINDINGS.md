@@ -9,6 +9,8 @@
 - `Ctrl+Z`: Undo
 - `Ctrl+Shift+Z`: Redo
 - `Alt+X` or `F4`: Open command minibuffer
+- `F1`: Open the built-in keybinding manual in a read-only `*keybindings*` buffer
+- `Ctrl+F`: `consult-line` jump-to-line picker
 - `F6`: Open the git status porcelain for the current repository
 - `F7`: Open a terminal buffer
 - `Ctrl+Alt+Shift+D`: Open dired in the current working directory
@@ -24,6 +26,7 @@
 - `Dired` mode: Directory browser as a normal text buffer
 - `Agenda` mode: Markdown-backed task summary sourced from `~/Documents/agenda.md` on Linux and `~/Notes/agenda.md` on Windows
 - `Git Status` mode: Magit-style repository status buffer backed by `gix`
+- `Keybindings` mode: Read-only manual listing every binding and command
 - `Terminal` mode: Built-in shell buffer backed by a PTY on Linux and ConPTY on Windows
 - Universal bindings in all major modes: `F2`, `F3`, `F4`, `F5`, plus consult flows (`consult-buffer`, `consult-find`, `consult-ripgrep`, `consult-line`, `consult-mark`)
 - `M-x new-note`: Create and open a timestamped markdown note in `~/Documents/Notes` on Linux and `~/Notes` on Windows, with an optional title appended to the filename and front matter added to the file
@@ -147,6 +150,17 @@
 - `g`: Refresh the current diff preview
 - `q`: Close the diff and return to the originating git status buffer
 
+## Keybindings Mode
+- `F1` or `M-x keybindings`: Open the keybinding manual in a read-only `*keybindings*` buffer
+- Only one manual buffer is kept open at a time (opening it again reuses it)
+- The buffer is read-only: editing keys are not bound in this mode
+- Sections cover every major mode, the leader chord and its submenus, the minibuffer, and the calendar popup
+- The `Commands` section is generated from the command table, so it always lists every `M-x` command
+- `Up` / `Down` / `PageUp` / `PageDown` / `Home` / `End`: Move through the manual
+- `n` / `p`: Jump to the next / previous section, wrapping at both ends
+- `?`: Open the keybindings mode help popup
+- `q`: Close the manual and return to the buffer it was opened from
+
 ## Jump / Avy-style
 - `F2` or `Alt+;`: Jump-to-char flow
 - `Ctrl+Alt+'`: Jump-to-line flow
@@ -210,6 +224,7 @@ Press `Ctrl+Alt+C`, then one of:
 - `M-x query-replace`: Prompt for search text and replacement text, preview all matches in the current file, then confirm before replacing
 - `M-x find-file-at-point`: Open the file path under the cursor
 - `M-x show-keybinds`: Show the current-buffer keybinding popup
+- `M-x keybindings`: Open the full keybinding manual in a read-only buffer (also `F1`)
 - `M-x terminal`: Open a terminal buffer using the default shell
 - `M-x git-status`: Open a Magit-style git status buffer for the current repository
 

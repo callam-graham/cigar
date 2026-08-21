@@ -10,6 +10,7 @@ pub(super) fn classify(key: KeyEvent) -> Option<EditorAction> {
         {
             EditorAction::OpenJumpLinePrompt
         }
+        (KeyCode::F(1), _) => EditorAction::OpenKeybindings,
         (KeyCode::F(2), _) => EditorAction::OpenJumpCharPrompt,
         (KeyCode::F(3), _) => EditorAction::CenterCursor,
         (KeyCode::Char('x'), m)

@@ -4,7 +4,7 @@
 `cigar` is a terminal text editor implemented in Rust. The architecture is split into:
 - app orchestration and command/minibuffer flows
 - editor core state and editing semantics (including multi-cursor)
-- buffer major modes (text, dired, agenda, terminal)
+- buffer major modes (text, dired, agenda, terminal, keybindings manual)
 - rendering/UI
 - LSP process and protocol integration
 - syntax highlighting
@@ -48,7 +48,15 @@ High-level orchestration of editor behavior.
   - `universal_mode.rs`
   - `text_mode.rs`
   - `dired_mode.rs`
+  - `keybindings_mode.rs`
   - `minibuffer_mode.rs`.
+
+- `src/app/keybindings.rs`
+- Built-in keybinding manual:
+  - static `SECTIONS` catalog of key/description pairs, grouped by major mode and popup
+  - the `Commands` section is generated from `commands::COMMANDS`, so every registered command is listed automatically
+  - row/text rendering helpers shared with `src/ui.rs` so buffer text and rendered spans cannot drift
+  - open/close/section-jump flows for the single read-only `*keybindings*` buffer.
 
 - `src/app/panes.rs`
 - Split/pane state and behavior:
@@ -77,6 +85,7 @@ Editor data model and editing semantics.
   - `MajorMode::Dired(DiredState)`
   - `MajorMode::Agenda(AgendaState)`
   - `MajorMode::Terminal(TerminalState)`
+  - `MajorMode::Keybindings(KeybindingsState)`
   - dired entry metadata used by UI/details rendering.
 - Tracks `text_revision` to signal text mutations to rendering/highlighting caches.
 - Implements multi-cursor behavior:
@@ -105,6 +114,7 @@ Ratatui rendering layer.
 - Uses theme-driven editor background and status/minibuffer styling.
 - Shows `REC` in the status line while macro recording is active.
 - In dired buffers, status line can show staged file clipboard state (`Copy: ...` / `Cut: ...`).
+- Renders the read-only keybindings manual with styled title/section/entry/note rows; entry key and description columns come from `app::keybindings`, so rendered text always matches the buffer text.
 
 ### `src/lsp.rs`
 LSP manager and JSON-RPC transport.
@@ -155,6 +165,7 @@ Syntax highlighting engine.
 - Shared test helpers: `src/app/tests/mod.rs`
 - Core app tests: `src/app/tests/core.rs`
 - Dired-focused app tests: `src/app/tests/dired.rs`
+- Keybinding-manual tests: `src/app/tests/keybindings.rs`
 - Dired unit tests for row/goto helpers: `src/app/dired.rs` (`#[cfg(test)]` module).
 
 ## Runtime Data Flow (high-level)
@@ -179,7 +190,7 @@ Syntax highlighting engine.
   - Never serialise the whole document per keystroke; LSP `didChange` sends only the edited range when the server supports it.
   - Inlay hints are requested for the viewport plus `INLINE_HINT_RANGE_MARGIN`, not the whole file, and are debounced — do not key "should I re-request" off an empty result set, which spins.
 - When adding keybindings, route dispatch in `src/app/editor_input.rs` and call existing app/editor primitives.
-- When changing keybindings, update `KEYBINDINGS.md` in the repository root in the same change.
+- When changing keybindings, update `KEYBINDINGS.md` **and** the `SECTIONS` catalog in `src/app/keybindings.rs` in the same change; the in-app manual is user-facing documentation.
 - Editing semantics that vary by file type but still operate on text buffers should live in `src/editor.rs`; path-based/mode selection can stay in `src/app/`.
 - Dired filesystem behaviors (navigation, refresh, copy/move/delete, goto destinations) belong in `src/app/dired.rs`.
 - Terminal PTY lifecycle, shell spawning, and terminal-mode input forwarding belong in app-level orchestration, not `src/ui.rs`.
@@ -204,7 +215,7 @@ Syntax highlighting engine.
 - The editor maintains both an internal text clipboard and OS clipboard commands (`copy-to-system-clipboard`, `paste-from-system-clipboard`).
 
 ## AI Contributor Checklist
-- If you change keybindings, update `KEYBINDINGS.md` in the same patch.
+- If you change keybindings, update `KEYBINDINGS.md` and `src/app/keybindings.rs` in the same patch.
 - Prefer adding behavior in app/domain modules first (`src/app/dired.rs`, `src/app/mod.rs`) and keep `src/ui.rs` display-only.
 - Add or update tests in `src/app/tests/dired.rs` or `src/app/tests/core.rs` for any behavior change; avoid untested dired input changes.
 - Run `cargo test` before finishing, and keep AGENTS.md behavior notes in sync with actual implementation.

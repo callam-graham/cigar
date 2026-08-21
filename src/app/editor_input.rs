@@ -5,6 +5,7 @@ mod agenda_mode;
 mod dired_mode;
 mod git_diff_mode;
 mod git_status_mode;
+mod keybindings_mode;
 mod minibuffer_mode;
 mod terminal_mode;
 mod text_mode;
@@ -109,6 +110,10 @@ enum EditorAction {
     GitDiffStageHunk,
     GitDiffUnstageHunk,
     GitDiffDiscardHunk,
+    OpenKeybindings,
+    KeybindingsNextSection,
+    KeybindingsPrevSection,
+    KeybindingsQuit,
     TerminalPasteClipboard,
     SelectAll,
 }
@@ -238,6 +243,8 @@ impl App {
             self.classify_agenda_action(key, self.viewport_rows)
         } else if self.editor.current().is_git_diff_mode() {
             self.classify_git_diff_action(key, self.viewport_rows)
+        } else if self.editor.current().is_keybindings_mode() {
+            self.classify_keybindings_action(key, self.viewport_rows)
         } else if self.editor.current().is_git_status_mode() {
             self.classify_git_status_action(key, self.viewport_rows)
         } else {
@@ -303,6 +310,14 @@ impl App {
         viewport_rows: usize,
     ) -> Option<EditorAction> {
         git_diff_mode::classify(key, viewport_rows)
+    }
+
+    fn classify_keybindings_action(
+        &self,
+        key: KeyEvent,
+        viewport_rows: usize,
+    ) -> Option<EditorAction> {
+        keybindings_mode::classify(key, viewport_rows)
     }
 
     fn execute_editor_action(&mut self, action: EditorAction) {
@@ -541,6 +556,10 @@ impl App {
             EditorAction::GitDiffStageHunk => self.stage_git_diff_current_hunk(),
             EditorAction::GitDiffUnstageHunk => self.unstage_git_diff_current_hunk(),
             EditorAction::GitDiffDiscardHunk => self.discard_git_diff_current_hunk(),
+            EditorAction::OpenKeybindings => self.open_keybindings_command(),
+            EditorAction::KeybindingsNextSection => self.jump_keybindings_section(true),
+            EditorAction::KeybindingsPrevSection => self.jump_keybindings_section(false),
+            EditorAction::KeybindingsQuit => self.close_keybindings_buffer(),
             EditorAction::TerminalPasteClipboard => self.paste_terminal_clipboard(),
             EditorAction::SelectAll => {
                 let len = self.editor.current().len_chars();
