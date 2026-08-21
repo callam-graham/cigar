@@ -27,6 +27,7 @@ pub(super) fn classify(key: KeyEvent, viewport_rows: usize) -> Option<EditorActi
         },
         (KeyCode::Home, _) => EditorAction::MoveLineStart { selecting: false },
         (KeyCode::End, _) => EditorAction::MoveLineEnd { selecting: false },
+        (KeyCode::Backspace, _) => EditorAction::DiredHistoryBack,
         (KeyCode::Char(' '), KeyModifiers::NONE) => EditorAction::DiredToggleMark,
         (KeyCode::Char('.'), KeyModifiers::NONE) => EditorAction::DiredToggleDotfiles,
         (KeyCode::Char('t'), KeyModifiers::NONE) => EditorAction::DiredToggleDetails,

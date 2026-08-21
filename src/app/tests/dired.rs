@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::dired::DIRED_HISTORY_LIMIT;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use std::cell::RefCell;
@@ -1310,5 +1311,182 @@ fn dired_down_on_last_row_wraps_to_first_row() {
         dired_entry_path_at_cursor(&app).as_deref(),
         Some(first_path.as_path())
     );
+    let _ = fs::remove_dir_all(tmp);
+}
+
+fn dired_cwd(app: &App) -> PathBuf {
+    app.current_dired_state().expect("dired state").cwd.clone()
+}
+
+#[test]
+fn backspace_returns_to_the_previous_directory() {
+    let tmp = unique_tmp_dir();
+    let root = tmp.join("root");
+    let child = root.join("child");
+    fs::create_dir_all(&child).expect("mkdir child");
+
+    let mut app = App::new_with_initial_path(Some(root.clone())).expect("app");
+    move_cursor_to_dired_path(&mut app, &child);
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(dired_cwd(&app), child);
+
+    app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE));
+
+    assert_eq!(dired_cwd(&app), root);
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn backspace_restores_the_entry_that_was_selected() {
+    let tmp = unique_tmp_dir();
+    let root = tmp.join("root");
+    let child = root.join("child");
+    fs::create_dir_all(&child).expect("mkdir child");
+    fs::create_dir_all(root.join("other")).expect("mkdir other");
+    fs::write(root.join("a.txt"), "a\n").expect("write");
+
+    let mut app = App::new_with_initial_path(Some(root.clone())).expect("app");
+    move_cursor_to_dired_path(&mut app, &child);
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE));
+
+    assert_eq!(dired_cwd(&app), root);
+    assert_eq!(dired_entry_path_at_cursor(&app), Some(child));
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn backspace_walks_back_through_unrelated_goto_directories() {
+    let tmp = unique_tmp_dir();
+    let first = tmp.join("first");
+    let second = tmp.join("second");
+    let third = tmp.join("third");
+    for dir in [&first, &second, &third] {
+        fs::create_dir_all(dir).expect("mkdir");
+    }
+
+    // Jumping with goto leaves no parent/child relationship to fall back on:
+    // only the trail can get the user home again.
+    let mut app = App::new_with_initial_path(Some(first.clone())).expect("app");
+    app.open_dired(second.clone(), true).expect("open second");
+    app.open_dired(third.clone(), true).expect("open third");
+
+    app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE));
+    assert_eq!(dired_cwd(&app), second);
+
+    app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE));
+    assert_eq!(dired_cwd(&app), first);
+
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn stepping_back_does_not_record_a_new_crumb() {
+    let tmp = unique_tmp_dir();
+    let first = tmp.join("first");
+    let second = tmp.join("second");
+    fs::create_dir_all(&first).expect("mkdir first");
+    fs::create_dir_all(&second).expect("mkdir second");
+
+    let mut app = App::new_with_initial_path(Some(first.clone())).expect("app");
+    app.open_dired(second.clone(), true).expect("open second");
+
+    app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE));
+    assert_eq!(dired_cwd(&app), first);
+    // A second press must keep walking back, not bounce to `second` again.
+    app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE));
+
+    assert_eq!(dired_cwd(&app), first);
+    assert_eq!(app.status, "No earlier dired directory");
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn backspace_without_history_reports_and_stays_put() {
+    let tmp = unique_tmp_dir();
+    let dir = tmp.join("only");
+    fs::create_dir_all(&dir).expect("mkdir");
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+
+    app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE));
+
+    assert_eq!(dired_cwd(&app), dir);
+    assert_eq!(app.status, "No earlier dired directory");
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn parent_navigation_is_part_of_the_trail() {
+    let tmp = unique_tmp_dir();
+    let root = tmp.join("root");
+    let child = root.join("child");
+    fs::create_dir_all(&child).expect("mkdir child");
+
+    let mut app = App::new_with_initial_path(Some(child.clone())).expect("app");
+    app.handle_key(key(KeyCode::Left, KeyModifiers::NONE));
+    assert_eq!(dired_cwd(&app), root);
+
+    app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE));
+
+    assert_eq!(dired_cwd(&app), child);
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn backspace_skips_directories_that_no_longer_exist() {
+    let tmp = unique_tmp_dir();
+    let first = tmp.join("first");
+    let removed = tmp.join("removed");
+    let last = tmp.join("last");
+    for dir in [&first, &removed, &last] {
+        fs::create_dir_all(dir).expect("mkdir");
+    }
+
+    let mut app = App::new_with_initial_path(Some(first.clone())).expect("app");
+    app.open_dired(removed.clone(), true).expect("open removed");
+    app.open_dired(last.clone(), true).expect("open last");
+    fs::remove_dir_all(&removed).expect("remove");
+
+    app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE));
+
+    assert_eq!(dired_cwd(&app), first);
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn reopening_the_same_directory_adds_no_crumb() {
+    let tmp = unique_tmp_dir();
+    let dir = tmp.join("dir");
+    fs::create_dir_all(&dir).expect("mkdir");
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.open_dired(dir.clone(), true).expect("reopen");
+
+    app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE));
+
+    assert_eq!(dired_cwd(&app), dir);
+    assert_eq!(app.status, "No earlier dired directory");
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn dired_history_is_bounded() {
+    let tmp = unique_tmp_dir();
+    let dirs: Vec<PathBuf> = (0..(DIRED_HISTORY_LIMIT + 5))
+        .map(|idx| {
+            let dir = tmp.join(format!("dir{idx}"));
+            fs::create_dir_all(&dir).expect("mkdir");
+            dir
+        })
+        .collect();
+
+    let mut app = App::new_with_initial_path(Some(dirs[0].clone())).expect("app");
+    for dir in dirs.iter().skip(1) {
+        app.open_dired(dir.clone(), true).expect("open");
+    }
+
+    assert_eq!(app.dired_history.len(), DIRED_HISTORY_LIMIT);
     let _ = fs::remove_dir_all(tmp);
 }

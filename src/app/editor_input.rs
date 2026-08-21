@@ -60,6 +60,7 @@ enum EditorAction {
     InsertChar(char),
     InsertPairedDelimiter { opening: char, closing: char },
     DiredMoveParent,
+    DiredHistoryBack,
     DiredOpenEntry,
     DiredToggleMark,
     DiredToggleDotfiles,
@@ -499,6 +500,7 @@ impl App {
                 self.maybe_trigger_completion_popup(Some(opening));
             }
             EditorAction::DiredMoveParent => self.dired_move_to_parent(),
+            EditorAction::DiredHistoryBack => self.dired_history_back(),
             EditorAction::DiredOpenEntry => self.dired_open_current_entry(),
             EditorAction::DiredToggleMark => self.dired_toggle_mark(),
             EditorAction::DiredToggleDotfiles => self.dired_toggle_dotfiles(),

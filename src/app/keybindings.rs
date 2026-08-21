@@ -200,6 +200,7 @@ pub(super) const SECTIONS: &[KeybindingSection] = &[
         &[
             ("Enter / Right", "Open the file, or enter the directory"),
             ("Left", "Move to the parent directory"),
+            ("Backspace", "Step back through visited directories"),
             ("Up/Down/PgUp/PgDn", "Move between rows"),
             ("Home / End", "Move to row start / end"),
             ("Space", "Toggle the mark on the current entry"),
@@ -234,6 +235,7 @@ pub(super) const SECTIONS: &[KeybindingSection] = &[
             "Only one dired buffer is kept open; opening another directory reuses it.",
             "The right-hand pane previews the highlighted file or directory; large and binary files are skipped.",
             "consult-find and consult-ripgrep run relative to the current dired directory.",
+            "Backspace restores the entry that was selected in the directory it returns to, and skips directories that were deleted.",
         ],
     ),
     section("Dired Goto (g, then)", DIRED_GOTO_ENTRIES, &[]),

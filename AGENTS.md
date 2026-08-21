@@ -32,6 +32,7 @@ High-level orchestration of editor behavior.
   - file operations (mark/copy/cut/paste/delete)
   - dired toggles (dotfiles/details), with dotfiles hidden by default and toggle state persisted for the editor session
   - dired goto-leader destination mapping
+  - dired visit history (breadcrumb trail) used by `Backspace`
   - `FileSystem` trait + real filesystem implementation.
 
 - `src/app/editor_input.rs`
@@ -206,6 +207,7 @@ Syntax highlighting engine.
 - Marking via `Space` toggles mark and advances to next row when possible.
 - File operations requiring confirmation are confirmation-gated in minibuffer (`y/n`), including delete and archive.
 - `Ctrl+V` clears staged dired file clipboard for both copy and cut flows after paste.
+- Dired records a crumb (directory + selected entry) on every successful directory change, capped at `DIRED_HISTORY_LIMIT`. `Backspace` pops the trail, restores the remembered selection, and skips directories that no longer exist. Stepping back never pushes a crumb, so the trail cannot ping-pong; route new directory changes through `open_dired` so they are recorded.
 - Dired regex filtering is live while the minibuffer is open; `Enter` keeps the filter, its active regex is shown in the status bar, and `Esc` restores the previous filter.
 - Dired creation refreshes with the newly created file or directory selected.
 - `Ctrl+Alt+Z` / `M-x comment-current-line` toggles a file-type-aware comment on the current text line.

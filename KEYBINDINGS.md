@@ -42,6 +42,7 @@
 
 ## Dired Mode
 - `Left`: Move to parent directory
+- `Backspace`: Step back through the directories visited this session (breadcrumb trail), restoring the entry that was selected in each; directories that no longer exist are skipped
 - `Right` or `Enter`: Open selected file, or enter selected directory
 - `Up` / `Down` / `PageUp` / `PageDown`: Move between dired rows
 - `?`: Open the dired mode help popup
@@ -76,6 +77,7 @@
   - `g c`: `~/Projects/cigar`
   - `g t`: `~/Projects/project`
 - Only one dired buffer is kept open at a time (opening another reuses it)
+- The visit trail records every directory change (entering, parent, goto), holds the last 64, and is not rewound by stepping back
 - Dired shows a preview pane on the right for the highlighted file or directory contents
 - Very large files and common binary/archive/media files are skipped by the preview pane
 - `consult-ripgrep` / `consult-find` run relative to the current dired directory

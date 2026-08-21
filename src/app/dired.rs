@@ -54,6 +54,18 @@ fn sort_dired_entries(entries: &mut [DiredEntry], mode: DiredSortMode) {
     });
 }
 
+/// One step of dired's visit history: the directory that was left, plus the
+/// entry that was selected in it, so returning lands the cursor where it was.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiredCrumb {
+    pub cwd: PathBuf,
+    pub selected: Option<PathBuf>,
+}
+
+/// Upper bound on remembered directories. Deep browsing sessions should not
+/// grow the trail without limit; the oldest crumb is dropped past this.
+pub(crate) const DIRED_HISTORY_LIMIT: usize = 64;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PendingInput {
     None,
@@ -581,6 +593,18 @@ impl App {
     }
 
     pub(super) fn open_dired(&mut self, dir: impl AsRef<Path>, focus_editor: bool) -> Result<()> {
+        self.open_dired_inner(dir, focus_editor, true)
+    }
+
+    /// `record_history` is false only when navigating the trail itself, so
+    /// stepping back cannot push the directory it just left and trap the user
+    /// bouncing between two entries.
+    fn open_dired_inner(
+        &mut self,
+        dir: impl AsRef<Path>,
+        focus_editor: bool,
+        record_history: bool,
+    ) -> Result<()> {
         let cwd = normalize_path(dir.as_ref(), &self.root_dir);
         self.dired_filter_query = None;
         self.dired_filter_preview_origin = None;
@@ -593,6 +617,13 @@ impl App {
             .collect::<Vec<_>>();
 
         if let Some(primary_id) = dired_ids.first().copied() {
+            // Read the crumb from the dired buffer itself, not the focused one:
+            // dired keeps a single buffer, so its cwd is the directory being
+            // left even when the command was issued from a text buffer.
+            let crumb = record_history
+                .then(|| self.dired_crumb_for_buffer_id(primary_id))
+                .flatten()
+                .filter(|crumb| crumb.cwd != cwd);
             if let Some(idx) = self.editor.find_buffer_index_by_id(primary_id) {
                 self.switch_current_buffer(idx, true);
             }
@@ -601,6 +632,10 @@ impl App {
             }
             self.normalize_panes_after_buffer_change();
             self.replace_current_with_dired(cwd.clone())?;
+            // Only a navigation that actually happened belongs in the trail.
+            if let Some(crumb) = crumb {
+                self.push_dired_crumb(crumb);
+            }
             self.set_active_viewport_top(0);
             self.set_active_viewport_left(0);
             self.clear_selection();
@@ -909,6 +944,49 @@ impl App {
             preview = "(empty file)".to_string();
         }
         Some(Text::from(preview))
+    }
+
+    fn dired_crumb_for_buffer_id(&self, buffer_id: usize) -> Option<DiredCrumb> {
+        let idx = self.editor.find_buffer_index_by_id(buffer_id)?;
+        let buffer = self.editor.buffers.get(idx)?;
+        let MajorMode::Dired(state) = &buffer.major_mode else {
+            return None;
+        };
+        let row = buffer.line_col().0;
+        Some(DiredCrumb {
+            cwd: state.cwd.clone(),
+            selected: Self::dired_entry_index_from_row(row)
+                .and_then(|index| state.entries.get(index))
+                .map(|entry| entry.path.clone()),
+        })
+    }
+
+    fn push_dired_crumb(&mut self, crumb: DiredCrumb) {
+        self.dired_history.push(crumb);
+        if self.dired_history.len() > DIRED_HISTORY_LIMIT {
+            self.dired_history.remove(0);
+        }
+    }
+
+    /// Steps back through the directories dired has visited this session,
+    /// restoring the entry that was selected in each. Directories that have
+    /// since disappeared are skipped rather than reported.
+    pub(super) fn dired_history_back(&mut self) {
+        if self.current_dired_state().is_none() {
+            self.status_warn("Not in a dired buffer");
+            return;
+        }
+        while let Some(crumb) = self.dired_history.pop() {
+            if self.open_dired_inner(&crumb.cwd, true, false).is_err() {
+                continue;
+            }
+            if let Some(selected) = crumb.selected.as_deref() {
+                let _ = self.refresh_current_dired_buffer_with_selection(Some(selected));
+            }
+            self.status_info(format!("Dired back to {}", crumb.cwd.display()));
+            return;
+        }
+        self.status_warn("No earlier dired directory");
     }
 
     pub(super) fn dired_move_to_parent(&mut self) {

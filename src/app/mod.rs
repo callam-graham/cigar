@@ -42,7 +42,7 @@ use self::agenda::{
     CalendarPopupState, PendingAgendaAction, PendingAgendaCapture, PendingAgendaEdit,
 };
 use self::commands::run as run_command;
-use self::dired::{FileSystem, PendingInput, RealFileSystem};
+use self::dired::{DiredCrumb, FileSystem, PendingInput, RealFileSystem};
 use self::git_status::{
     checkout_branch_repo as git_checkout_branch_repo,
     checkout_previous_branch_repo as git_checkout_previous_branch_repo,
@@ -749,6 +749,7 @@ pub struct App {
     dired_show_dotfiles: bool,
     dired_show_details: bool,
     dired_sort_mode: DiredSortMode,
+    dired_history: Vec<DiredCrumb>,
     git_branch: Option<String>,
     pub lsp: LspManager,
     viewport_rows: usize,
@@ -831,6 +832,7 @@ impl App {
             dired_show_dotfiles: false,
             dired_show_details: false,
             dired_sort_mode: DiredSortMode::ModifiedDesc,
+            dired_history: Vec::new(),
             git_branch,
             lsp: LspManager::default(),
             viewport_rows: 1,
@@ -1218,6 +1220,7 @@ impl App {
         } else if self.editor.current().is_dired_mode() {
             entries.extend([
                 "Enter/←/→    open / parent",
+                "Backspace    back through history",
                 "↑/↓/Pg/Home  navigate entries",
                 "c / C        copy name / path",
                 "C-c/x/v      copy / cut / paste files",
