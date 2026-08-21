@@ -114,6 +114,11 @@ LSP manager and JSON-RPC transport.
 - Tracks diagnostics per file URI.
 - Parses definition/hover/completion/diagnostics responses.
 - Uses `url::Url` for robust file URI/path conversion.
+- Document sync is incremental when the server advertises it in the initialize response, falling back to full-document sync otherwise.
+  - The session keeps the `Rope` it last sent per open document. `did_change` diffs that against the current buffer and sends a single ranged replacement.
+  - The edit range is *derived* from the two texts, not threaded through the editing code, so undo, redo, multi-cursor edits and pastes are all covered and the server's copy cannot drift because a mutation was left uninstrumented.
+  - Positions are LSP positions: zero-based line, UTF-16 code units. Diff boundaries are snapped to character boundaries so multi-byte characters are never split.
+  - `did_open`/`did_change` take `&Rope`, never `String`: rope clones share structure, so tracking the server's view is O(1).
 - Preferred built-in server mapping currently uses `rust-analyzer` for Rust, `pylsp` for Python, and `markdown-oxide` for Markdown.
 
 ### `src/syntax.rs`
@@ -171,6 +176,7 @@ Syntax highlighting engine.
   - Render only the visible window; never build or clone a whole-file `Text` per frame.
   - Never block the main thread on an LSP round trip. Requests are fired with `request_*` and collected with `poll_*` from the run loop; `LspManager::completion` no longer exists for this reason.
   - Undo snapshots clone the `Rope` (structural sharing), never `to_string()` the buffer.
+  - Never serialise the whole document per keystroke; LSP `didChange` sends only the edited range when the server supports it.
   - Inlay hints are requested for the viewport plus `INLINE_HINT_RANGE_MARGIN`, not the whole file, and are debounced — do not key "should I re-request" off an empty result set, which spins.
 - When adding keybindings, route dispatch in `src/app/editor_input.rs` and call existing app/editor primitives.
 - When changing keybindings, update `KEYBINDINGS.md` in the repository root in the same change.

@@ -166,3 +166,57 @@ fn perf_edit_path_breakdown() {
     }
     eprintln!("maybe_trigger_completion_popup x{n}: {:?}", start.elapsed());
 }
+
+#[test]
+#[ignore = "benchmark"]
+fn perf_lsp_change_flush() {
+    let path = big_rust_file(20_000);
+    let mut app = App::new_with_initial_path(Some(path)).expect("app");
+    let bytes = app.editor.current().text.len_bytes();
+    eprintln!(
+        "buffer bytes: {bytes}, lsp: {:?}",
+        app.lsp.current_command()
+    );
+
+    let n = 50;
+    let start = Instant::now();
+    for _ in 0..n {
+        std::hint::black_box(app.editor.current().text.to_string());
+    }
+    eprintln!("rope.to_string() x{n}: {:?}", start.elapsed());
+
+    // Full typing step, with the pieces separated.
+    let mut edit = std::time::Duration::ZERO;
+    let mut flush = std::time::Duration::ZERO;
+    let mut complete = std::time::Duration::ZERO;
+    let mut stringify = std::time::Duration::ZERO;
+    let mut notify = std::time::Duration::ZERO;
+    for _ in 0..n {
+        let t = Instant::now();
+        app.editor.current_mut().insert_char('x');
+        app.on_current_buffer_changed();
+        app.ensure_cursor_visible();
+        edit += t.elapsed();
+
+        let t = Instant::now();
+        app.flush_pending_lsp_changes(true);
+        flush += t.elapsed();
+
+        let path = app.editor.current().path.clone().expect("path");
+        let t = Instant::now();
+        let text = app.editor.current().text.clone();
+        stringify += t.elapsed();
+        let t = Instant::now();
+        app.lsp.did_change(&path, 1, &text);
+        notify += t.elapsed();
+
+        let t = Instant::now();
+        app.maybe_trigger_completion_popup(Some('x'));
+        complete += t.elapsed();
+    }
+    eprintln!("edit x{n}: {edit:?}");
+    eprintln!("flush_pending_lsp_changes(true) x{n}: {flush:?}");
+    eprintln!("maybe_trigger_completion_popup x{n}: {complete:?}");
+    eprintln!("  of which -> rope.to_string() x{n}: {stringify:?}");
+    eprintln!("  of which -> lsp.did_change() x{n}: {notify:?}");
+}

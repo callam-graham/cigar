@@ -3624,8 +3624,8 @@ impl App {
             return;
         };
         self.ensure_lsp_for_current_path();
-        let text = self.editor.current().text.to_string();
-        self.lsp.did_open(&path, language_id_for_path(&path), text);
+        let text = self.editor.current().text.clone();
+        self.lsp.did_open(&path, language_id_for_path(&path), &text);
         self.inline_lsp.path = Some(path);
     }
 
@@ -3801,8 +3801,9 @@ impl App {
             self.pending_lsp_change = None;
             return;
         };
-        let text = self.editor.buffers[buffer_idx].text.to_string();
-        self.lsp.did_change(&path, pending.version, text);
+        // Rope clone is O(1); the manager diffs it against the server's copy.
+        let text = self.editor.buffers[buffer_idx].text.clone();
+        self.lsp.did_change(&path, pending.version, &text);
         self.pending_lsp_change = None;
     }
 
@@ -3815,7 +3816,7 @@ impl App {
                 continue;
             };
             self.lsp
-                .did_open(path, language_id_for_path(path), buffer.text.to_string());
+                .did_open(path, language_id_for_path(path), &buffer.text);
         }
     }
 

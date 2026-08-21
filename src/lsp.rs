@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -7,6 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use lsp_types::{ClientCapabilities, InitializeParams, Uri, WorkspaceFolder};
+use ropey::Rope;
 use serde_json::{Value, json};
 use url::Url;
 
@@ -28,9 +29,22 @@ pub struct LspManager {
     #[cfg(test)]
     mock_goto_definition: Option<Result<Option<GotoLocation>, String>>,
     #[cfg(test)]
-    last_did_change: Option<(PathBuf, i32, String)>,
+    /// Holds a `Rope` rather than a `String` so the test hook stays O(1) and does
+    /// not distort what benchmarks measure on the keypress path.
+    last_did_change: Option<(PathBuf, i32, Rope)>,
+    #[cfg(test)]
+    last_content_changes: Option<Value>,
     #[cfg(test)]
     last_did_close: Option<PathBuf>,
+}
+
+/// How the server wants document updates delivered. Sending incremental changes
+/// to a server that did not advertise support would silently desynchronise its
+/// copy of the file, so this is only ever set from the initialize response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextSyncKind {
+    Full,
+    Incremental,
 }
 
 #[derive(Debug)]
@@ -42,7 +56,11 @@ struct LspSession {
     next_id: i64,
     command: String,
     root: String,
-    open_docs: HashSet<String>,
+    /// Open documents mapped to the text the server currently has. Keeping the
+    /// server's view lets `did_change` send just the edited range instead of
+    /// re-serialising the whole file on every keystroke.
+    open_docs: HashMap<String, Rope>,
+    sync_kind: TextSyncKind,
 }
 
 #[derive(Debug)]
@@ -150,7 +168,8 @@ impl LspManager {
             next_id: 1,
             command: command.clone(),
             root: root.display().to_string(),
-            open_docs: HashSet::new(),
+            open_docs: HashMap::new(),
+            sync_kind: TextSyncKind::Full,
         };
 
         let id = session.next_id;
@@ -188,13 +207,14 @@ impl LspManager {
             "initialize",
             serde_json::to_value(init_params).unwrap_or_else(|_| json!({})),
         )?;
-        let _ = wait_for_response(
+        let initialize_result = wait_for_response(
             &mut session,
             &mut self.response_backlog,
             &mut self.notification_backlog,
             id,
             REQUEST_TIMEOUT,
         )?;
+        session.sync_kind = parse_text_sync_kind(&initialize_result);
         send_notification(&session.tx, "initialized", json!({}))?;
 
         self.last_error = None;
@@ -255,12 +275,12 @@ impl LspManager {
         changed
     }
 
-    pub fn did_open(&mut self, path: &Path, language_id: &str, text: String) {
+    pub fn did_open(&mut self, path: &Path, language_id: &str, text: &Rope) {
         let Some(session) = self.session.as_mut() else {
             return;
         };
         let uri = path_to_uri(path);
-        if session.open_docs.contains(&uri) {
+        if session.open_docs.contains_key(&uri) {
             return;
         }
         let result = send_notification(
@@ -271,7 +291,7 @@ impl LspManager {
                     "uri": uri,
                     "languageId": language_id,
                     "version": 1,
-                    "text": text,
+                    "text": text.to_string(),
                 }
             }),
         );
@@ -279,10 +299,12 @@ impl LspManager {
             self.last_error = Some(err);
             return;
         }
-        session.open_docs.insert(uri);
+        // Rope clones share structure, so keeping the server's view costs the
+        // size of the edits rather than a second copy of the file.
+        session.open_docs.insert(uri, text.clone());
     }
 
-    pub fn did_change(&mut self, path: &Path, version: i32, text: String) {
+    pub fn did_change(&mut self, path: &Path, version: i32, text: &Rope) {
         #[cfg(test)]
         {
             self.last_did_change = Some((path.to_path_buf(), version, text.clone()));
@@ -291,9 +313,20 @@ impl LspManager {
             return;
         };
         let uri = path_to_uri(path);
-        if !session.open_docs.contains(&uri) {
+        let Some(previous) = session.open_docs.get(&uri) else {
             return;
+        };
+
+        // Identical documents need no notification at all.
+        let Some(content_changes) = content_changes(session.sync_kind, previous, text) else {
+            return;
+        };
+
+        #[cfg(test)]
+        {
+            self.last_content_changes = Some(content_changes.clone());
         }
+
         if let Err(err) = send_notification(
             &session.tx,
             "textDocument/didChange",
@@ -302,14 +335,14 @@ impl LspManager {
                     "uri": uri,
                     "version": version,
                 },
-                "contentChanges": [
-                    {
-                        "text": text,
-                    }
-                ]
+                "contentChanges": content_changes,
             }),
         ) {
             self.last_error = Some(err);
+            return;
+        }
+        if let Some(session) = self.session.as_mut() {
+            session.open_docs.insert(uri, text.clone());
         }
     }
 
@@ -324,7 +357,7 @@ impl LspManager {
         let Some(session) = self.session.as_mut() else {
             return;
         };
-        if !session.open_docs.remove(&uri) {
+        if session.open_docs.remove(&uri).is_none() {
             return;
         }
         if let Err(err) = send_notification(
@@ -345,7 +378,7 @@ impl LspManager {
             return;
         };
         let uri = path_to_uri(path);
-        if !session.open_docs.contains(&uri) {
+        if !session.open_docs.contains_key(&uri) {
             return;
         }
         if let Err(err) = send_notification(
@@ -376,7 +409,7 @@ impl LspManager {
             return Err("LSP is not running".to_string());
         };
         let uri = path_to_uri(path);
-        if !session.open_docs.contains(&uri) {
+        if !session.open_docs.contains_key(&uri) {
             return Err("Current file not opened with LSP".to_string());
         }
 
@@ -416,7 +449,7 @@ impl LspManager {
             return Err("LSP is not running".to_string());
         };
         let uri = path_to_uri(path);
-        if !session.open_docs.contains(&uri) {
+        if !session.open_docs.contains_key(&uri) {
             return Err("Current file not opened with LSP".to_string());
         }
 
@@ -456,7 +489,7 @@ impl LspManager {
             return Err("LSP is not running".to_string());
         };
         let uri = path_to_uri(path);
-        if !session.open_docs.contains(&uri) {
+        if !session.open_docs.contains_key(&uri) {
             return Err("Current file not opened with LSP".to_string());
         }
 
@@ -518,7 +551,7 @@ impl LspManager {
             return Err("LSP is not running".to_string());
         };
         let uri = path_to_uri(path);
-        if !session.open_docs.contains(&uri) {
+        if !session.open_docs.contains_key(&uri) {
             return Err("Current file not opened with LSP".to_string());
         }
 
@@ -638,7 +671,9 @@ impl LspManager {
     }
 
     pub(crate) fn last_did_change(&self) -> Option<(PathBuf, i32, String)> {
-        self.last_did_change.clone()
+        self.last_did_change
+            .as_ref()
+            .map(|(path, version, text)| (path.clone(), *version, text.to_string()))
     }
 
     pub(crate) fn last_did_close(&self) -> Option<PathBuf> {
@@ -750,6 +785,211 @@ fn send_notification(
             "params": params,
         }),
     )
+}
+
+/// Builds the `contentChanges` payload for a `didChange`. Returns `None` when
+/// the document is unchanged and no notification is warranted.
+fn content_changes(sync_kind: TextSyncKind, previous: &Rope, text: &Rope) -> Option<Value> {
+    match sync_kind {
+        TextSyncKind::Incremental => {
+            let change = single_replacement(previous, text)?;
+            Some(json!([{
+                "range": {
+                    "start": { "line": change.start.0, "character": change.start.1 },
+                    "end": { "line": change.end.0, "character": change.end.1 },
+                },
+                "rangeLength": change.range_length,
+                "text": change.text,
+            }]))
+        }
+        TextSyncKind::Full => {
+            if previous == text {
+                return None;
+            }
+            Some(json!([{ "text": text.to_string() }]))
+        }
+    }
+}
+
+/// A single ranged edit that turns one document into another. Positions are LSP
+/// positions: zero-based line, UTF-16 code units within the line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SingleReplacement {
+    start: (usize, usize),
+    end: (usize, usize),
+    /// UTF-16 length of the replaced span, for servers that still read the
+    /// deprecated `rangeLength` field.
+    range_length: usize,
+    text: String,
+}
+
+/// The smallest single replacement turning `old` into `new`, found by trimming
+/// the shared prefix and suffix. Returns `None` when the documents match.
+///
+/// Deriving the edit from the two texts rather than threading edit ranges
+/// through every buffer mutation means undo, redo, multi-cursor edits and
+/// clipboard pastes are all handled by construction, and the server's copy
+/// cannot drift out of step with a mutation someone forgot to instrument.
+fn single_replacement(old: &Rope, new: &Rope) -> Option<SingleReplacement> {
+    if old == new {
+        return None;
+    }
+
+    let mut prefix = common_prefix_bytes(old, new);
+    while prefix > 0 && !is_char_start(old, prefix) {
+        prefix -= 1;
+    }
+
+    let max_suffix = old.len_bytes().min(new.len_bytes()) - prefix;
+    let mut suffix = common_suffix_bytes(old, new, max_suffix);
+    while suffix > 0 && !is_char_start(old, old.len_bytes() - suffix) {
+        suffix -= 1;
+    }
+
+    let old_start = prefix;
+    let old_end = old.len_bytes() - suffix;
+    let new_start = prefix;
+    let new_end = new.len_bytes() - suffix;
+
+    let start = byte_to_position(old, old_start);
+    let end = byte_to_position(old, old_end);
+    let range_length = utf16_len(&old.byte_slice(old_start..old_end));
+
+    Some(SingleReplacement {
+        start,
+        end,
+        range_length,
+        text: new.byte_slice(new_start..new_end).to_string(),
+    })
+}
+
+/// Whether `byte_idx` sits on a character boundary.
+fn is_char_start(rope: &Rope, byte_idx: usize) -> bool {
+    if byte_idx == 0 || byte_idx >= rope.len_bytes() {
+        return true;
+    }
+    rope.char_to_byte(rope.byte_to_char(byte_idx)) == byte_idx
+}
+
+fn common_prefix_bytes(old: &Rope, new: &Rope) -> usize {
+    let mut old_chunks = old.chunks();
+    let mut new_chunks = new.chunks();
+    let mut old_buf: &[u8] = &[];
+    let mut new_buf: &[u8] = &[];
+    let mut total = 0usize;
+
+    loop {
+        while old_buf.is_empty() {
+            match old_chunks.next() {
+                Some(chunk) => old_buf = chunk.as_bytes(),
+                None => return total,
+            }
+        }
+        while new_buf.is_empty() {
+            match new_chunks.next() {
+                Some(chunk) => new_buf = chunk.as_bytes(),
+                None => return total,
+            }
+        }
+        let n = old_buf.len().min(new_buf.len());
+        // `new` is almost always a clone of `previous` with one small edit, so
+        // most leaves are literally the same allocation. Identical pointers mean
+        // identical bytes, and a bulk slice compare beats a byte-at-a-time scan
+        // for the rest; only the chunk that actually differs is scanned.
+        if shared_memory(old_buf, new_buf, n) || old_buf[..n] == new_buf[..n] {
+            total += n;
+            old_buf = &old_buf[n..];
+            new_buf = &new_buf[n..];
+            continue;
+        }
+        return total
+            + old_buf[..n]
+                .iter()
+                .zip(new_buf[..n].iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+    }
+}
+
+/// Whether the first `n` bytes of both slices are the same memory, which makes
+/// a byte comparison unnecessary.
+fn shared_memory(a: &[u8], b: &[u8], n: usize) -> bool {
+    n > 0 && a.len() >= n && b.len() >= n && std::ptr::eq(a.as_ptr(), b.as_ptr())
+}
+
+fn common_suffix_bytes(old: &Rope, new: &Rope, limit: usize) -> usize {
+    let (mut old_chunks, ..) = old.chunks_at_byte(old.len_bytes());
+    let (mut new_chunks, ..) = new.chunks_at_byte(new.len_bytes());
+    let mut old_buf: &[u8] = &[];
+    let mut new_buf: &[u8] = &[];
+    let mut total = 0usize;
+
+    loop {
+        if total >= limit {
+            return limit;
+        }
+        while old_buf.is_empty() {
+            match old_chunks.prev() {
+                Some(chunk) => old_buf = chunk.as_bytes(),
+                None => return total,
+            }
+        }
+        while new_buf.is_empty() {
+            match new_chunks.prev() {
+                Some(chunk) => new_buf = chunk.as_bytes(),
+                None => return total,
+            }
+        }
+        let n = old_buf.len().min(new_buf.len()).min(limit - total);
+        let old_tail = &old_buf[old_buf.len() - n..];
+        let new_tail = &new_buf[new_buf.len() - n..];
+        if shared_memory(old_tail, new_tail, n) || old_tail == new_tail {
+            total += n;
+            old_buf = &old_buf[..old_buf.len() - n];
+            new_buf = &new_buf[..new_buf.len() - n];
+            continue;
+        }
+        // The tails differ, so the run of shared bytes ends inside this window.
+        return total
+            + old_tail
+                .iter()
+                .rev()
+                .zip(new_tail.iter().rev())
+                .take_while(|(a, b)| a == b)
+                .count();
+    }
+}
+
+/// Byte offset to a zero-based (line, UTF-16 column) LSP position.
+fn byte_to_position(rope: &Rope, byte_idx: usize) -> (usize, usize) {
+    let char_idx = rope.byte_to_char(byte_idx.min(rope.len_bytes()));
+    let line = rope.char_to_line(char_idx);
+    let line_start = rope.line_to_char(line);
+    (line, utf16_len(&rope.slice(line_start..char_idx)))
+}
+
+fn utf16_len(slice: &ropey::RopeSlice<'_>) -> usize {
+    slice.chars().map(|ch| ch.len_utf16()).sum()
+}
+
+/// Reads the server's document sync preference out of the initialize response.
+/// Anything unrecognised falls back to full-document sync, which every server
+/// understands.
+fn parse_text_sync_kind(initialize_result: &Value) -> TextSyncKind {
+    let sync = initialize_result
+        .get("result")
+        .and_then(|result| result.get("capabilities"))
+        .and_then(|capabilities| capabilities.get("textDocumentSync"));
+    let change = match sync {
+        // `textDocumentSync` is either the kind itself or options containing it.
+        Some(Value::Number(number)) => number.as_i64(),
+        Some(Value::Object(options)) => options.get("change").and_then(Value::as_i64),
+        _ => None,
+    };
+    match change {
+        Some(2) => TextSyncKind::Incremental,
+        _ => TextSyncKind::Full,
+    }
 }
 
 fn send_message(tx: &Sender<WriterMessage>, message: Value) -> Result<(), String> {
@@ -1138,5 +1378,266 @@ mod tests {
         assert_eq!(parsed[1].label, "name: &str");
         assert!(!parsed[1].padding_left);
         assert!(parsed[1].padding_right);
+    }
+}
+
+#[cfg(test)]
+mod incremental_sync_tests {
+    use super::*;
+
+    /// Applies a replacement the way a language server would: resolve the LSP
+    /// positions against the document it currently holds, then splice. If this
+    /// round-trips for every edit, the server's copy cannot drift.
+    fn apply(old: &Rope, replacement: &SingleReplacement) -> Rope {
+        let to_char = |(line, utf16_col): (usize, usize)| {
+            let line_start = old.line_to_char(line);
+            let mut consumed = 0usize;
+            let mut char_idx = line_start;
+            for ch in old.chars_at(line_start) {
+                if consumed >= utf16_col {
+                    break;
+                }
+                consumed += ch.len_utf16();
+                char_idx += 1;
+            }
+            char_idx
+        };
+        let start = to_char(replacement.start);
+        let end = to_char(replacement.end);
+        let mut out = old.clone();
+        out.remove(start..end);
+        out.insert(start, &replacement.text);
+        out
+    }
+
+    #[track_caller]
+    fn assert_round_trips(old: &str, new: &str) {
+        let old_rope = Rope::from_str(old);
+        let new_rope = Rope::from_str(new);
+        match single_replacement(&old_rope, &new_rope) {
+            None => assert_eq!(old, new, "no change reported for differing documents"),
+            Some(replacement) => {
+                let rebuilt = apply(&old_rope, &replacement);
+                assert_eq!(
+                    rebuilt.to_string(),
+                    new,
+                    "replacement {replacement:?} did not turn {old:?} into {new:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn identical_documents_produce_no_change() {
+        let rope = Rope::from_str("fn main() {}\n");
+        assert_eq!(single_replacement(&rope, &rope.clone()), None);
+    }
+
+    #[test]
+    fn single_keystroke_sends_only_the_typed_character() {
+        let old = Rope::from_str("let a = 1;\nlet b = 2;\n");
+        let new = Rope::from_str("let a = 1;\nlet bx = 2;\n");
+        let change = single_replacement(&old, &new).expect("change");
+
+        assert_eq!(change.text, "x");
+        // Column 5 is just past "let b" on the second line.
+        assert_eq!(change.start, (1, 5));
+        assert_eq!(change.end, (1, 5));
+        assert_eq!(change.range_length, 0);
+        assert_eq!(
+            apply(&old, &change).to_string(),
+            "let a = 1;\nlet bx = 2;\n"
+        );
+    }
+
+    #[test]
+    fn deletion_reports_an_empty_replacement_over_the_removed_span() {
+        let old = Rope::from_str("alpha beta gamma\n");
+        let new = Rope::from_str("alpha gamma\n");
+        let change = single_replacement(&old, &new).expect("change");
+
+        assert_eq!(change.text, "");
+        assert_eq!(change.start, (0, 6));
+        assert_eq!(change.end, (0, 11));
+        assert_eq!(change.range_length, 5);
+    }
+
+    #[test]
+    fn round_trips_across_edit_shapes() {
+        let cases = [
+            ("", "a"),
+            ("a", ""),
+            ("", ""),
+            ("abc", "abc"),
+            ("abc", "abxc"),
+            ("abc", "xabc"),
+            ("abc", "abcx"),
+            ("abc", "ac"),
+            ("abc", "c"),
+            ("abc", "ab"),
+            ("abc", "xyz"),
+            ("one\ntwo\nthree\n", "one\ntwo two\nthree\n"),
+            ("one\ntwo\nthree\n", "one\nthree\n"),
+            ("one\ntwo\nthree\n", "one\ntwo\nthree\nfour\n"),
+            ("one\ntwo\nthree\n", "\n"),
+            ("aaaa", "aa"),
+            ("aa", "aaaa"),
+            ("abab", "abababab"),
+            ("\n\n\n", "\n\n"),
+        ];
+        for (old, new) in cases {
+            assert_round_trips(old, new);
+        }
+    }
+
+    #[test]
+    fn round_trips_with_multibyte_and_astral_characters() {
+        let cases = [
+            ("héllo wörld", "héllo wxörld"),
+            ("héllo wörld", "héllo wrld"),
+            ("naïve", "naive"),
+            ("日本語のテキスト", "日本語のテキスト!"),
+            ("日本語のテキスト", "日本のテキスト"),
+            ("a😀b", "a😀xb"),
+            ("a😀b", "ab"),
+            ("😀😀😀", "😀😀"),
+            ("emoji 👨‍👩‍👧 family", "emoji 👨‍👩‍👧‍👦 family"),
+            ("línea uno\nlínea dos\n", "línea uno\nlínea DOS\n"),
+        ];
+        for (old, new) in cases {
+            assert_round_trips(old, new);
+        }
+    }
+
+    #[test]
+    fn astral_characters_count_as_two_utf16_units() {
+        // The server reads columns as UTF-16 code units, so an emoji before the
+        // edit point must advance the column by two, not one.
+        let old = Rope::from_str("😀abc");
+        let new = Rope::from_str("😀abXc");
+        let change = single_replacement(&old, &new).expect("change");
+
+        assert_eq!(change.text, "X");
+        assert_eq!(change.start, (0, 4), "2 for the emoji plus 2 for \"ab\"");
+        assert_eq!(change.end, (0, 4));
+    }
+
+    #[test]
+    fn edits_never_split_a_multibyte_character() {
+        // "ä" and "ö" share a leading byte, so a naive byte diff would land
+        // mid-character here.
+        let old = Rope::from_str("xäy");
+        let new = Rope::from_str("xöy");
+        let change = single_replacement(&old, &new).expect("change");
+
+        assert!(
+            change.text.chars().count() > 0 || change.range_length > 0,
+            "expected a real edit"
+        );
+        assert_eq!(apply(&old, &change).to_string(), "xöy");
+    }
+
+    #[test]
+    fn round_trips_over_randomised_edits() {
+        // Deterministic xorshift: reproducible without a dev-dependency.
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let alphabet: Vec<char> = "ab\nc é😀\t".chars().collect();
+
+        for _ in 0..2_000 {
+            let len = (next() % 40) as usize;
+            let old: String = (0..len)
+                .map(|_| alphabet[(next() as usize) % alphabet.len()])
+                .collect();
+
+            let chars: Vec<char> = old.chars().collect();
+            let mut new_chars = chars.clone();
+            match next() % 3 {
+                0 if !new_chars.is_empty() => {
+                    let at = (next() as usize) % new_chars.len();
+                    new_chars.remove(at);
+                }
+                1 => {
+                    let at = (next() as usize) % (new_chars.len() + 1);
+                    new_chars.insert(at, alphabet[(next() as usize) % alphabet.len()]);
+                }
+                _ if !new_chars.is_empty() => {
+                    let at = (next() as usize) % new_chars.len();
+                    new_chars[at] = alphabet[(next() as usize) % alphabet.len()];
+                }
+                _ => {}
+            }
+            let new: String = new_chars.into_iter().collect();
+            assert_round_trips(&old, &new);
+        }
+    }
+
+    #[test]
+    fn incremental_payload_carries_only_the_edited_range() {
+        let previous = Rope::from_str("fn main() {\n    let x = 1;\n}\n");
+        let text = Rope::from_str("fn main() {\n    let xy = 1;\n}\n");
+
+        let payload =
+            content_changes(TextSyncKind::Incremental, &previous, &text).expect("changed document");
+        let change = &payload.as_array().expect("array")[0];
+
+        assert_eq!(change["text"], "y");
+        assert_eq!(change["range"]["start"]["line"], 1);
+        assert_eq!(change["range"]["start"]["character"], 9);
+        assert_eq!(change["range"]["end"]["character"], 9);
+        assert!(
+            change.get("range").is_some(),
+            "incremental payloads must be ranged"
+        );
+    }
+
+    #[test]
+    fn full_sync_payload_carries_the_whole_document() {
+        let previous = Rope::from_str("one\n");
+        let text = Rope::from_str("one\ntwo\n");
+
+        let payload =
+            content_changes(TextSyncKind::Full, &previous, &text).expect("changed document");
+        let change = &payload.as_array().expect("array")[0];
+
+        assert_eq!(change["text"], "one\ntwo\n");
+        assert!(
+            change.get("range").is_none(),
+            "full sync must not send a range"
+        );
+    }
+
+    #[test]
+    fn unchanged_documents_send_nothing_under_either_sync_kind() {
+        let rope = Rope::from_str("unchanged\n");
+        assert!(content_changes(TextSyncKind::Incremental, &rope, &rope.clone()).is_none());
+        assert!(content_changes(TextSyncKind::Full, &rope, &rope.clone()).is_none());
+    }
+
+    #[test]
+    fn sync_kind_comes_from_the_initialize_response() {
+        let numeric = json!({ "result": { "capabilities": { "textDocumentSync": 2 } } });
+        assert_eq!(parse_text_sync_kind(&numeric), TextSyncKind::Incremental);
+
+        let options =
+            json!({ "result": { "capabilities": { "textDocumentSync": { "change": 2 } } } });
+        assert_eq!(parse_text_sync_kind(&options), TextSyncKind::Incremental);
+
+        let full = json!({ "result": { "capabilities": { "textDocumentSync": 1 } } });
+        assert_eq!(parse_text_sync_kind(&full), TextSyncKind::Full);
+
+        let none = json!({ "result": { "capabilities": { "textDocumentSync": 0 } } });
+        assert_eq!(parse_text_sync_kind(&none), TextSyncKind::Full);
+
+        // An unknown or absent capability must fall back to full sync, which
+        // every server understands.
+        let missing = json!({ "result": { "capabilities": {} } });
+        assert_eq!(parse_text_sync_kind(&missing), TextSyncKind::Full);
+        assert_eq!(parse_text_sync_kind(&json!({})), TextSyncKind::Full);
     }
 }
