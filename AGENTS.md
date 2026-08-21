@@ -130,7 +130,14 @@ Syntax highlighting engine.
   - YAML
   - JSON
 - Extension-to-language mapping lives in this module.
-- Highlight output is cached by `(buffer_id, text_revision, language_key)` to avoid re-highlighting unchanged buffers every frame.
+- Highlighting runs on a dedicated background thread (`cigar-highlight`), never on the draw path: a full re-parse of a large file takes hundreds of milliseconds.
+  - Grammar/query configs are built on the worker thread, so they do not delay startup.
+  - `SyntaxEngine::highlight_buffer_lines(buffer, extension, start, count)` always returns immediately with the requested window of lines.
+  - A newer revision of the same buffer cancels the parse in flight and supersedes queued jobs.
+  - `App::run_loop` calls `SyntaxEngine::poll_results()` each iteration to collect finished parses and trigger a redraw.
+- Highlight output is cached by `(buffer_id, text_revision, language_key, theme_name)`, most-recently-used first, holding several entries so a split showing two buffers does not re-highlight both every frame.
+- While a parse is in flight the window is rendered from the buffer's **current** text, reusing styled lines from the previous parse wherever a line is unchanged. Rendered text must always match the buffer; only styling is allowed to lag.
+- Buffers with no grammar (plain text) skip the worker entirely and render the window directly.
 - Converts highlight events into Ratatui `Text`/`Line`/`Span` for rendering.
 
 ## Other Files
@@ -147,18 +154,24 @@ Syntax highlighting engine.
 
 ## Runtime Data Flow (high-level)
 1. `main` creates `App` and enters app run loop.
-2. Run loop polls LSP, draws UI, reads key events.
-3. Input handlers in `app/editor_input.rs` route by major mode and call app actions.
-4. Text/cursor/selection mutations happen in `editor::Buffer`; dired operations happen in app-level dired flows; terminal buffers stream PTY output through app-managed terminal sessions.
-5. App syncs text-buffer changes to LSP (`did_open/did_change/did_save`).
-6. Pane state in `app/panes.rs` decides which buffer(s) and viewport(s) are active/visible.
-7. UI asks syntax engine for highlighted `Text` per visible text buffer and uses dired renderer for dired buffers.
-8. Syntax cache invalidates automatically when `Buffer.text_revision` changes.
-9. UI renders highlighted text and overlays each frame.
+2. Run loop polls terminal sessions, LSP, pending completions and finished highlights, draws UI, then reads key events.
+3. Every event already queued is applied before the next draw (`apply_app_event`, capped by `MAX_EVENTS_PER_FRAME`), so key auto-repeat cannot back up behind slow frames.
+4. Input handlers in `app/editor_input.rs` route by major mode and call app actions.
+5. Text/cursor/selection mutations happen in `editor::Buffer`; dired operations happen in app-level dired flows; terminal buffers stream PTY output through app-managed terminal sessions.
+6. App syncs text-buffer changes to LSP (`did_open/did_change/did_save`).
+7. Pane state in `app/panes.rs` decides which buffer(s) and viewport(s) are active/visible.
+8. UI asks the syntax engine for the visible window of lines per text buffer and uses the dired renderer for dired buffers.
+9. Syntax cache invalidates automatically when `Buffer.text_revision` changes; the re-parse happens on the worker thread and lands on a later frame.
+10. UI renders highlighted text and overlays each frame.
 
 ## Notes for Contributors
 - Cursor and selection invariants should be implemented in `src/editor.rs`, not duplicated in app/UI.
 - UI should stay presentation-focused; avoid embedding editing semantics there.
+- Nothing on the draw path or the keypress path may be O(file size). In particular:
+  - Render only the visible window; never build or clone a whole-file `Text` per frame.
+  - Never block the main thread on an LSP round trip. Requests are fired with `request_*` and collected with `poll_*` from the run loop; `LspManager::completion` no longer exists for this reason.
+  - Undo snapshots clone the `Rope` (structural sharing), never `to_string()` the buffer.
+  - Inlay hints are requested for the viewport plus `INLINE_HINT_RANGE_MARGIN`, not the whole file, and are debounced — do not key "should I re-request" off an empty result set, which spins.
 - When adding keybindings, route dispatch in `src/app/editor_input.rs` and call existing app/editor primitives.
 - When changing keybindings, update `KEYBINDINGS.md` in the repository root in the same change.
 - Editing semantics that vary by file type but still operate on text buffers should live in `src/editor.rs`; path-based/mode selection can stay in `src/app/`.

@@ -194,7 +194,10 @@ impl MajorMode {
 
 #[derive(Clone, Debug)]
 struct BufferSnapshot {
-    text: String,
+    /// A `Rope` rather than a `String`: cloning one shares structure with the
+    /// live buffer, so a snapshot costs the size of the edit instead of a full
+    /// copy of the file on every keystroke.
+    text: Rope,
     cursor: usize,
     secondary_cursors: Vec<usize>,
     selection_anchor: Option<usize>,
@@ -218,6 +221,11 @@ pub struct Buffer {
     pub text_revision: u64,
     undo_stack: Vec<BufferSnapshot>,
     redo_stack: Vec<BufferSnapshot>,
+    /// Column vertical movement tries to return to, paired with the cursor
+    /// position it was recorded at. Storing the position means any other movement
+    /// or edit invalidates the goal automatically, instead of every call site
+    /// having to remember to clear it.
+    goal_col: Option<(usize, usize)>,
 }
 
 impl Buffer {
@@ -240,6 +248,7 @@ impl Buffer {
             text_revision: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            goal_col: None,
         }
     }
 
@@ -266,6 +275,7 @@ impl Buffer {
             text_revision: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            goal_col: None,
         })
     }
 
@@ -291,6 +301,7 @@ impl Buffer {
             text_revision: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            goal_col: None,
         }
     }
 
@@ -315,6 +326,7 @@ impl Buffer {
             text_revision: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            goal_col: None,
         }
     }
 
@@ -336,6 +348,7 @@ impl Buffer {
             text_revision: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            goal_col: None,
         }
     }
 
@@ -360,6 +373,7 @@ impl Buffer {
             text_revision: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            goal_col: None,
         }
     }
 
@@ -392,6 +406,7 @@ impl Buffer {
             text_revision: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            goal_col: None,
         }
     }
 
@@ -425,6 +440,7 @@ impl Buffer {
             text_revision: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            goal_col: None,
         }
     }
 
@@ -681,12 +697,19 @@ impl Buffer {
     pub fn move_vertical(&mut self, direction: isize, selecting: bool) {
         self.update_selection_for_motion(selecting);
         let (line, col) = self.line_col();
+        // Passing through a short line must not permanently narrow the column,
+        // so remember where the cursor was aiming for and keep aiming there.
+        let goal = match self.goal_col {
+            Some((recorded_at, goal)) if recorded_at == self.cursor => goal,
+            _ => col,
+        };
         let target_line = if direction < 0 {
             line.saturating_sub(direction.unsigned_abs())
         } else {
             line.saturating_add(direction as usize)
         };
-        self.cursor = self.char_index_for_line_col(target_line, col);
+        self.cursor = self.char_index_for_line_col(target_line, goal);
+        self.goal_col = Some((self.cursor, goal));
 
         let secondary_line_cols = self
             .secondary_cursors
@@ -975,13 +998,13 @@ impl Buffer {
             return false;
         };
         self.redo_stack.push(BufferSnapshot {
-            text: self.text.to_string(),
+            text: self.text.clone(),
             cursor: self.cursor,
             secondary_cursors: self.secondary_cursors.clone(),
             selection_anchor: self.selection_anchor,
             secondary_selection_anchors: self.secondary_selection_anchors.clone(),
         });
-        self.text = Rope::from_str(&snapshot.text);
+        self.text = snapshot.text;
         self.cursor = snapshot.cursor.min(self.text.len_chars());
         self.secondary_cursors = snapshot
             .secondary_cursors
@@ -1000,13 +1023,13 @@ impl Buffer {
             return false;
         };
         self.undo_stack.push(BufferSnapshot {
-            text: self.text.to_string(),
+            text: self.text.clone(),
             cursor: self.cursor,
             secondary_cursors: self.secondary_cursors.clone(),
             selection_anchor: self.selection_anchor,
             secondary_selection_anchors: self.secondary_selection_anchors.clone(),
         });
-        self.text = Rope::from_str(&snapshot.text);
+        self.text = snapshot.text;
         self.cursor = snapshot.cursor.min(self.text.len_chars());
         self.secondary_cursors = snapshot
             .secondary_cursors
@@ -1022,7 +1045,7 @@ impl Buffer {
 
     pub(crate) fn record_undo_snapshot(&mut self) {
         self.undo_stack.push(BufferSnapshot {
-            text: self.text.to_string(),
+            text: self.text.clone(),
             cursor: self.cursor,
             secondary_cursors: self.secondary_cursors.clone(),
             selection_anchor: self.selection_anchor,
@@ -2231,5 +2254,64 @@ mod tests {
 
         b.move_word_end_left(false);
         assert_eq!(b.cursor, 5);
+    }
+
+    #[test]
+    fn vertical_movement_keeps_goal_column_past_short_lines() {
+        let mut b = Buffer::scratch(0);
+        b.text = ropey::Rope::from_str("aaaaaaaaaa\nbb\ncccccccccc\n");
+        b.set_cursor_line_col(0, 8);
+
+        b.move_vertical(1, false);
+        assert_eq!(b.line_col(), (1, 2), "clamped to the short line");
+
+        b.move_vertical(1, false);
+        assert_eq!(b.line_col(), (2, 8), "column restored on the long line");
+    }
+
+    #[test]
+    fn horizontal_movement_resets_the_goal_column() {
+        let mut b = Buffer::scratch(0);
+        b.text = ropey::Rope::from_str("aaaaaaaaaa\nbb\ncccccccccc\n");
+        b.set_cursor_line_col(0, 8);
+
+        b.move_vertical(1, false);
+        assert_eq!(b.line_col(), (1, 2));
+
+        b.move_line_start(false);
+        b.move_vertical(1, false);
+        assert_eq!(b.line_col(), (2, 0), "goal column dropped after a home key");
+    }
+
+    #[test]
+    fn editing_resets_the_goal_column() {
+        let mut b = Buffer::scratch(0);
+        b.text = ropey::Rope::from_str("aaaaaaaaaa\nbb\ncccccccccc\n");
+        b.set_cursor_line_col(0, 8);
+
+        b.move_vertical(1, false);
+        assert_eq!(b.line_col(), (1, 2));
+
+        b.insert_char('x');
+        b.move_vertical(1, false);
+        assert_eq!(b.line_col(), (2, 3), "goal column dropped after typing");
+    }
+
+    #[test]
+    fn undo_restores_text_after_multiple_edits() {
+        let mut b = Buffer::scratch(0);
+        b.text = ropey::Rope::from_str("start\n");
+        b.set_cursor_line_col(0, 5);
+
+        b.insert_char('!');
+        b.insert_char('?');
+        assert_eq!(b.text.to_string(), "start!?\n");
+
+        assert!(b.undo());
+        assert_eq!(b.text.to_string(), "start!\n");
+        assert!(b.undo());
+        assert_eq!(b.text.to_string(), "start\n");
+        assert!(b.redo());
+        assert_eq!(b.text.to_string(), "start!\n");
     }
 }

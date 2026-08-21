@@ -173,6 +173,18 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             let buffer = &app.editor.buffers[buffer_idx];
             match &buffer.major_mode {
                 MajorMode::Terminal(_) => Vec::new(),
+                MajorMode::Text => {
+                    let visible = (content_area.height as usize)
+                        .min(total_lines.saturating_sub(viewport_top));
+                    let mut text_lines = app.syntax.highlight_buffer_lines(
+                        buffer,
+                        extension.as_deref(),
+                        viewport_top,
+                        visible,
+                    );
+                    text_lines.resize(visible, Line::default());
+                    text_lines
+                }
                 _ => {
                     let highlighted = match &buffer.major_mode {
                         MajorMode::Dired(state) => dired_text(app, &state.entries, cursor_line),
@@ -184,10 +196,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                             cursor_line,
                         ),
                         MajorMode::GitDiff(_) => git_diff_text(app, buffer, cursor_line),
-                        MajorMode::Text => {
-                            app.syntax.highlight_buffer(buffer, extension.as_deref())
-                        }
-                        MajorMode::Terminal(_) => unreachable!(),
+                        MajorMode::Text | MajorMode::Terminal(_) => unreachable!(),
                     };
                     let mut text_lines = Vec::new();
                     for visual_row in 0..(content_area.height as usize) {

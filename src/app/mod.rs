@@ -71,6 +71,9 @@ use self::terminal::{
 };
 
 const POLL_MS: u64 = 16;
+/// Upper bound on events applied between draws, so a flood of input cannot
+/// starve rendering entirely.
+const MAX_EVENTS_PER_FRAME: usize = 64;
 const IDLE_TERMINAL_POLL_MS: u64 = 48;
 const RECENT_TERMINAL_ACTIVITY_MS: u64 = 250;
 const MAX_CANDIDATES: usize = 200;
@@ -78,6 +81,9 @@ const JUMP_ALPHABET: &str = "123456789";
 const RIPGREP_DEBOUNCE_MS: u64 = 120;
 const LSP_CHANGE_DEBOUNCE_MS: u64 = 200;
 const INLINE_HINT_DEBOUNCE_MS: u64 = 200;
+/// Extra lines fetched above and below the viewport so scrolling within a screen
+/// or two does not re-request inlay hints.
+const INLINE_HINT_RANGE_MARGIN: usize = 200;
 const TERMINAL_GLOBAL_BYTE_BUDGET: usize = 64 * 1024;
 const TERMINAL_SESSION_QUANTUM: usize = 16 * 1024;
 
@@ -544,16 +550,38 @@ struct CompletionPopupState {
     selected: usize,
 }
 
+/// A completion request that has been sent but not yet answered. Recorded so the
+/// reply can be matched to the cursor position it was asked about and dropped if
+/// the buffer moved on in the meantime.
+#[derive(Clone, Debug)]
+struct PendingCompletion {
+    request_id: i64,
+    buffer_id: usize,
+    text_revision: u64,
+    line: usize,
+    col: usize,
+    /// Whether the request came from an explicit `lsp-complete` invocation, which
+    /// should report "no candidates" rather than silently doing nothing.
+    explicit: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct InlineLspState {
     path: Option<PathBuf>,
     text_revision: u64,
     diagnostics: Vec<DiagnosticItem>,
+    /// Snapshot of `LspManager::diagnostics_revision` that `diagnostics` reflects,
+    /// so the list is only rebuilt when the server actually publishes something.
+    diagnostics_revision: u64,
     inlay_hints: Vec<InlayHintItem>,
+    /// Line range the current hints cover, and the buffer revision they describe.
+    hint_range: Option<(usize, usize)>,
+    hint_revision: u64,
     last_hint_request: Option<Instant>,
     pending_hint_request_id: Option<i64>,
     pending_hint_path: Option<PathBuf>,
     pending_hint_revision: u64,
+    pending_hint_range: Option<(usize, usize)>,
 }
 
 #[derive(Clone, Debug)]
@@ -756,6 +784,7 @@ pub struct App {
     ripgrep_last_compute: Option<Instant>,
     pending_lsp_change: Option<PendingLspChange>,
     completion_popup: Option<CompletionPopupState>,
+    pending_completion: Option<PendingCompletion>,
     inline_lsp: InlineLspState,
     terminal_sessions: HashMap<usize, TerminalSession>,
     terminal_poll_cursor: usize,
@@ -843,6 +872,7 @@ impl App {
             ripgrep_last_compute: None,
             pending_lsp_change: None,
             completion_popup: None,
+            pending_completion: None,
             inline_lsp: InlineLspState::default(),
             terminal_sessions: HashMap::new(),
             terminal_poll_cursor: 0,
@@ -886,7 +916,13 @@ impl App {
             } else {
                 false
             };
-            needs_redraw |= terminal_changed || lsp_changed || inline_changed;
+            let completion_changed = self.poll_pending_completion();
+            let highlight_changed = self.syntax.poll_results();
+            needs_redraw |= terminal_changed
+                || lsp_changed
+                || inline_changed
+                || completion_changed
+                || highlight_changed;
             if needs_redraw {
                 terminal.draw(|frame| crate::ui::draw(frame, self))?;
                 needs_redraw = false;
@@ -895,23 +931,43 @@ impl App {
                 .app_event_rx
                 .recv_timeout(Duration::from_millis(self.event_poll_ms()))
             {
-                Ok(AppEvent::Input(key)) => {
-                    self.handle_key(key);
-                    needs_redraw = true;
+                Ok(event) => {
+                    needs_redraw |= self.apply_app_event(event);
+                    // Key auto-repeat can deliver events faster than a frame takes
+                    // to draw. Applying everything already queued before drawing
+                    // keeps the cursor with the keyboard instead of rendering one
+                    // stale frame per backlogged keypress.
+                    for _ in 1..MAX_EVENTS_PER_FRAME {
+                        match self.app_event_rx.try_recv() {
+                            Ok(event) => needs_redraw |= self.apply_app_event(event),
+                            Err(_) => break,
+                        }
+                    }
                 }
-                Ok(AppEvent::GitStatusReady { generation, result }) => {
-                    self.apply_git_status_result(generation, result);
-                    needs_redraw = true;
-                }
-                Ok(AppEvent::GitRemoteReady { operation, result }) => {
-                    self.apply_git_remote_result(operation, result);
-                    needs_redraw = true;
-                }
-                Ok(AppEvent::TerminalWake) | Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {}
             }
         }
         Ok(())
+    }
+
+    /// Returns whether the event changed anything the user can see.
+    fn apply_app_event(&mut self, event: AppEvent) -> bool {
+        match event {
+            AppEvent::Input(key) => {
+                self.handle_key(key);
+                true
+            }
+            AppEvent::GitStatusReady { generation, result } => {
+                self.apply_git_status_result(generation, result);
+                true
+            }
+            AppEvent::GitRemoteReady { operation, result } => {
+                self.apply_git_remote_result(operation, result);
+                true
+            }
+            AppEvent::TerminalWake => false,
+        }
     }
 
     fn jump_to_target(&mut self, target: &JumpTarget) {
@@ -3574,90 +3630,158 @@ impl App {
     }
 
     fn refresh_inline_lsp_state(&mut self, force_hints: bool) -> bool {
-        let previous = self.inline_lsp.clone();
         if !self.editor.current().is_text_mode() {
-            self.inline_lsp = InlineLspState::default();
-            return self.inline_lsp != previous;
+            return self.reset_inline_lsp_state();
         }
         let Some(path) = self.editor.current().path.clone() else {
-            self.inline_lsp = InlineLspState::default();
-            return self.inline_lsp != previous;
+            return self.reset_inline_lsp_state();
         };
         let buffer = self.editor.current();
         let path_changed = self.inline_lsp.path.as_deref() != Some(path.as_path());
         let text_revision = buffer.text_revision;
+        let mut changed = path_changed || self.inline_lsp.text_revision != text_revision;
 
         self.inline_lsp.path = Some(path.clone());
         self.inline_lsp.text_revision = text_revision;
-        self.inline_lsp.diagnostics = self.lsp.diagnostics_for_path(&path);
-        for diag in &mut self.inline_lsp.diagnostics {
-            diag.col = utf16_col_to_char_col(&buffer.text, diag.line, diag.col);
+
+        // Re-deriving the diagnostic list means cloning it out of the manager and
+        // remapping every column, so only do it when the server has published
+        // something new or the buffer we are mapping onto has moved.
+        let diagnostics_revision = self.lsp.diagnostics_revision();
+        if path_changed || self.inline_lsp.diagnostics_revision != diagnostics_revision || changed {
+            self.inline_lsp.diagnostics_revision = diagnostics_revision;
+            let mut diagnostics = self.lsp.diagnostics_for_path(&path);
+            for diag in &mut diagnostics {
+                diag.col = utf16_col_to_char_col(&buffer.text, diag.line, diag.col);
+            }
+            if diagnostics != self.inline_lsp.diagnostics {
+                self.inline_lsp.diagnostics = diagnostics;
+                changed = true;
+            }
         }
+
         if self.lsp.current_command().is_none() {
+            changed |= !self.inline_lsp.inlay_hints.is_empty();
             self.inline_lsp.inlay_hints.clear();
+            self.inline_lsp.hint_range = None;
+            self.inline_lsp.hint_revision = 0;
             self.inline_lsp.last_hint_request = None;
             self.inline_lsp.pending_hint_request_id = None;
             self.inline_lsp.pending_hint_path = None;
             self.inline_lsp.pending_hint_revision = 0;
-            return self.inline_lsp != previous;
+            self.inline_lsp.pending_hint_range = None;
+            return changed;
         }
 
-        if let Some(request_id) = self.inline_lsp.pending_hint_request_id {
-            if let Some(result) = self.lsp.poll_inlay_hint_request(request_id) {
-                self.inline_lsp.pending_hint_request_id = None;
-                let request_matches = self.inline_lsp.pending_hint_path.as_deref()
-                    == Some(path.as_path())
-                    && self.inline_lsp.pending_hint_revision == text_revision;
-                self.inline_lsp.pending_hint_path = None;
-                self.inline_lsp.pending_hint_revision = 0;
-                if request_matches {
-                    match result {
-                        Ok(mut hints) => {
-                            for hint in &mut hints {
-                                hint.col = utf16_col_to_char_col(&buffer.text, hint.line, hint.col);
-                            }
-                            self.inline_lsp.inlay_hints = hints;
+        if let Some(request_id) = self.inline_lsp.pending_hint_request_id
+            && let Some(result) = self.lsp.poll_inlay_hint_request(request_id)
+        {
+            self.inline_lsp.pending_hint_request_id = None;
+            let request_matches = self.inline_lsp.pending_hint_path.as_deref()
+                == Some(path.as_path())
+                && self.inline_lsp.pending_hint_revision == text_revision;
+            let requested_range = self.inline_lsp.pending_hint_range.take();
+            self.inline_lsp.pending_hint_path = None;
+            self.inline_lsp.pending_hint_revision = 0;
+            if request_matches {
+                let hints = match result {
+                    Ok(mut hints) => {
+                        for hint in &mut hints {
+                            hint.col = utf16_col_to_char_col(&buffer.text, hint.line, hint.col);
                         }
-                        Err(_) => {
-                            self.inline_lsp.inlay_hints.clear();
-                        }
+                        hints
                     }
-                    self.inline_lsp.last_hint_request = Some(Instant::now());
-                }
+                    Err(_) => Vec::new(),
+                };
+                changed |= hints != self.inline_lsp.inlay_hints;
+                self.inline_lsp.inlay_hints = hints;
+                self.inline_lsp.hint_range = requested_range;
+                self.inline_lsp.hint_revision = text_revision;
+                self.inline_lsp.last_hint_request = Some(Instant::now());
             }
         }
 
-        let can_request_hints =
-            force_hints || path_changed || self.inline_lsp.inlay_hints.is_empty();
+        let visible = self.visible_line_range();
+        let hints_cover_view = self
+            .inline_lsp
+            .hint_range
+            .map(|(start, end)| {
+                self.inline_lsp.hint_revision == text_revision
+                    && start <= visible.0
+                    && end >= visible.1
+            })
+            .unwrap_or(false);
+        // Only skip the debounce for an explicit refresh. Keying it off "we have
+        // no hints" made a file with none re-request on every single loop
+        // iteration, hammering the server forever.
         let debounce_elapsed = self
             .inline_lsp
             .last_hint_request
             .map(|instant| instant.elapsed() >= Duration::from_millis(INLINE_HINT_DEBOUNCE_MS))
             .unwrap_or(true);
-        if !can_request_hints && !debounce_elapsed {
-            return self.inline_lsp != previous;
+        if hints_cover_view && !force_hints {
+            return changed;
+        }
+        if !force_hints && !debounce_elapsed {
+            return changed;
         }
         if self.inline_lsp.pending_hint_request_id.is_some() {
-            return self.inline_lsp != previous;
+            return changed;
         }
         if !force_hints && self.pending_lsp_change.is_some() {
-            return self.inline_lsp != previous;
+            return changed;
         }
 
         let last_line = buffer.line_count().saturating_sub(1);
-        let end_col = buffer.text.line(last_line).len_chars();
-        match self.lsp.request_inlay_hints(&path, last_line, end_col) {
+        let (start_line, end_line) = self.hint_request_range(visible, last_line);
+        let end_col = self.editor.current().text.line(end_line).len_chars();
+        match self
+            .lsp
+            .request_inlay_hints(&path, start_line, end_line, end_col)
+        {
             Ok(request_id) => {
                 self.inline_lsp.pending_hint_request_id = Some(request_id);
                 self.inline_lsp.pending_hint_path = Some(path);
                 self.inline_lsp.pending_hint_revision = text_revision;
+                self.inline_lsp.pending_hint_range = Some((start_line, end_line));
             }
             Err(_) => {
                 self.inline_lsp.last_hint_request = Some(Instant::now());
+                changed |= !self.inline_lsp.inlay_hints.is_empty();
                 self.inline_lsp.inlay_hints.clear();
+                self.inline_lsp.hint_range = None;
             }
         }
-        self.inline_lsp != previous
+        changed
+    }
+
+    fn reset_inline_lsp_state(&mut self) -> bool {
+        if self.inline_lsp == InlineLspState::default() {
+            return false;
+        }
+        self.inline_lsp = InlineLspState::default();
+        true
+    }
+
+    /// Lines currently on screen in the active pane.
+    fn visible_line_range(&self) -> (usize, usize) {
+        let top = self.active_viewport_top();
+        let last_line = self.editor.current().line_count().saturating_sub(1);
+        (
+            top.min(last_line),
+            (top + self.viewport_rows).min(last_line),
+        )
+    }
+
+    /// Widens the visible range so ordinary scrolling does not trigger a new
+    /// request on every frame.
+    fn hint_request_range(&self, visible: (usize, usize), last_line: usize) -> (usize, usize) {
+        let start = visible.0.saturating_sub(INLINE_HINT_RANGE_MARGIN);
+        let end = visible
+            .1
+            .saturating_add(INLINE_HINT_RANGE_MARGIN)
+            .min(last_line);
+        (start, end.max(start))
     }
 
     fn flush_pending_lsp_changes(&mut self, force: bool) {
@@ -3733,29 +3857,91 @@ impl App {
     }
 
     fn lsp_complete(&mut self) {
+        self.request_completion(true);
+    }
+
+    /// Fires a completion request without waiting for the answer. Blocking here
+    /// would stall every keypress on a server round trip.
+    fn request_completion(&mut self, explicit: bool) {
         self.flush_pending_lsp_changes(true);
         let Some(path) = self.editor.current().path.clone() else {
-            self.status = "Current buffer has no file path".to_string();
+            if explicit {
+                self.status = "Current buffer has no file path".to_string();
+            }
             return;
         };
-        let (line, col) = self.editor.current().line_col();
-        let utf16_col = char_col_to_utf16_col(&self.editor.current().text, line, col);
-        match self.lsp.completion(&path, line, utf16_col) {
-            Ok(items) => {
-                if items.is_empty() {
-                    self.completion_popup = None;
+        let buffer = self.editor.current();
+        let (line, col) = buffer.line_col();
+        let utf16_col = char_col_to_utf16_col(&buffer.text, line, col);
+        let buffer_id = buffer.id;
+        let text_revision = buffer.text_revision;
+        match self.lsp.request_completion(&path, line, utf16_col) {
+            Ok(request_id) => {
+                self.pending_completion = Some(PendingCompletion {
+                    request_id,
+                    buffer_id,
+                    text_revision,
+                    line,
+                    col: utf16_col,
+                    explicit,
+                });
+                if explicit {
+                    self.status = "Requesting completions...".to_string();
+                }
+            }
+            Err(err) => {
+                self.pending_completion = None;
+                self.completion_popup = None;
+                if explicit {
+                    self.status = err;
+                    self.focus = Focus::Editor;
+                }
+            }
+        }
+    }
+
+    /// Applies a completion reply if one has arrived. Returns whether anything
+    /// visible changed.
+    fn poll_pending_completion(&mut self) -> bool {
+        let Some(pending) = self.pending_completion.clone() else {
+            return false;
+        };
+        let Some(result) =
+            self.lsp
+                .poll_completion_request(pending.request_id, pending.line, pending.col)
+        else {
+            return false;
+        };
+        self.pending_completion = None;
+
+        // The reply describes a buffer state the user has already typed past.
+        let buffer = self.editor.current();
+        if buffer.id != pending.buffer_id || buffer.text_revision != pending.text_revision {
+            return false;
+        }
+
+        match result {
+            Ok(items) if items.is_empty() => {
+                self.completion_popup = None;
+                if pending.explicit {
                     self.status = "No completion candidates".to_string();
                     self.focus = Focus::Editor;
-                    return;
                 }
+                true
+            }
+            Ok(items) => {
                 self.completion_popup = Some(CompletionPopupState { items, selected: 0 });
                 self.status = "LSP completion".to_string();
                 self.focus = Focus::Editor;
+                true
             }
             Err(err) => {
                 self.completion_popup = None;
-                self.status = err;
-                self.focus = Focus::Editor;
+                if pending.explicit {
+                    self.status = err;
+                    self.focus = Focus::Editor;
+                }
+                true
             }
         }
     }
@@ -3796,6 +3982,7 @@ impl App {
     }
 
     fn accept_completion_popup(&mut self) {
+        self.pending_completion = None;
         let Some(item) = self
             .completion_popup
             .as_ref()
@@ -3809,6 +3996,9 @@ impl App {
     }
 
     fn close_completion_popup(&mut self) {
+        // Drop any in-flight request too, so a late reply cannot reopen the popup
+        // the user just dismissed.
+        self.pending_completion = None;
         if self.completion_popup.take().is_some() {
             self.status = "Completion cancelled".to_string();
         }
@@ -3816,7 +4006,7 @@ impl App {
 
     fn refresh_completion_popup_if_visible(&mut self) {
         if self.completion_popup.is_some() && self.lsp.current_command().is_some() {
-            self.lsp_complete();
+            self.request_completion(false);
         }
     }
 
@@ -3832,8 +4022,9 @@ impl App {
             return;
         }
         if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
-            self.lsp_complete();
+            self.request_completion(false);
         } else {
+            self.pending_completion = None;
             self.completion_popup = None;
         }
     }

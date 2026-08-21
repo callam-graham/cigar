@@ -11,6 +11,9 @@ use serde_json::{Value, json};
 use url::Url;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Replies are polled every loop iteration, so anything this far back belongs to
+/// a request that was abandoned and will never be collected.
+const MAX_RESPONSE_BACKLOG: usize = 64;
 
 #[derive(Debug, Default)]
 pub struct LspManager {
@@ -19,6 +22,9 @@ pub struct LspManager {
     response_backlog: VecDeque<Value>,
     notification_backlog: VecDeque<Value>,
     diagnostics: HashMap<String, Vec<DiagnosticItem>>,
+    /// Bumped whenever the server publishes new diagnostics, so callers can tell
+    /// the set is unchanged without re-fetching and comparing it every frame.
+    diagnostics_revision: u64,
     #[cfg(test)]
     mock_goto_definition: Option<Result<Option<GotoLocation>, String>>,
     #[cfg(test)]
@@ -438,12 +444,14 @@ impl LspManager {
         Ok(parse_hover_result(result))
     }
 
-    pub fn completion(
+    /// Sends a completion request and returns its id. Completion is triggered by
+    /// ordinary typing, so it must never block the editor waiting on the server.
+    pub fn request_completion(
         &mut self,
         path: &Path,
         line: usize,
         col: usize,
-    ) -> Result<Vec<CompletionItemData>, String> {
+    ) -> Result<i64, String> {
         let Some(session) = self.session.as_mut() else {
             return Err("LSP is not running".to_string());
         };
@@ -463,17 +471,32 @@ impl LspManager {
                 "position": { "line": line, "character": col }
             }),
         )?;
-        let response = wait_for_response(
-            session,
-            &mut self.response_backlog,
-            &mut self.notification_backlog,
-            id,
-            REQUEST_TIMEOUT,
-        )?;
-        let Some(result) = response.get("result") else {
-            return Ok(Vec::new());
-        };
-        Ok(parse_completion_result(result, line, col))
+        Ok(id)
+    }
+
+    pub fn poll_completion_request(
+        &mut self,
+        request_id: i64,
+        line: usize,
+        col: usize,
+    ) -> Option<Result<Vec<CompletionItemData>, String>> {
+        let idx = self
+            .response_backlog
+            .iter()
+            .position(|msg| msg.get("id").and_then(Value::as_i64) == Some(request_id))?;
+        let message = self.response_backlog.remove(idx)?;
+        if let Some(err) = message.get("error") {
+            return Some(Err(format!("LSP request failed: {err}")));
+        }
+        let items = message
+            .get("result")
+            .map(|result| parse_completion_result(result, line, col))
+            .unwrap_or_default();
+        Some(Ok(items))
+    }
+
+    pub fn diagnostics_revision(&self) -> u64 {
+        self.diagnostics_revision
     }
 
     pub fn diagnostics_for_path(&self, path: &Path) -> Vec<DiagnosticItem> {
@@ -481,9 +504,13 @@ impl LspManager {
         self.diagnostics.get(&uri).cloned().unwrap_or_default()
     }
 
+    /// Requests hints for a line range. Callers should ask for roughly what is on
+    /// screen: asking for the whole file makes the server compute, and this
+    /// process parse, hints that will never be drawn.
     pub fn request_inlay_hints(
         &mut self,
         path: &Path,
+        start_line: usize,
         end_line: usize,
         end_col: usize,
     ) -> Result<i64, String> {
@@ -504,7 +531,7 @@ impl LspManager {
             json!({
                 "textDocument": { "uri": uri },
                 "range": {
-                    "start": { "line": 0, "character": 0 },
+                    "start": { "line": start_line, "character": 0 },
                     "end": { "line": end_line, "character": end_col }
                 }
             }),
@@ -546,12 +573,22 @@ impl LspManager {
                     .and_then(Value::as_array)
                     .map(|v| v.iter().filter_map(parse_diagnostic).collect::<Vec<_>>())
                     .unwrap_or_default();
+                let changed = self.diagnostics.get(&uri) != Some(&list);
                 self.diagnostics.insert(uri, list);
+                if changed {
+                    self.diagnostics_revision = self.diagnostics_revision.wrapping_add(1);
+                }
             }
             return;
         }
 
         if message.get("id").is_some() {
+            // Typing fires a completion request per keystroke and abandons the
+            // superseded ones, so replies nobody is waiting for arrive routinely.
+            // Without a cap they would accumulate for the life of the session.
+            while self.response_backlog.len() >= MAX_RESPONSE_BACKLOG {
+                self.response_backlog.pop_front();
+            }
             self.response_backlog.push_back(message);
         }
     }

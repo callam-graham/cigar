@@ -122,6 +122,117 @@ fn completion_popup_accepts_selected_item() {
     assert!(!app.completion_popup_is_visible());
 }
 
+#[test]
+fn dismissing_the_completion_popup_drops_the_in_flight_request() {
+    let mut app = App::new().expect("app");
+    app.editor.current_mut().path = Some(PathBuf::from("main.rs"));
+    app.completion_popup = Some(CompletionPopupState {
+        items: vec![CompletionItemData {
+            label: "print".to_string(),
+            detail: "fn".to_string(),
+            edit: CompletionEdit {
+                insert_text: "println!".to_string(),
+                start_line: 0,
+                start_col: 0,
+                end_line: 0,
+                end_col: 0,
+            },
+        }],
+        selected: 0,
+    });
+    app.pending_completion = Some(PendingCompletion {
+        request_id: 7,
+        buffer_id: app.editor.current().id,
+        text_revision: app.editor.current().text_revision,
+        line: 0,
+        col: 0,
+        explicit: false,
+    });
+
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+
+    assert!(!app.completion_popup_is_visible());
+    assert!(
+        app.pending_completion.is_none(),
+        "a late reply must not reopen a dismissed popup"
+    );
+}
+
+#[test]
+fn stale_completion_replies_are_discarded() {
+    let mut app = App::new().expect("app");
+    app.editor.current_mut().path = Some(PathBuf::from("main.rs"));
+    let buffer_id = app.editor.current().id;
+    app.pending_completion = Some(PendingCompletion {
+        request_id: 11,
+        buffer_id,
+        // A revision the buffer has already moved past.
+        text_revision: app.editor.current().text_revision.wrapping_sub(1),
+        line: 0,
+        col: 0,
+        explicit: false,
+    });
+
+    // No LSP is running, so nothing can answer and the request simply stays put.
+    assert!(!app.poll_pending_completion());
+    assert!(!app.completion_popup_is_visible());
+}
+
+#[test]
+fn queued_events_are_applied_before_the_next_draw() {
+    let mut app = App::new().expect("app");
+    app.editor.current_mut().text = Rope::from_str("one\ntwo\nthree\nfour\n");
+    app.editor.current_mut().set_cursor_line_col(0, 0);
+
+    // Stand in for a backlog of auto-repeat key events arriving between frames.
+    for _ in 0..3 {
+        assert!(app.apply_app_event(AppEvent::Input(key(KeyCode::Down, KeyModifiers::NONE))));
+    }
+
+    assert_eq!(
+        app.editor.current().line_col().0,
+        3,
+        "every queued keypress must land, not just the first"
+    );
+}
+
+#[test]
+fn terminal_wake_alone_does_not_force_a_redraw() {
+    let mut app = App::new().expect("app");
+    assert!(!app.apply_app_event(AppEvent::TerminalWake));
+}
+
+#[test]
+fn inlay_hints_are_requested_around_the_viewport_not_the_whole_file() {
+    let mut app = App::new().expect("app");
+    let mut text = String::new();
+    for i in 0..5_000 {
+        text.push_str(&format!("let value_{i} = {i};\n"));
+    }
+    app.editor.current_mut().text = Rope::from_str(&text);
+    app.editor.current_mut().set_cursor_line_col(2_000, 0);
+    app.viewport_rows = 50;
+    app.set_active_viewport_top(2_000);
+
+    let last_line = app.editor.current().line_count().saturating_sub(1);
+    let visible = app.visible_line_range();
+    assert_eq!(visible, (2_000, 2_050));
+
+    let (start, end) = app.hint_request_range(visible, last_line);
+    assert_eq!((start, end), (1_800, 2_250));
+    assert!(
+        end < last_line,
+        "the request must not span the entire buffer"
+    );
+}
+
+#[test]
+fn hint_request_range_clamps_at_the_buffer_edges() {
+    let app = App::new().expect("app");
+    assert_eq!(app.hint_request_range((0, 10), 20), (0, 20));
+    assert_eq!(app.hint_request_range((5, 8), 3), (0, 3));
+}
+
 fn run_git(dir: &Path, args: &[&str]) {
     let status = Command::new("git")
         .args([

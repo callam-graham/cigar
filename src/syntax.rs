@@ -1,3 +1,9 @@
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
 use ratatui::style::Style;
 use ratatui::text::{Line, Span, Text};
 use tree_sitter::{Language, Parser};
@@ -22,63 +28,207 @@ struct HighlightCacheKey {
     theme_name: &'static str,
 }
 
-pub struct SyntaxEngine {
-    rust_config: Option<HighlightConfiguration>,
-    markdown_config: Option<HighlightConfiguration>,
-    python_config: Option<HighlightConfiguration>,
-    javascript_config: Option<HighlightConfiguration>,
-    html_config: Option<HighlightConfiguration>,
-    xml_config: Option<HighlightConfiguration>,
-    toml_config: Option<HighlightConfiguration>,
-    yaml_config: Option<HighlightConfiguration>,
-    json_config: Option<HighlightConfiguration>,
+struct HighlightJob {
+    key: HighlightCacheKey,
+    source: String,
     theme: Theme,
-    cache_key: Option<HighlightCacheKey>,
-    cache_text: Text<'static>,
+}
+
+struct HighlightResult {
+    key: HighlightCacheKey,
+    text: Text<'static>,
+}
+
+/// The job the worker is parsing right now, with the flag that aborts it.
+type RunningJob = Arc<Mutex<Option<(HighlightCacheKey, Arc<AtomicUsize>)>>>;
+
+/// One slot per visible pane, plus headroom for buffer switching.
+const HIGHLIGHT_CACHE_ENTRIES: usize = 4;
+
+/// Tree-sitter highlighting runs on a background thread: a full re-parse of a
+/// large file takes hundreds of milliseconds and must never sit on the draw
+/// path. `highlight_buffer_lines` therefore always returns immediately, showing
+/// the buffer's real current text with whatever styling is already known, and
+/// the styling catches up when the worker reports back.
+pub struct SyntaxEngine {
+    theme: Theme,
+    /// Most-recently-used first. Holds more than one entry so a split showing two
+    /// different buffers does not re-highlight both files on every frame.
+    cache: Vec<(HighlightCacheKey, Text<'static>)>,
+    job_tx: Sender<HighlightJob>,
+    result_rx: Receiver<HighlightResult>,
+    running: RunningJob,
+    /// Keys handed to the worker but not yet reported back, so a pending parse is
+    /// not re-queued on every frame.
+    in_flight: Vec<HighlightCacheKey>,
 }
 
 impl SyntaxEngine {
     pub fn new(theme: Theme) -> Self {
+        let (job_tx, job_rx) = channel::<HighlightJob>();
+        let (result_tx, result_rx) = channel::<HighlightResult>();
+        let running: RunningJob = Arc::new(Mutex::new(None));
+        let worker_running = Arc::clone(&running);
+        std::thread::Builder::new()
+            .name("cigar-highlight".to_string())
+            .spawn(move || highlight_worker(job_rx, result_tx, worker_running))
+            .expect("failed to spawn syntax highlighting thread");
+
         Self {
-            rust_config: setup_rust_config(),
-            markdown_config: setup_markdown_config(),
-            python_config: setup_python_config(),
-            javascript_config: setup_javascript_config(),
-            html_config: setup_html_config(),
-            xml_config: setup_xml_config(),
-            toml_config: setup_toml_config(),
-            yaml_config: setup_yaml_config(),
-            json_config: setup_json_config(),
             theme,
-            cache_key: None,
-            cache_text: Text::default(),
+            cache: Vec::new(),
+            job_tx,
+            result_rx,
+            running,
+            in_flight: Vec::new(),
         }
     }
 
     pub fn set_theme(&mut self, theme: Theme) {
         self.theme = theme;
-        self.cache_key = None;
-        self.cache_text = Text::default();
+        self.cache.clear();
+        self.in_flight.clear();
     }
 
-    pub fn highlight_buffer(&mut self, buffer: &Buffer, extension: Option<&str>) -> Text<'static> {
+    /// Collects finished highlights from the worker. Returns whether anything
+    /// landed, so the caller knows a redraw is worthwhile.
+    pub fn poll_results(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(result) = self.result_rx.try_recv() {
+            self.store_result(result);
+            changed = true;
+        }
+        changed
+    }
+
+    /// Returns the requested window of lines for `buffer`, always reflecting the
+    /// buffer's current text. Lines whose highlighting is up to date come back
+    /// styled; lines that changed since the last completed parse come back
+    /// unstyled until the worker catches up.
+    pub fn highlight_buffer_lines(
+        &mut self,
+        buffer: &Buffer,
+        extension: Option<&str>,
+        start: usize,
+        count: usize,
+    ) -> Vec<Line<'static>> {
         let language_key = language_key(extension);
+
+        // Files we have no grammar for are never worth a round trip: rendering
+        // the window directly keeps plain-text buffers O(viewport) per frame.
+        let Some(language_key) = language_key else {
+            return plain_window(buffer, start, count);
+        };
+
         let key = HighlightCacheKey {
             buffer_id: buffer.id,
             text_revision: buffer.text_revision,
-            language_key,
+            language_key: Some(language_key),
             theme_name: self.theme.name,
         };
 
-        if self.cache_key.as_ref() == Some(&key) {
-            return self.cache_text.clone();
+        if let Some(idx) = self.cache.iter().position(|(cached, _)| cached == &key) {
+            if idx != 0 {
+                let entry = self.cache.remove(idx);
+                self.cache.insert(0, entry);
+            }
+            return self.cache[0]
+                .1
+                .lines
+                .iter()
+                .skip(start)
+                .take(count)
+                .cloned()
+                .collect();
         }
 
-        let source = buffer.text.to_string();
-        let highlighted = self.highlight_source(&source, language_key);
-        self.cache_key = Some(key);
-        self.cache_text = highlighted.clone();
-        highlighted
+        self.request_highlight(buffer, &key);
+        self.stale_window(buffer, &key, start, count)
+    }
+
+    /// Blocks until every requested highlight has been reported back. Only for
+    /// tests and benchmarks, which need deterministic styled output.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn wait_for_idle(&mut self) {
+        while !self.in_flight.is_empty() {
+            match self.result_rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(result) => self.store_result(result),
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    }
+
+    fn store_result(&mut self, result: HighlightResult) {
+        self.in_flight.retain(|key| key != &result.key);
+        self.cache
+            .retain(|(cached, _)| cached.buffer_id != result.key.buffer_id);
+        self.cache.insert(0, (result.key, result.text));
+        self.cache.truncate(HIGHLIGHT_CACHE_ENTRIES);
+    }
+
+    fn request_highlight(&mut self, buffer: &Buffer, key: &HighlightCacheKey) {
+        if self.in_flight.contains(key) {
+            return;
+        }
+        // A newer revision supersedes anything older for the same buffer: forget
+        // those requests and abort the running parse if it is one of them.
+        self.in_flight
+            .retain(|pending| pending.buffer_id != key.buffer_id);
+        if let Ok(running) = self.running.lock()
+            && let Some((running_key, cancel)) = running.as_ref()
+            && running_key.buffer_id == key.buffer_id
+            && running_key != key
+        {
+            cancel.store(1, Ordering::Relaxed);
+        }
+
+        let job = HighlightJob {
+            key: key.clone(),
+            source: buffer.text.to_string(),
+            theme: self.theme,
+        };
+        if self.job_tx.send(job).is_ok() {
+            self.in_flight.push(key.clone());
+        }
+    }
+
+    /// Renders the window from the buffer's current text, reusing styled lines
+    /// from an older parse of the same buffer wherever the line is unchanged.
+    /// Only the lines actually being edited lose their colour, and only until
+    /// the worker reports back.
+    fn stale_window(
+        &self,
+        buffer: &Buffer,
+        key: &HighlightCacheKey,
+        start: usize,
+        count: usize,
+    ) -> Vec<Line<'static>> {
+        let stale = self
+            .cache
+            .iter()
+            .find(|(cached, _)| {
+                cached.buffer_id == key.buffer_id
+                    && cached.language_key == key.language_key
+                    && cached.theme_name == key.theme_name
+            })
+            .map(|(_, text)| text);
+
+        let Some(stale) = stale else {
+            return plain_window(buffer, start, count);
+        };
+
+        let total = buffer.line_count();
+        let end = start.saturating_add(count).min(total);
+        (start..end)
+            .map(|idx| {
+                let current = expanded_line(buffer, idx);
+                match stale.lines.get(idx) {
+                    Some(line) if line_matches(line, &current) => line.clone(),
+                    _ => Line::from(current),
+                }
+            })
+            .collect()
     }
 
     pub fn semantic_region(
@@ -109,54 +259,204 @@ impl SyntaxEngine {
             node = node.parent()?;
         }
     }
+}
 
-    fn highlight_source(&self, source: &str, language_key: Option<&str>) -> Text<'static> {
-        let config = match language_key {
-            Some("rust") => self.rust_config.as_ref(),
-            Some("markdown") => self.markdown_config.as_ref(),
-            Some("python") => self.python_config.as_ref(),
-            Some("javascript") => self.javascript_config.as_ref(),
-            Some("html") => self.html_config.as_ref(),
-            Some("xml") => self.xml_config.as_ref(),
-            Some("toml") => self.toml_config.as_ref(),
-            Some("yaml") => self.yaml_config.as_ref(),
-            Some("json") => self.json_config.as_ref(),
+struct HighlightConfigs {
+    rust: Option<HighlightConfiguration>,
+    markdown: Option<HighlightConfiguration>,
+    python: Option<HighlightConfiguration>,
+    javascript: Option<HighlightConfiguration>,
+    html: Option<HighlightConfiguration>,
+    xml: Option<HighlightConfiguration>,
+    toml: Option<HighlightConfiguration>,
+    yaml: Option<HighlightConfiguration>,
+    json: Option<HighlightConfiguration>,
+}
+
+impl HighlightConfigs {
+    fn new() -> Self {
+        Self {
+            rust: setup_rust_config(),
+            markdown: setup_markdown_config(),
+            python: setup_python_config(),
+            javascript: setup_javascript_config(),
+            html: setup_html_config(),
+            xml: setup_xml_config(),
+            toml: setup_toml_config(),
+            yaml: setup_yaml_config(),
+            json: setup_json_config(),
+        }
+    }
+
+    fn get(&self, language_key: Option<&str>) -> Option<&HighlightConfiguration> {
+        match language_key {
+            Some("rust") => self.rust.as_ref(),
+            Some("markdown") => self.markdown.as_ref(),
+            Some("python") => self.python.as_ref(),
+            Some("javascript") => self.javascript.as_ref(),
+            Some("html") => self.html.as_ref(),
+            Some("xml") => self.xml.as_ref(),
+            Some("toml") => self.toml.as_ref(),
+            Some("yaml") => self.yaml.as_ref(),
+            Some("json") => self.json.as_ref(),
             _ => None,
-        };
+        }
+    }
+}
 
-        let Some(config) = config else {
-            return expand_tabs(Text::from(source.to_string()));
-        };
+fn highlight_worker(
+    job_rx: Receiver<HighlightJob>,
+    result_tx: Sender<HighlightResult>,
+    running: RunningJob,
+) {
+    // Grammars and their queries are expensive to compile, so build them here
+    // rather than on the main thread during startup.
+    let configs = HighlightConfigs::new();
+    let mut queue: VecDeque<HighlightJob> = VecDeque::new();
 
-        let mut highlighter = Highlighter::new();
-        let Ok(events) = highlighter.highlight(config, source.as_bytes(), None, |_| None) else {
-            return expand_tabs(Text::from(source.to_string()));
-        };
-
-        let mut style_stack = vec![Style::default()];
-        let mut lines: Vec<Line<'static>> = vec![Line::default()];
-
-        for event in events {
-            match event {
-                Ok(HighlightEvent::HighlightStart(highlight)) => {
-                    let capture = capture_name(highlight.0);
-                    style_stack.push(capture_style(capture, &self.theme));
-                }
-                Ok(HighlightEvent::HighlightEnd) => {
-                    if style_stack.len() > 1 {
-                        style_stack.pop();
-                    }
-                }
-                Ok(HighlightEvent::Source { start, end }) => {
-                    let style = *style_stack.last().unwrap_or(&Style::default());
-                    push_segment(&mut lines, &source[start..end], style);
-                }
-                Err(_) => return expand_tabs(Text::from(source.to_string())),
+    loop {
+        if queue.is_empty() {
+            match job_rx.recv() {
+                Ok(job) => queue.push_back(job),
+                Err(_) => return,
             }
         }
+        while let Ok(job) = job_rx.try_recv() {
+            queue.push_back(job);
+        }
+        drop_superseded(&mut queue);
 
-        expand_tabs(Text::from(lines))
+        let Some(job) = queue.pop_front() else {
+            continue;
+        };
+
+        let cancel = Arc::new(AtomicUsize::new(0));
+        if let Ok(mut slot) = running.lock() {
+            *slot = Some((job.key.clone(), Arc::clone(&cancel)));
+        }
+        let highlighted = highlight_source(
+            &configs,
+            &job.source,
+            job.key.language_key,
+            &job.theme,
+            &cancel,
+        );
+        if let Ok(mut slot) = running.lock() {
+            *slot = None;
+        }
+
+        // A cancelled parse has been superseded; its result is not worth sending.
+        if let Some(text) = highlighted
+            && result_tx
+                .send(HighlightResult { key: job.key, text })
+                .is_err()
+        {
+            return;
+        }
     }
+}
+
+/// Keeps only the newest queued job per buffer; older revisions are dead work.
+fn drop_superseded(queue: &mut VecDeque<HighlightJob>) {
+    let mut kept: VecDeque<HighlightJob> = VecDeque::with_capacity(queue.len());
+    let mut seen: Vec<usize> = Vec::new();
+    for job in std::mem::take(queue).into_iter().rev() {
+        if !seen.contains(&job.key.buffer_id) {
+            seen.push(job.key.buffer_id);
+            kept.push_front(job);
+        }
+    }
+    *queue = kept;
+}
+
+/// Returns `None` when the parse was cancelled because a newer revision arrived.
+fn highlight_source(
+    configs: &HighlightConfigs,
+    source: &str,
+    language_key: Option<&str>,
+    theme: &Theme,
+    cancel: &AtomicUsize,
+) -> Option<Text<'static>> {
+    let Some(config) = configs.get(language_key) else {
+        return Some(expand_tabs(Text::from(source.to_string())));
+    };
+
+    let mut highlighter = Highlighter::new();
+    let events = match highlighter.highlight(config, source.as_bytes(), Some(cancel), |_| None) {
+        Ok(events) => events,
+        Err(tree_sitter_highlight::Error::Cancelled) => return None,
+        Err(_) => return Some(expand_tabs(Text::from(source.to_string()))),
+    };
+
+    let mut style_stack = vec![Style::default()];
+    let mut lines: Vec<Line<'static>> = vec![Line::default()];
+
+    for event in events {
+        match event {
+            Ok(HighlightEvent::HighlightStart(highlight)) => {
+                let capture = capture_name(highlight.0);
+                style_stack.push(capture_style(capture, theme));
+            }
+            Ok(HighlightEvent::HighlightEnd) => {
+                if style_stack.len() > 1 {
+                    style_stack.pop();
+                }
+            }
+            Ok(HighlightEvent::Source { start, end }) => {
+                let style = *style_stack.last().unwrap_or(&Style::default());
+                push_segment(&mut lines, &source[start..end], style);
+            }
+            Err(tree_sitter_highlight::Error::Cancelled) => return None,
+            Err(_) => return Some(expand_tabs(Text::from(source.to_string()))),
+        }
+    }
+
+    Some(expand_tabs(Text::from(lines)))
+}
+
+/// Unstyled render of a window of the buffer's current text.
+fn plain_window(buffer: &Buffer, start: usize, count: usize) -> Vec<Line<'static>> {
+    let total = buffer.line_count();
+    let end = start.saturating_add(count).min(total);
+    (start..end)
+        .map(|idx| Line::from(expanded_line(buffer, idx)))
+        .collect()
+}
+
+/// One line of the buffer as it will appear on screen, tabs already expanded and
+/// the trailing newline removed.
+fn expanded_line(buffer: &Buffer, line: usize) -> String {
+    let raw = buffer.text.line(line);
+    let mut out = String::with_capacity(raw.len_chars());
+    let mut visual_col = 0usize;
+    for ch in raw.chars() {
+        match ch {
+            '\n' | '\r' => break,
+            '\t' => {
+                let width = (TAB_WIDTH - (visual_col % TAB_WIDTH)).max(1);
+                out.extend(std::iter::repeat_n(' ', width));
+                visual_col += width;
+            }
+            _ => {
+                out.push(ch);
+                visual_col += UnicodeWidthChar::width(ch).unwrap_or(0);
+            }
+        }
+    }
+    out
+}
+
+/// Whether an already-highlighted line still renders the given text, without
+/// joining its spans into a temporary string.
+fn line_matches(line: &Line<'static>, text: &str) -> bool {
+    let mut rest = text;
+    for span in &line.spans {
+        match rest.strip_prefix(span.content.as_ref()) {
+            Some(remaining) => rest = remaining,
+            None => return false,
+        }
+    }
+    rest.is_empty()
 }
 
 const TAB_WIDTH: usize = 4;
@@ -516,12 +816,24 @@ mod tests {
         assert_eq!(language_key(Some("txt")), None);
     }
 
+    /// Highlighting is asynchronous, so the first call only queues the work.
+    /// Waiting for the worker makes the styled result deterministic for tests.
+    fn highlight_all(
+        syntax: &mut SyntaxEngine,
+        buffer: &Buffer,
+        extension: Option<&str>,
+    ) -> Text<'static> {
+        syntax.highlight_buffer_lines(buffer, extension, 0, usize::MAX);
+        syntax.wait_for_idle();
+        Text::from(syntax.highlight_buffer_lines(buffer, extension, 0, usize::MAX))
+    }
+
     #[test]
     fn rust_highlight_produces_styled_spans() {
         let mut syntax = SyntaxEngine::new(default_theme());
         let mut buffer = Buffer::empty_for_path(42, PathBuf::from("sample.rs"));
         buffer.text = Rope::from_str("fn main() { let n = 42; }\n");
-        let highlighted = syntax.highlight_buffer(&buffer, Some("rs"));
+        let highlighted = highlight_all(&mut syntax, &buffer, Some("rs"));
         assert!(has_non_default_style(&highlighted));
     }
 
@@ -530,7 +842,7 @@ mod tests {
         let mut syntax = SyntaxEngine::new(default_theme());
         let mut buffer = Buffer::empty_for_path(43, PathBuf::from("sample.html"));
         buffer.text = Rope::from_str("<h1 class=\"title\">Hello</h1>\n");
-        let highlighted = syntax.highlight_buffer(&buffer, Some("html"));
+        let highlighted = highlight_all(&mut syntax, &buffer, Some("html"));
         assert!(has_non_default_style(&highlighted));
     }
 
@@ -539,7 +851,7 @@ mod tests {
         let mut syntax = SyntaxEngine::new(default_theme());
         let mut buffer = Buffer::empty_for_path(44, PathBuf::from("sample.js"));
         buffer.text = Rope::from_str("function greet(name) { return `hi ${name}`; }\n");
-        let highlighted = syntax.highlight_buffer(&buffer, Some("js"));
+        let highlighted = highlight_all(&mut syntax, &buffer, Some("js"));
         assert!(has_non_default_style(&highlighted));
     }
 
@@ -548,7 +860,7 @@ mod tests {
         let mut syntax = SyntaxEngine::new(default_theme());
         let mut buffer = Buffer::empty_for_path(45, PathBuf::from("sample.xml"));
         buffer.text = Rope::from_str("<note><to>User</to></note>\n");
-        let highlighted = syntax.highlight_buffer(&buffer, Some("xml"));
+        let highlighted = highlight_all(&mut syntax, &buffer, Some("xml"));
         assert!(has_non_default_style(&highlighted));
     }
 
@@ -557,7 +869,7 @@ mod tests {
         let mut syntax = SyntaxEngine::new(default_theme());
         let mut buffer = Buffer::empty_for_path(46, PathBuf::from("sample.md"));
         buffer.text = Rope::from_str("# Heading\n- item\n");
-        let highlighted = syntax.highlight_buffer(&buffer, Some("md"));
+        let highlighted = highlight_all(&mut syntax, &buffer, Some("md"));
         assert!(has_non_default_style(&highlighted));
     }
 
@@ -567,7 +879,7 @@ mod tests {
         let mut buffer = Buffer::empty_for_path(47, PathBuf::from("sample.md"));
         buffer.text = Rope::from_str("\t- item\n");
 
-        let highlighted = syntax.highlight_buffer(&buffer, Some("md"));
+        let highlighted = highlight_all(&mut syntax, &buffer, Some("md"));
 
         let rendered = highlighted.lines[0]
             .spans
@@ -583,7 +895,7 @@ mod tests {
         let mut buffer = Buffer::empty_for_path(48, PathBuf::from("sample.txt"));
         buffer.text = Rope::from_str("a\tb\n");
 
-        let highlighted = syntax.highlight_buffer(&buffer, Some("txt"));
+        let highlighted = highlight_all(&mut syntax, &buffer, Some("txt"));
 
         let rendered = highlighted.lines[0]
             .spans
@@ -591,6 +903,90 @@ mod tests {
             .map(|span| span.content.as_ref())
             .collect::<String>();
         assert_eq!(rendered, "a   b");
+    }
+
+    fn rendered(lines: &[Line<'static>]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn returns_current_text_before_the_worker_has_replied() {
+        let mut syntax = SyntaxEngine::new(default_theme());
+        let mut buffer = Buffer::empty_for_path(60, PathBuf::from("sample.rs"));
+        buffer.text = Rope::from_str("fn main() {}\nlet x = 1;\n");
+
+        // First call can only queue the work, but must still show the real text.
+        let lines = syntax.highlight_buffer_lines(&buffer, Some("rs"), 0, 2);
+        assert_eq!(rendered(&lines), vec!["fn main() {}", "let x = 1;"]);
+    }
+
+    #[test]
+    fn edited_line_keeps_current_text_while_the_rest_stays_styled() {
+        let mut syntax = SyntaxEngine::new(default_theme());
+        let mut buffer = Buffer::empty_for_path(61, PathBuf::from("sample.rs"));
+        buffer.text = Rope::from_str("fn main() {}\nfn other() {}\n");
+
+        syntax.highlight_buffer_lines(&buffer, Some("rs"), 0, 2);
+        syntax.wait_for_idle();
+        let styled = syntax.highlight_buffer_lines(&buffer, Some("rs"), 0, 2);
+        assert!(has_non_default_style(&Text::from(styled)));
+
+        // Edit the second line only; the first is untouched.
+        buffer.text = Rope::from_str("fn main() {}\nfn other() { q\n");
+        buffer.text_revision += 1;
+        let lines = syntax.highlight_buffer_lines(&buffer, Some("rs"), 0, 2);
+
+        assert_eq!(
+            rendered(&lines),
+            vec!["fn main() {}", "fn other() { q"],
+            "text must always be current, even before the reparse lands"
+        );
+        assert!(
+            lines[0].spans.iter().any(|s| s.style != Style::default()),
+            "the unchanged line keeps its highlighting"
+        );
+    }
+
+    #[test]
+    fn windowed_request_returns_only_the_requested_lines() {
+        let mut syntax = SyntaxEngine::new(default_theme());
+        let mut buffer = Buffer::empty_for_path(62, PathBuf::from("sample.rs"));
+        buffer.text = Rope::from_str("let a = 0;\nlet b = 1;\nlet c = 2;\nlet d = 3;\n");
+
+        syntax.highlight_buffer_lines(&buffer, Some("rs"), 0, 4);
+        syntax.wait_for_idle();
+
+        let lines = syntax.highlight_buffer_lines(&buffer, Some("rs"), 1, 2);
+        assert_eq!(rendered(&lines), vec!["let b = 1;", "let c = 2;"]);
+    }
+
+    #[test]
+    fn plain_text_needs_no_worker_round_trip() {
+        let mut syntax = SyntaxEngine::new(default_theme());
+        let mut buffer = Buffer::empty_for_path(63, PathBuf::from("notes.txt"));
+        buffer.text = Rope::from_str("a\tb\nsecond\n");
+
+        // No grammar, so the very first call is already final.
+        let lines = syntax.highlight_buffer_lines(&buffer, Some("txt"), 0, 2);
+        assert_eq!(rendered(&lines), vec!["a   b", "second"]);
+        assert!(syntax.in_flight.is_empty());
+    }
+
+    #[test]
+    fn line_matches_compares_against_joined_spans() {
+        let line = Line::from(vec![Span::raw("let "), Span::raw("x"), Span::raw(" = 1;")]);
+        assert!(line_matches(&line, "let x = 1;"));
+        assert!(!line_matches(&line, "let x = 2;"));
+        assert!(!line_matches(&line, "let x = 1"));
+        assert!(!line_matches(&line, "let x = 1; "));
     }
 
     fn has_non_default_style(text: &Text<'_>) -> bool {

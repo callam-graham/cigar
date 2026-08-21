@@ -72,3 +72,4 @@ fn keyboard_enhancement_push_follows_terminal_capability() {
 mod agenda;
 mod core;
 mod dired;
+mod perf;
