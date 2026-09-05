@@ -145,6 +145,9 @@ pub struct GitStatusState {
     pub branch: Option<String>,
     pub rows: Vec<GitStatusRow>,
     pub collapsed_sections: HashSet<String>,
+    /// Indices into `rows` for the current collapsed-section view. Rendering
+    /// can slice this directly instead of filtering the entire status model.
+    pub visible_row_indices: Vec<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -457,6 +460,8 @@ impl Buffer {
         text: String,
     ) -> Self {
         let rope = Rope::from_str(&text);
+        let visible_row_indices =
+            crate::app::git_status::visible_row_indices(&rows, &collapsed_sections);
         Self {
             id,
             name: format!("*git-status:{}*", repo_root.display()),
@@ -466,6 +471,7 @@ impl Buffer {
                 branch,
                 rows,
                 collapsed_sections,
+                visible_row_indices,
             }),
             text: rope,
             cursor: 0,

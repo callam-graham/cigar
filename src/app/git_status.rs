@@ -64,6 +64,7 @@ pub(crate) fn status_snapshot_with_sections(
         .workdir()
         .map(Path::to_path_buf)
         .ok_or_else(|| anyhow!("Bare repositories are not supported"))?;
+    let branch = repo.head_name()?.map(|name| name.shorten().to_string());
     let head_display = match (repo.head_name()?, repo.head_id().ok()) {
         (Some(name), Some(_)) => name.shorten().to_string(),
         (Some(name), None) => format!("(unborn: {})", name.shorten()),
@@ -259,6 +260,28 @@ pub(crate) fn visible_rows<'a>(
     visible
 }
 
+pub(crate) fn visible_row_indices(
+    rows: &[GitStatusRow],
+    collapsed_sections: &HashSet<String>,
+) -> Vec<usize> {
+    let mut section_collapsed = false;
+    rows.iter()
+        .enumerate()
+        .filter_map(|(idx, row)| match row {
+            GitStatusRow::Section { title, .. } => {
+                section_collapsed = collapsed_sections.contains(title);
+                Some(idx)
+            }
+            GitStatusRow::Header(_) => {
+                section_collapsed = false;
+                Some(idx)
+            }
+            _ if !section_collapsed => Some(idx),
+            _ => None,
+        })
+        .collect()
+}
+
 pub(crate) fn render_rows(rows: &[GitStatusRow], collapsed_sections: &HashSet<String>) -> String {
     visible_rows(rows, collapsed_sections)
         .into_iter()
@@ -327,11 +350,13 @@ pub(crate) fn open_status_buffer(app: &mut App, snapshot: GitStatusSnapshot, act
             .unwrap_or_else(|| first_actionable_row(&snapshot.rows, &collapsed_sections));
         buffer.name = format!("*git-status:{}*", snapshot.repo_root.display());
         buffer.path = Some(snapshot.repo_root.clone());
+        let visible_row_indices = visible_row_indices(&snapshot.rows, &collapsed_sections);
         buffer.major_mode = MajorMode::GitStatus(crate::editor::GitStatusState {
             repo_root: snapshot.repo_root.clone(),
             branch: snapshot.branch.clone(),
             rows: snapshot.rows.clone(),
             collapsed_sections,
+            visible_row_indices,
         });
         buffer.replace_text(&text, false);
         buffer.set_cursor_line_col(initial_line, 0);
@@ -2329,7 +2354,7 @@ fn kind_label(kind: GitChangeKind) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{append_rows_or_error, render_rows, visible_row_for_target};
+    use super::{append_rows_or_error, render_rows, visible_row_for_target, visible_row_indices};
     use crate::editor::{GitChangeKind, GitStatusRow, GitTarget};
     use anyhow::anyhow;
     use std::collections::HashSet;
@@ -2357,6 +2382,27 @@ mod tests {
         assert!(text.contains("Repository: /tmp/demo"));
         assert!(text.contains("Staged (1)"));
         assert!(text.contains("S M src/main.rs"));
+    }
+
+    #[test]
+    fn visible_row_index_cache_skips_collapsed_section_contents() {
+        let rows = vec![
+            GitStatusRow::Header("header".to_string()),
+            GitStatusRow::Section {
+                title: "Large".to_string(),
+                count: 2,
+            },
+            GitStatusRow::Message("hidden one".to_string()),
+            GitStatusRow::Message("hidden two".to_string()),
+            GitStatusRow::Section {
+                title: "Next".to_string(),
+                count: 1,
+            },
+            GitStatusRow::Message("visible".to_string()),
+        ];
+        let collapsed = HashSet::from(["Large".to_string()]);
+
+        assert_eq!(visible_row_indices(&rows, &collapsed), vec![0, 1, 4, 5]);
     }
 
     #[test]

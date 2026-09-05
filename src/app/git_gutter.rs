@@ -7,6 +7,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use ropey::Rope;
+
 use super::git_status::{DiffOp, diff_lines, gutter_baseline_text, split_lines};
 
 /// Marker rendered in the gutter for one buffer line.
@@ -43,11 +45,29 @@ pub(crate) fn discover_repo_root(path: &Path) -> Option<PathBuf> {
 /// binary, or lives outside a repository, in which case no gutter is drawn.
 ///
 /// This performs git object reads and must only be called off the UI thread.
-pub(crate) fn compute_marks(path: &Path, current: &str) -> Option<GutterMarks> {
-    let repo_root = discover_repo_root(path)?;
-    let rel_path = path.strip_prefix(&repo_root).ok()?;
-    let baseline = gutter_baseline_text(&repo_root, rel_path).ok().flatten()?;
-    Some(marks_from_texts(&baseline, current))
+/// Computes markers while optionally reusing a previously discovered worktree.
+/// The root is returned even when the file is untracked, allowing subsequent
+/// buffer revisions to avoid walking parent directories again.
+pub(crate) fn compute_marks_in_repo(
+    path: &Path,
+    current: &Rope,
+    known_repo_root: Option<&Path>,
+) -> (Option<PathBuf>, Option<GutterMarks>) {
+    let repo_root = known_repo_root
+        .filter(|root| path.starts_with(root) && root.join(".git").exists())
+        .map(Path::to_path_buf)
+        .or_else(|| discover_repo_root(path));
+    let Some(repo_root) = repo_root else {
+        return (None, None);
+    };
+    let Ok(rel_path) = path.strip_prefix(&repo_root) else {
+        return (Some(repo_root), None);
+    };
+    let marks = gutter_baseline_text(&repo_root, rel_path)
+        .ok()
+        .flatten()
+        .map(|baseline| marks_from_texts(&baseline, &current.to_string()));
+    (Some(repo_root), marks)
 }
 
 /// Diffs two texts line-wise and maps the result onto buffer line markers.

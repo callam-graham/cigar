@@ -10,7 +10,6 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::GutterMark;
 use crate::app::dired::{self, DiredStyleKey};
-use crate::app::git_status::visible_rows as visible_git_status_rows;
 use crate::app::keybindings::{
     entry_columns as keybindings_entry_columns, row_text as keybindings_row_text,
 };
@@ -211,21 +210,31 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                     text_lines.resize(visible, Line::default());
                     text_lines
                 }
+                MajorMode::GitStatus(state) => git_status_lines(
+                    app,
+                    state,
+                    cursor_line,
+                    viewport_top,
+                    content_area.height as usize,
+                ),
+                MajorMode::GitDiff(_) => git_diff_lines(
+                    app,
+                    buffer,
+                    cursor_line,
+                    viewport_top,
+                    content_area.height as usize,
+                ),
                 _ => {
                     let highlighted = match &buffer.major_mode {
                         MajorMode::Dired(state) => dired_text(app, &state.entries, cursor_line),
                         MajorMode::Agenda(state) => agenda_text(app, &state.rows, cursor_line),
-                        MajorMode::GitStatus(state) => git_status_text(
-                            app,
-                            &state.rows,
-                            &state.collapsed_sections,
-                            cursor_line,
-                        ),
-                        MajorMode::GitDiff(_) => git_diff_text(app, buffer, cursor_line),
                         MajorMode::Keybindings(state) => {
                             keybindings_text(app, &state.rows, cursor_line)
                         }
-                        MajorMode::Text | MajorMode::Terminal(_) => unreachable!(),
+                        MajorMode::Text
+                        | MajorMode::Terminal(_)
+                        | MajorMode::GitStatus(_)
+                        | MajorMode::GitDiff(_) => unreachable!(),
                     };
                     let mut text_lines = Vec::new();
                     for visual_row in 0..(content_area.height as usize) {
@@ -855,24 +864,27 @@ fn agenda_text(app: &App, rows: &[AgendaRow], cursor_line: usize) -> Text<'stati
     Text::from(lines)
 }
 
-fn git_status_text(
+fn git_status_lines(
     app: &App,
-    rows: &[GitStatusRow],
-    collapsed_sections: &std::collections::HashSet<String>,
+    state: &crate::editor::GitStatusState,
     cursor_line: usize,
-) -> Text<'static> {
-    let rows = visible_git_status_rows(rows, collapsed_sections);
-    if rows.is_empty() {
-        return Text::from(Line::from(Span::styled(
+    top: usize,
+    height: usize,
+) -> Vec<Line<'static>> {
+    if state.visible_row_indices.is_empty() {
+        return vec![Line::from(Span::styled(
             "(no git changes)",
             Style::default().fg(app.theme.ui.gutter_other),
-        )));
+        ))];
     }
 
-    let lines = rows
-        .into_iter()
+    state.visible_row_indices[top.min(state.visible_row_indices.len())..]
+        .iter()
+        .take(height)
         .enumerate()
-        .map(|(idx, row)| {
+        .map(|(offset, row_idx)| {
+            let idx = top + offset;
+            let row = &state.rows[*row_idx];
             let row_style = if idx == cursor_line {
                 Style::default()
                     .fg(app.theme.ui.minibuffer_selected_fg)
@@ -890,7 +902,7 @@ fn git_status_text(
                 ))
                 .style(row_style),
                 GitStatusRow::Section { title, count } => {
-                    let marker = if collapsed_sections.contains(title) {
+                    let marker = if state.collapsed_sections.contains(title) {
                         "[+]"
                     } else {
                         "[-]"
@@ -997,17 +1009,20 @@ fn git_status_text(
                 .style(row_style),
             }
         })
-        .collect::<Vec<_>>();
-
-    Text::from(lines)
+        .collect()
 }
 
-fn git_diff_text(app: &App, buffer: &Buffer, cursor_line: usize) -> Text<'static> {
-    let lines = buffer
-        .text
-        .lines()
-        .enumerate()
-        .map(|(idx, line)| {
+fn git_diff_lines(
+    app: &App,
+    buffer: &Buffer,
+    cursor_line: usize,
+    top: usize,
+    height: usize,
+) -> Vec<Line<'static>> {
+    let end = top.saturating_add(height).min(buffer.text.len_lines());
+    (top..end)
+        .map(|idx| {
+            let line = buffer.text.line(idx);
             let row_style = if idx == cursor_line {
                 Style::default().bg(app.theme.ui.selection_bg)
             } else {
@@ -1034,8 +1049,7 @@ fn git_diff_text(app: &App, buffer: &Buffer, cursor_line: usize) -> Text<'static
             };
             Line::from(Span::styled(text.to_string(), style.patch(row_style))).style(row_style)
         })
-        .collect::<Vec<_>>();
-    Text::from(lines)
+        .collect()
 }
 
 fn keybindings_text(app: &App, rows: &[KeybindingsRow], cursor_line: usize) -> Text<'static> {
@@ -1818,10 +1832,13 @@ fn status_left_text(
 
 #[cfg(test)]
 mod tests {
-    use super::{agenda_text, dired_text, draw, keybindings_text, status_left_text};
+    use super::{
+        agenda_text, dired_text, draw, git_diff_lines, keybindings_text, status_left_text,
+    };
     use crate::app::App;
     use crate::editor::{
-        AgendaPriority, AgendaRow, AgendaTask, Buffer, DiredEntry, KeybindingsRow, MajorMode,
+        AgendaPriority, AgendaRow, AgendaTask, Buffer, DiredEntry, GitTarget, KeybindingsRow,
+        MajorMode,
     };
     use crate::text_metrics::char_col_to_screen_col;
     use ratatui::{Terminal, backend::TestBackend};
@@ -1842,6 +1859,33 @@ mod tests {
         buffer.text = Rope::from_str("\tX\n");
         assert_eq!(char_col_to_screen_col(&buffer, 0, 1), 4);
         assert_eq!(char_col_to_screen_col(&buffer, 0, 2), 5);
+    }
+
+    #[test]
+    fn git_diff_rendering_materializes_only_the_requested_window() {
+        let app = App::new().expect("app");
+        let body = (0..10_000)
+            .map(|line| format!("+line {line}\n"))
+            .collect::<String>();
+        let buffer = Buffer::git_diff(
+            99,
+            "*large-diff*".to_string(),
+            body,
+            PathBuf::from("/tmp/repo"),
+            GitTarget::File {
+                path: PathBuf::from("large.txt"),
+                source_path: None,
+                kind: crate::editor::GitChangeKind::Modified,
+                staged: false,
+            },
+            None,
+        );
+
+        let lines = git_diff_lines(&app, &buffer, 5_001, 5_000, 3);
+
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].spans[0].content.as_ref(), "+line 5000");
+        assert_eq!(lines[2].spans[0].content.as_ref(), "+line 5002");
     }
 
     fn status_text_with_flags(macro_recording: bool, terminal_scrollback: bool) -> String {

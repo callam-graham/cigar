@@ -131,6 +131,7 @@ pub(crate) enum AppEvent {
         generation: u64,
         buffer_id: usize,
         revision: u64,
+        repo_root: Option<PathBuf>,
         marks: Option<git_gutter::GutterMarks>,
     },
 }
@@ -176,6 +177,7 @@ impl TerminalScrollbackState {
 struct GitGutterEntry {
     path: PathBuf,
     revision: u64,
+    repo_root: Option<PathBuf>,
     marks: Option<git_gutter::GutterMarks>,
 }
 
@@ -1070,8 +1072,9 @@ impl App {
                 generation,
                 buffer_id,
                 revision,
+                repo_root,
                 marks,
-            } => self.apply_git_gutter_result(generation, buffer_id, revision, marks),
+            } => self.apply_git_gutter_result(generation, buffer_id, revision, repo_root, marks),
             AppEvent::TerminalWake => false,
         }
     }
@@ -2436,8 +2439,15 @@ impl App {
         {
             return;
         }
-        let text = self.editor.current().text.to_string();
-        self.launch_git_gutter_refresh(buffer_id, revision, path, text);
+        // Rope clones are structural-sharing O(1); conversion to contiguous
+        // text belongs to the worker with the git object reads and diff.
+        let text = self.editor.current().text.clone();
+        let repo_root = self
+            .git_gutter_entries
+            .get(&buffer_id)
+            .filter(|entry| entry.path == path)
+            .and_then(|entry| entry.repo_root.clone());
+        self.launch_git_gutter_refresh(buffer_id, revision, path, text, repo_root);
     }
 
     fn launch_git_gutter_refresh(
@@ -2445,7 +2455,8 @@ impl App {
         buffer_id: usize,
         revision: u64,
         path: PathBuf,
-        text: String,
+        text: ropey::Rope,
+        repo_root: Option<PathBuf>,
     ) {
         self.git_gutter_generation = self.git_gutter_generation.wrapping_add(1);
         let generation = self.git_gutter_generation;
@@ -2453,18 +2464,21 @@ impl App {
         self.git_gutter_last_request = Some(Instant::now());
         #[cfg(test)]
         {
-            let marks = git_gutter::compute_marks(&path, &text);
-            self.apply_git_gutter_result(generation, buffer_id, revision, marks);
+            let (repo_root, marks) =
+                git_gutter::compute_marks_in_repo(&path, &text, repo_root.as_deref());
+            self.apply_git_gutter_result(generation, buffer_id, revision, repo_root, marks);
         }
         #[cfg(not(test))]
         {
             let tx = self.app_event_tx.clone();
             std::thread::spawn(move || {
-                let marks = git_gutter::compute_marks(&path, &text);
+                let (repo_root, marks) =
+                    git_gutter::compute_marks_in_repo(&path, &text, repo_root.as_deref());
                 let _ = tx.send(AppEvent::GitGutterReady {
                     generation,
                     buffer_id,
                     revision,
+                    repo_root,
                     marks,
                 });
             });
@@ -2476,6 +2490,7 @@ impl App {
         generation: u64,
         buffer_id: usize,
         revision: u64,
+        repo_root: Option<PathBuf>,
         marks: Option<git_gutter::GutterMarks>,
     ) -> bool {
         if self.git_gutter_inflight.get(&buffer_id) != Some(&generation) {
@@ -2495,6 +2510,7 @@ impl App {
             GitGutterEntry {
                 path,
                 revision,
+                repo_root,
                 marks,
             },
         );
@@ -2576,12 +2592,16 @@ impl App {
                     self::git_status::replace_section_rows(&mut state.rows, &title, rows);
                 }
                 state.collapsed_sections.clear();
+                state.visible_row_indices =
+                    self::git_status::visible_row_indices(&state.rows, &state.collapsed_sections);
                 (
                     render_git_status_rows(&state.rows, &state.collapsed_sections),
                     "Expanded all sections",
                 )
             } else {
                 state.collapsed_sections = section_titles.into_iter().collect();
+                state.visible_row_indices =
+                    self::git_status::visible_row_indices(&state.rows, &state.collapsed_sections);
                 (
                     render_git_status_rows(&state.rows, &state.collapsed_sections),
                     "Collapsed all sections",
@@ -2941,12 +2961,16 @@ impl App {
             };
             if state.collapsed_sections.contains(&title) {
                 state.collapsed_sections.remove(&title);
+                state.visible_row_indices =
+                    self::git_status::visible_row_indices(&state.rows, &state.collapsed_sections);
                 (
                     render_git_status_rows(&state.rows, &state.collapsed_sections),
                     false,
                 )
             } else {
                 state.collapsed_sections.insert(title.clone());
+                state.visible_row_indices =
+                    self::git_status::visible_row_indices(&state.rows, &state.collapsed_sections);
                 (
                     render_git_status_rows(&state.rows, &state.collapsed_sections),
                     true,
