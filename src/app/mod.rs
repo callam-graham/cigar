@@ -116,8 +116,50 @@ pub(crate) enum AppEvent {
     },
     #[cfg_attr(test, allow(dead_code))]
     GitRemoteReady {
+        generation: u64,
         operation: GitRemoteOperation,
         result: std::result::Result<String, String>,
+    },
+    #[cfg_attr(test, allow(dead_code))]
+    GitRemoteProbeReady {
+        generation: u64,
+        repo_root: PathBuf,
+        operation: GitRemoteOperation,
+        result: std::result::Result<bool, String>,
+    },
+    #[cfg_attr(test, allow(dead_code))]
+    GitPreviewReady {
+        generation: u64,
+        origin_buffer_id: usize,
+        repo_root: PathBuf,
+        target: GitTarget,
+        result: std::result::Result<(String, String), String>,
+    },
+    #[cfg_attr(test, allow(dead_code))]
+    GitSectionReady {
+        generation: u64,
+        buffer_id: usize,
+        title: String,
+        result: std::result::Result<Vec<crate::editor::GitStatusRow>, String>,
+    },
+    #[cfg_attr(test, allow(dead_code))]
+    GitHunkReady {
+        generation: u64,
+        buffer_id: usize,
+        success_status: String,
+        result: std::result::Result<(String, String), String>,
+    },
+    #[cfg_attr(test, allow(dead_code))]
+    GitOperationReady {
+        generation: u64,
+        repo_root: PathBuf,
+        result: std::result::Result<String, String>,
+    },
+    #[cfg_attr(test, allow(dead_code))]
+    GitBranchesReady {
+        generation: u64,
+        repo_root: PathBuf,
+        result: std::result::Result<Vec<git_status::BranchEntry>, String>,
     },
     #[cfg_attr(test, allow(dead_code))]
     ProjectSearchReady {
@@ -248,6 +290,13 @@ pub enum MinibufferMode {
 pub(crate) enum GitRemoteOperation {
     Push,
     Pull,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GitHunkOperation {
+    Stage,
+    Unstage,
+    Discard,
 }
 
 impl GitRemoteOperation {
@@ -868,6 +917,13 @@ pub struct App {
     git_status_loading: bool,
     git_status_request: Option<GitStatusRefreshRequest>,
     queued_git_status_request: Option<GitStatusRefreshRequest>,
+    git_preview_generation: u64,
+    git_section_generation: u64,
+    git_hunk_generation: u64,
+    git_remote_generation: u64,
+    git_operation_generation: u64,
+    git_branches_generation: u64,
+    git_branch_candidates_cache: Vec<Candidate>,
     git_gutter_enabled: bool,
     git_gutter_generation: u64,
     git_gutter_entries: HashMap<usize, GitGutterEntry>,
@@ -968,6 +1024,13 @@ impl App {
             git_status_loading: false,
             git_status_request: None,
             queued_git_status_request: None,
+            git_preview_generation: 0,
+            git_section_generation: 0,
+            git_hunk_generation: 0,
+            git_remote_generation: 0,
+            git_operation_generation: 0,
+            git_branches_generation: 0,
+            git_branch_candidates_cache: Vec::new(),
             git_gutter_enabled: true,
             git_gutter_generation: 0,
             git_gutter_entries: HashMap::new(),
@@ -1055,10 +1118,55 @@ impl App {
                 self.apply_git_status_result(generation, result);
                 true
             }
-            AppEvent::GitRemoteReady { operation, result } => {
-                self.apply_git_remote_result(operation, result);
+            AppEvent::GitRemoteReady {
+                generation,
+                operation,
+                result,
+            } => {
+                self.apply_git_remote_result(generation, operation, result);
                 true
             }
+            AppEvent::GitRemoteProbeReady {
+                generation,
+                repo_root,
+                operation,
+                result,
+            } => self.apply_git_remote_probe_result(generation, repo_root, operation, result),
+            AppEvent::GitPreviewReady {
+                generation,
+                origin_buffer_id,
+                repo_root,
+                target,
+                result,
+            } => self.apply_git_preview_result(
+                generation,
+                origin_buffer_id,
+                repo_root,
+                target,
+                result,
+            ),
+            AppEvent::GitSectionReady {
+                generation,
+                buffer_id,
+                title,
+                result,
+            } => self.apply_git_section_result(generation, buffer_id, title, result),
+            AppEvent::GitHunkReady {
+                generation,
+                buffer_id,
+                success_status,
+                result,
+            } => self.apply_git_hunk_result(generation, buffer_id, success_status, result),
+            AppEvent::GitOperationReady {
+                generation,
+                repo_root,
+                result,
+            } => self.apply_git_operation_result(generation, repo_root, result),
+            AppEvent::GitBranchesReady {
+                generation,
+                repo_root,
+                result,
+            } => self.apply_git_branches_result(generation, repo_root, result),
             AppEvent::ProjectSearchReady {
                 generation,
                 query,
@@ -1830,16 +1938,38 @@ impl App {
     }
 
     fn open_git_branch_checkout_picker(&mut self) {
-        if self.current_git_status_repo_root().is_none() {
+        let Some(repo_root) = self.current_git_status_repo_root() else {
             self.status = "No active repository".to_string();
             return;
-        }
+        };
         self.focus = Focus::Minibuffer(MinibufferMode::GitBranchCheckout);
         self.minibuffer.prompt = "git-checkout ".to_string();
         self.minibuffer.input.clear();
         self.minibuffer.selected = 0;
-        self.refresh_minibuffer_state(MinibufferMode::GitBranchCheckout);
-        self.status = "Select a branch to checkout".to_string();
+        self.git_branch_candidates_cache.clear();
+        self.minibuffer.candidates.clear();
+        self.git_branches_generation = self.git_branches_generation.wrapping_add(1);
+        let generation = self.git_branches_generation;
+        self.status = "Loading local branches…".to_string();
+        #[cfg(test)]
+        {
+            let result = self::git_status::list_local_branch_candidates(&repo_root)
+                .map_err(|err| err.to_string());
+            self.apply_git_branches_result(generation, repo_root, result);
+        }
+        #[cfg(not(test))]
+        {
+            let tx = self.app_event_tx.clone();
+            std::thread::spawn(move || {
+                let result = self::git_status::list_local_branch_candidates(&repo_root)
+                    .map_err(|err| err.to_string());
+                let _ = tx.send(AppEvent::GitBranchesReady {
+                    generation,
+                    repo_root,
+                    result,
+                });
+            });
+        }
     }
 
     fn toggle_line_number_mode(&mut self) {
@@ -2578,19 +2708,6 @@ impl App {
                 })
                 .collect::<Vec<_>>();
             if state.collapsed_sections.len() == section_titles.len() {
-                let repo_root = state.repo_root.clone();
-                let deferred = section_titles
-                    .iter()
-                    .filter(|title| self::git_status::is_deferred_placeholder(&state.rows, title))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                for title in deferred {
-                    let rows = self::git_status::deferred_section_rows(&repo_root, &title)
-                        .unwrap_or_else(|err| {
-                            vec![crate::editor::GitStatusRow::Error(err.to_string())]
-                        });
-                    self::git_status::replace_section_rows(&mut state.rows, &title, rows);
-                }
                 state.collapsed_sections.clear();
                 state.visible_row_indices =
                     self::git_status::visible_row_indices(&state.rows, &state.collapsed_sections);
@@ -2615,6 +2732,9 @@ impl App {
             .set_cursor_line_col(current_line.min(last_line), 0);
         self.ensure_cursor_visible();
         self.status = action.to_string();
+        if action == "Expanded all sections" {
+            self.refresh_git_status();
+        }
     }
 
     fn jump_git_status_section(&mut self, forward: bool) {
@@ -2719,13 +2839,52 @@ impl App {
             self.status = "Cannot merge the current branch into itself".to_string();
             return;
         }
-        match git_merge_branch_repo(&repo_root, &name) {
-            Ok(summary) => {
-                self.refresh_git_status();
-                self.status = summary;
-            }
-            Err(err) => self.status = format!("Merge failed: {err}"),
+        let worker_root = repo_root.clone();
+        self.launch_git_operation(repo_root, "Merging branch", move || {
+            git_merge_branch_repo(&worker_root, &name).map_err(|err| format!("Merge failed: {err}"))
+        });
+    }
+
+    fn launch_git_operation<F>(&mut self, repo_root: PathBuf, loading: &str, operation: F)
+    where
+        F: FnOnce() -> std::result::Result<String, String> + Send + 'static,
+    {
+        self.git_operation_generation = self.git_operation_generation.wrapping_add(1);
+        let generation = self.git_operation_generation;
+        self.status = format!("{loading}…");
+        #[cfg(test)]
+        {
+            let result = operation();
+            self.apply_git_operation_result(generation, repo_root, result);
         }
+        #[cfg(not(test))]
+        {
+            let tx = self.app_event_tx.clone();
+            std::thread::spawn(move || {
+                let result = operation();
+                let _ = tx.send(AppEvent::GitOperationReady {
+                    generation,
+                    repo_root,
+                    result,
+                });
+            });
+        }
+    }
+
+    fn apply_git_operation_result(
+        &mut self,
+        generation: u64,
+        repo_root: PathBuf,
+        result: std::result::Result<String, String>,
+    ) -> bool {
+        if generation != self.git_operation_generation {
+            return false;
+        }
+        match result {
+            Ok(status) => self.start_git_status_refresh_with_status(repo_root, false, Some(status)),
+            Err(err) => self.status = err,
+        }
+        true
     }
 
     fn push_current_branch_from_git_status(&mut self) {
@@ -2745,13 +2904,45 @@ impl App {
     }
 
     fn start_git_remote_operation(&mut self, repo_root: PathBuf, operation: GitRemoteOperation) {
-        match git_has_http_remote(&repo_root) {
+        self.git_remote_generation = self.git_remote_generation.wrapping_add(1);
+        let generation = self.git_remote_generation;
+        self.status = format!("Preparing {}…", operation.label());
+        #[cfg(test)]
+        {
+            let result = git_has_http_remote(&repo_root).map_err(|err| err.to_string());
+            self.apply_git_remote_probe_result(generation, repo_root, operation, result);
+        }
+        #[cfg(not(test))]
+        {
+            let tx = self.app_event_tx.clone();
+            std::thread::spawn(move || {
+                let result = git_has_http_remote(&repo_root).map_err(|err| err.to_string());
+                let _ = tx.send(AppEvent::GitRemoteProbeReady {
+                    generation,
+                    repo_root,
+                    operation,
+                    result,
+                });
+            });
+        }
+    }
+
+    fn apply_git_remote_probe_result(
+        &mut self,
+        generation: u64,
+        repo_root: PathBuf,
+        operation: GitRemoteOperation,
+        result: std::result::Result<bool, String>,
+    ) -> bool {
+        if generation != self.git_remote_generation {
+            return false;
+        }
+        match result {
             Ok(true) => self.open_git_http_username_prompt(repo_root, operation),
             Ok(false) => self.launch_git_remote_operation(repo_root, operation, None),
-            Err(err) => {
-                self.status = format!("{} setup failed: {err}", operation.label());
-            }
+            Err(err) => self.status = format!("{} setup failed: {err}", operation.label()),
         }
+        true
     }
 
     fn open_git_http_username_prompt(&mut self, repo_root: PathBuf, operation: GitRemoteOperation) {
@@ -2811,13 +3002,15 @@ impl App {
         operation: GitRemoteOperation,
         credentials: Option<(String, String)>,
     ) {
+        self.git_remote_generation = self.git_remote_generation.wrapping_add(1);
+        let generation = self.git_remote_generation;
         self.status = format!("{} in progress…", operation.label());
         #[cfg(test)]
         let result = run_git_remote_operation(&repo_root, operation, credentials)
             .map_err(|err| err.to_string());
         #[cfg(test)]
         {
-            self.apply_git_remote_result(operation, result);
+            self.apply_git_remote_result(generation, operation, result);
             return;
         }
         #[cfg(not(test))]
@@ -2826,16 +3019,24 @@ impl App {
             std::thread::spawn(move || {
                 let result = run_git_remote_operation(&repo_root, operation, credentials)
                     .map_err(|err| err.to_string());
-                let _ = tx.send(AppEvent::GitRemoteReady { operation, result });
+                let _ = tx.send(AppEvent::GitRemoteReady {
+                    generation,
+                    operation,
+                    result,
+                });
             });
         }
     }
 
     fn apply_git_remote_result(
         &mut self,
+        generation: u64,
         operation: GitRemoteOperation,
         result: std::result::Result<String, String>,
     ) {
+        if generation != self.git_remote_generation {
+            return;
+        }
         match result {
             Ok(summary) => {
                 self.refresh_git_status();
@@ -2948,10 +3149,31 @@ impl App {
             let repo_root = self
                 .current_git_status_repo_root()
                 .expect("git status repository");
-            let rows = self::git_status::deferred_section_rows(&repo_root, &title)
-                .unwrap_or_else(|err| vec![crate::editor::GitStatusRow::Error(err.to_string())]);
-            if let MajorMode::GitStatus(state) = &mut self.editor.current_mut().major_mode {
-                self::git_status::replace_section_rows(&mut state.rows, &title, rows);
+            let buffer_id = self.editor.current().id;
+            self.git_section_generation = self.git_section_generation.wrapping_add(1);
+            let generation = self.git_section_generation;
+            self.status = format!("Loading {title}…");
+            #[cfg(test)]
+            {
+                let result = self::git_status::deferred_section_rows(&repo_root, &title)
+                    .map_err(|err| err.to_string());
+                self.apply_git_section_result(generation, buffer_id, title, result);
+                return;
+            }
+            #[cfg(not(test))]
+            {
+                let tx = self.app_event_tx.clone();
+                std::thread::spawn(move || {
+                    let result = self::git_status::deferred_section_rows(&repo_root, &title)
+                        .map_err(|err| err.to_string());
+                    let _ = tx.send(AppEvent::GitSectionReady {
+                        generation,
+                        buffer_id,
+                        title,
+                        result,
+                    });
+                });
+                return;
             }
         }
         let (text, collapsed) = {
@@ -2992,10 +3214,83 @@ impl App {
             self.status = "No git status item at cursor".to_string();
             return;
         };
-        match git_diff_for_target(&repo_root, &target) {
+        self.git_preview_generation = self.git_preview_generation.wrapping_add(1);
+        let generation = self.git_preview_generation;
+        let origin_buffer_id = self.editor.current().id;
+        self.status = "Loading diff preview…".to_string();
+        #[cfg(test)]
+        {
+            let result = git_diff_for_target(&repo_root, &target).map_err(|err| err.to_string());
+            self.apply_git_preview_result(generation, origin_buffer_id, repo_root, target, result);
+            return;
+        }
+        #[cfg(not(test))]
+        {
+            let tx = self.app_event_tx.clone();
+            std::thread::spawn(move || {
+                let result =
+                    git_diff_for_target(&repo_root, &target).map_err(|err| err.to_string());
+                let _ = tx.send(AppEvent::GitPreviewReady {
+                    generation,
+                    origin_buffer_id,
+                    repo_root,
+                    target,
+                    result,
+                });
+            });
+        }
+    }
+
+    fn apply_git_preview_result(
+        &mut self,
+        generation: u64,
+        origin_buffer_id: usize,
+        repo_root: PathBuf,
+        target: GitTarget,
+        result: std::result::Result<(String, String), String>,
+    ) -> bool {
+        if generation != self.git_preview_generation || self.editor.current().id != origin_buffer_id
+        {
+            return false;
+        }
+        match result {
             Ok((name, text)) => self.open_git_diff_buffer(repo_root, target, name, text),
             Err(err) => self.status = format!("Diff preview failed: {err}"),
         }
+        true
+    }
+
+    fn apply_git_section_result(
+        &mut self,
+        generation: u64,
+        buffer_id: usize,
+        title: String,
+        result: std::result::Result<Vec<crate::editor::GitStatusRow>, String>,
+    ) -> bool {
+        if generation != self.git_section_generation || self.editor.current().id != buffer_id {
+            return false;
+        }
+        let current_line = self.editor.current().line_col().0;
+        let failed = result.as_ref().err().cloned();
+        let rows = result.unwrap_or_else(|err| vec![crate::editor::GitStatusRow::Error(err)]);
+        let MajorMode::GitStatus(state) = &mut self.editor.current_mut().major_mode else {
+            return false;
+        };
+        self::git_status::replace_section_rows(&mut state.rows, &title, rows);
+        state.collapsed_sections.remove(&title);
+        state.visible_row_indices =
+            self::git_status::visible_row_indices(&state.rows, &state.collapsed_sections);
+        let text = render_git_status_rows(&state.rows, &state.collapsed_sections);
+        self.editor.current_mut().replace_text(&text, false);
+        let last = self.editor.current().line_count().saturating_sub(1);
+        self.editor
+            .current_mut()
+            .set_cursor_line_col(current_line.min(last), 0);
+        self.ensure_cursor_visible();
+        self.status = failed
+            .map(|err| format!("Failed to load {title}: {err}"))
+            .unwrap_or_else(|| format!("Expanded {title}"));
+        true
     }
 
     fn open_git_diff_buffer(
@@ -3059,46 +3354,45 @@ impl App {
         self.status = format!("Moved to diff hunk {}", target + 1);
     }
 
-    fn refresh_git_diff_current_item(&mut self) {
-        let Some(state) = self.current_git_diff_state() else {
-            self.status = "Not in a git diff buffer".to_string();
-            return;
-        };
-        let current_line = self.editor.current().line_col().0;
-        match git_diff_for_target(&state.repo_root, &state.source_target) {
-            Ok((name, text)) => {
-                let target_line = state
-                    .hunk_lines
-                    .iter()
-                    .copied()
-                    .take_while(|line| *line <= current_line)
-                    .last()
-                    .unwrap_or(0);
-                self.editor.current_mut().name = name.clone();
-                if let MajorMode::GitDiff(diff_state) = &mut self.editor.current_mut().major_mode {
-                    diff_state.hunk_lines = self::find_git_diff_hunk_lines(&text);
-                }
-                self.editor.current_mut().replace_text(&text, false);
-                let last_line = self.editor.current().line_count().saturating_sub(1);
-                self.editor
-                    .current_mut()
-                    .set_cursor_line_col(target_line.min(last_line), 0);
-                self.ensure_cursor_visible();
-                self.status = format!("Refreshed {name}");
-            }
-            Err(err) => self.status = format!("Diff refresh failed: {err}"),
-        }
-    }
-
     fn stage_git_diff_current_hunk(&mut self) {
         let Some(state) = self.current_git_diff_state() else {
             self.status = "Not in a git diff buffer".to_string();
             return;
         };
         let line = self.editor.current().line_col().0;
-        match git_stage_hunk(&state.repo_root, &state.source_target, line) {
-            Ok(()) => self.on_git_diff_changed("Staged current hunk".to_string()),
-            Err(err) => self.status = format!("Stage hunk failed: {err}"),
+        self.launch_git_hunk_operation(state, line, GitHunkOperation::Stage);
+    }
+
+    fn refresh_git_diff_current_item(&mut self) {
+        let Some(state) = self.current_git_diff_state() else {
+            self.status = "Not in a git diff buffer".to_string();
+            return;
+        };
+        self.git_hunk_generation = self.git_hunk_generation.wrapping_add(1);
+        let generation = self.git_hunk_generation;
+        let buffer_id = self.editor.current().id;
+        self.status = "Refreshing diff…".to_string();
+        let run = move || {
+            git_diff_for_target(&state.repo_root, &state.source_target)
+                .map_err(|err| err.to_string())
+        };
+        #[cfg(test)]
+        {
+            let result = run();
+            self.apply_git_hunk_result(generation, buffer_id, "Refreshed diff".to_string(), result);
+        }
+        #[cfg(not(test))]
+        {
+            let tx = self.app_event_tx.clone();
+            std::thread::spawn(move || {
+                let result = run();
+                let _ = tx.send(AppEvent::GitHunkReady {
+                    generation,
+                    buffer_id,
+                    success_status: "Refreshed diff".to_string(),
+                    result,
+                });
+            });
         }
     }
 
@@ -3108,10 +3402,88 @@ impl App {
             return;
         };
         let line = self.editor.current().line_col().0;
-        match git_unstage_hunk(&state.repo_root, &state.source_target, line) {
-            Ok(()) => self.on_git_diff_changed("Unstaged current hunk".to_string()),
-            Err(err) => self.status = format!("Unstage hunk failed: {err}"),
+        self.launch_git_hunk_operation(state, line, GitHunkOperation::Unstage);
+    }
+
+    fn launch_git_hunk_operation(
+        &mut self,
+        state: crate::editor::GitDiffState,
+        line: usize,
+        operation: GitHunkOperation,
+    ) {
+        self.git_hunk_generation = self.git_hunk_generation.wrapping_add(1);
+        let generation = self.git_hunk_generation;
+        let buffer_id = self.editor.current().id;
+        let success_status = match operation {
+            GitHunkOperation::Stage => "Staged current hunk",
+            GitHunkOperation::Unstage => "Unstaged current hunk",
+            GitHunkOperation::Discard => "Discarded current hunk",
         }
+        .to_string();
+        self.status = format!("{}…", success_status.replace("ed current", "ing current"));
+        let run = move || -> std::result::Result<(String, String), String> {
+            let mutation = match operation {
+                GitHunkOperation::Stage => {
+                    git_stage_hunk(&state.repo_root, &state.source_target, line)
+                }
+                GitHunkOperation::Unstage => {
+                    git_unstage_hunk(&state.repo_root, &state.source_target, line)
+                }
+                GitHunkOperation::Discard => {
+                    git_discard_hunk(&state.repo_root, &state.source_target, line)
+                }
+            };
+            mutation.map_err(|err| err.to_string())?;
+            git_diff_for_target(&state.repo_root, &state.source_target)
+                .map_err(|err| err.to_string())
+        };
+        #[cfg(test)]
+        {
+            let result = run();
+            self.apply_git_hunk_result(generation, buffer_id, success_status, result);
+        }
+        #[cfg(not(test))]
+        {
+            let tx = self.app_event_tx.clone();
+            std::thread::spawn(move || {
+                let result = run();
+                let _ = tx.send(AppEvent::GitHunkReady {
+                    generation,
+                    buffer_id,
+                    success_status,
+                    result,
+                });
+            });
+        }
+    }
+
+    fn apply_git_hunk_result(
+        &mut self,
+        generation: u64,
+        buffer_id: usize,
+        success_status: String,
+        result: std::result::Result<(String, String), String>,
+    ) -> bool {
+        if generation != self.git_hunk_generation || self.editor.current().id != buffer_id {
+            return false;
+        }
+        match result {
+            Ok((name, text)) => {
+                self.editor.current_mut().name = name;
+                if let MajorMode::GitDiff(state) = &mut self.editor.current_mut().major_mode {
+                    state.hunk_lines = self::find_git_diff_hunk_lines(&text);
+                }
+                self.editor.current_mut().replace_text(&text, false);
+                self.start_git_status_refresh_with_status(
+                    self.current_git_diff_state().expect("diff state").repo_root,
+                    false,
+                    Some(success_status.clone()),
+                );
+                self.status = success_status;
+            }
+            Err(err) => self.status = format!("Git hunk operation failed: {err}"),
+        }
+        true
     }
 
     fn discard_git_diff_current_hunk(&mut self) {
@@ -3132,21 +3504,6 @@ impl App {
                 line: self.editor.current().line_col().0,
             },
         );
-    }
-
-    fn on_git_diff_changed(&mut self, success_status: String) {
-        let repo_root = self.current_git_diff_state().map(|state| state.repo_root);
-        self.refresh_git_diff_current_item();
-        if let Some(repo_root) = repo_root {
-            self.start_git_status_refresh_with_status(
-                repo_root,
-                false,
-                Some(success_status.clone()),
-            );
-        }
-        if !self.status.starts_with("Diff refresh failed:") {
-            self.status = success_status;
-        }
     }
 
     fn close_git_diff_buffer(&mut self) {
@@ -3447,83 +3804,69 @@ impl App {
                 Err(err) => self.status = format!("Discard failed: {err}"),
             },
             GitDestructiveAction::DiscardHunk { target, line } => {
-                match git_discard_hunk(&repo_root, &target, line) {
-                    Ok(()) => {
-                        self.refresh_git_diff_current_item();
-                        self.start_git_status_refresh_with_status(
-                            repo_root,
-                            false,
-                            Some("Discarded current hunk".to_string()),
-                        );
-                        if !self.status.starts_with("Diff refresh failed:") {
-                            self.status = "Discarded current hunk".to_string();
-                        }
-                    }
-                    Err(err) => self.status = format!("Discard hunk failed: {err}"),
-                }
+                let Some(mut state) = self.current_git_diff_state() else {
+                    self.status = "Diff buffer was closed".to_string();
+                    return;
+                };
+                state.repo_root = repo_root;
+                state.source_target = target;
+                self.launch_git_hunk_operation(state, line, GitHunkOperation::Discard);
             }
             GitDestructiveAction::DeleteBranch(name) => {
-                match git_delete_branch_repo(&repo_root, &name) {
-                    Ok(()) => {
-                        self.refresh_git_status();
-                        self.status = format!("Deleted branch {name}");
-                    }
-                    Err(err) => self.status = format!("Delete branch failed: {err}"),
-                }
+                let worker_root = repo_root.clone();
+                self.launch_git_operation(repo_root, "Deleting branch", move || {
+                    git_delete_branch_repo(&worker_root, &name)
+                        .map(|()| format!("Deleted branch {name}"))
+                        .map_err(|err| format!("Delete branch failed: {err}"))
+                });
             }
             GitDestructiveAction::CheckoutBranch(name) => {
-                match git_checkout_branch_repo(&repo_root, &name) {
-                    Ok(()) => {
-                        self.refresh_git_status();
-                        self.status = format!("Checked out {name}");
-                    }
-                    Err(err) => self.status = format!("Checkout failed: {err}"),
-                }
+                let worker_root = repo_root.clone();
+                self.launch_git_operation(repo_root, "Checking out branch", move || {
+                    git_checkout_branch_repo(&worker_root, &name)
+                        .map(|()| format!("Checked out {name}"))
+                        .map_err(|err| format!("Checkout failed: {err}"))
+                });
             }
             GitDestructiveAction::CheckoutPrevious => {
-                match git_checkout_previous_branch_repo(&repo_root) {
-                    Ok(name) => {
-                        self.refresh_git_status();
-                        self.status = format!("Checked out previous branch {name}");
-                    }
-                    Err(err) => self.status = format!("Checkout previous branch failed: {err}"),
-                }
+                let worker_root = repo_root.clone();
+                self.launch_git_operation(repo_root, "Checking out previous branch", move || {
+                    git_checkout_previous_branch_repo(&worker_root)
+                        .map(|name| format!("Checked out previous branch {name}"))
+                        .map_err(|err| format!("Checkout previous branch failed: {err}"))
+                });
             }
             GitDestructiveAction::CreateBranchAndCheckout(name) => {
-                match git_create_branch_and_checkout_repo(&repo_root, &name) {
-                    Ok(()) => {
-                        self.start_git_status_refresh(repo_root, false);
-                        self.status = format!("Created and checked out {name}");
-                    }
-                    Err(err) => self.status = format!("Branch create failed: {err}"),
-                }
+                let worker_root = repo_root.clone();
+                self.launch_git_operation(repo_root, "Creating branch", move || {
+                    git_create_branch_and_checkout_repo(&worker_root, &name)
+                        .map(|()| format!("Created and checked out {name}"))
+                        .map_err(|err| format!("Branch create failed: {err}"))
+                });
             }
             GitDestructiveAction::StashPush { message } => {
-                match self::git_status::stash_push_repo(&repo_root, Some(&message)) {
-                    Ok(stash_id) => {
-                        self.start_git_status_refresh(repo_root, false);
-                        self.status = format!("Saved stash {stash_id}");
-                    }
-                    Err(err) => self.status = format!("Stash failed: {err}"),
-                }
+                let worker_root = repo_root.clone();
+                self.launch_git_operation(repo_root, "Saving stash", move || {
+                    self::git_status::stash_push_repo(&worker_root, Some(&message))
+                        .map(|id| format!("Saved stash {id}"))
+                        .map_err(|err| format!("Stash failed: {err}"))
+                });
             }
             GitDestructiveAction::ApplyStash(index) => {
-                match self::git_status::apply_stash(&repo_root, index) {
-                    Ok(()) => {
-                        self.refresh_git_status();
-                        self.status = format!("Applied stash@{{{index}}}");
-                    }
-                    Err(err) => self.status = format!("Apply stash failed: {err}"),
-                }
+                let worker_root = repo_root.clone();
+                self.launch_git_operation(repo_root, "Applying stash", move || {
+                    self::git_status::apply_stash(&worker_root, index)
+                        .map(|()| format!("Applied stash@{{{index}}}"))
+                        .map_err(|err| format!("Apply stash failed: {err}"))
+                });
             }
             GitDestructiveAction::PopStash(index) => {
-                match self::git_status::pop_stash(&repo_root, index) {
-                    Ok(()) => {
-                        self.refresh_git_status();
-                        self.status = format!("Popped stash@{{{index}}}");
-                    }
-                    Err(err) => self.status = format!("Pop stash failed: {err}"),
-                }
+                let worker_root = repo_root.clone();
+                self.launch_git_operation(repo_root, "Popping stash", move || {
+                    self::git_status::pop_stash(&worker_root, index)
+                        .map(|()| format!("Popped stash@{{{index}}}"))
+                        .map_err(|err| format!("Pop stash failed: {err}"))
+                });
             }
             GitDestructiveAction::Amend { message } => {
                 match self::git_status::amend_head_commit_repo(&repo_root, &message) {
@@ -3537,20 +3880,45 @@ impl App {
         }
     }
 
-    fn git_branch_checkout_candidates(&self, repo_root: &Path) -> Vec<Candidate> {
-        self::git_status::list_local_branch_candidates(repo_root)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|branch| !branch.current)
-            .map(|branch| Candidate {
-                label: branch.name.clone(),
-                annotation: "local branch".to_string(),
-                action: CandidateAction::GitBranchCheckout {
-                    repo_root: repo_root.to_path_buf(),
-                    name: branch.name,
-                },
-            })
-            .collect()
+    fn apply_git_branches_result(
+        &mut self,
+        generation: u64,
+        repo_root: PathBuf,
+        result: std::result::Result<Vec<git_status::BranchEntry>, String>,
+    ) -> bool {
+        if generation != self.git_branches_generation
+            || !matches!(
+                self.focus,
+                Focus::Minibuffer(MinibufferMode::GitBranchCheckout)
+            )
+            || self.current_git_status_repo_root().as_ref() != Some(&repo_root)
+        {
+            return false;
+        }
+        match result {
+            Ok(branches) => {
+                self.git_branch_candidates_cache = branches
+                    .into_iter()
+                    .filter(|branch| !branch.current)
+                    .map(|branch| Candidate {
+                        label: branch.name.clone(),
+                        annotation: "local branch".to_string(),
+                        action: CandidateAction::GitBranchCheckout {
+                            repo_root: repo_root.clone(),
+                            name: branch.name,
+                        },
+                    })
+                    .collect();
+                self.refresh_minibuffer_state(MinibufferMode::GitBranchCheckout);
+                self.status = "Select a branch to checkout".to_string();
+            }
+            Err(err) => self.status = format!("Branch list failed: {err}"),
+        }
+        true
+    }
+
+    fn git_branch_checkout_candidates(&self, _repo_root: &Path) -> Vec<Candidate> {
+        self.git_branch_candidates_cache.iter().cloned().collect()
     }
 
     fn poll_terminal_sessions(&mut self) -> bool {

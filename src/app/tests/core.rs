@@ -3527,6 +3527,55 @@ fn git_status_refresh_requests_coalesce_to_latest_while_worker_is_busy() {
 }
 
 #[test]
+fn git_preview_rejects_stale_worker_results() {
+    let mut app = App::new().expect("app");
+    app.git_preview_generation = 2;
+    app.status = "newer request".to_string();
+
+    assert!(!app.apply_git_preview_result(
+        1,
+        app.editor.current().id,
+        PathBuf::from("/stale"),
+        crate::editor::GitTarget::Commit {
+            id: "deadbee".to_string(),
+            object_id: "deadbeef".to_string(),
+        },
+        Err("stale failure".to_string()),
+    ));
+    assert_eq!(app.status, "newer request");
+}
+
+#[test]
+fn git_section_rejects_stale_worker_results() {
+    let mut app = App::new().expect("app");
+    app.git_section_generation = 4;
+    let buffer_id = app.editor.current().id;
+
+    assert!(!app.apply_git_section_result(
+        3,
+        buffer_id,
+        "Branches".to_string(),
+        Ok(vec![crate::editor::GitStatusRow::Error(
+            "stale".to_string(),
+        )]),
+    ));
+}
+
+#[test]
+fn git_operation_rejects_stale_worker_results() {
+    let mut app = App::new().expect("app");
+    app.git_operation_generation = 8;
+    app.status = "newer operation".to_string();
+
+    assert!(!app.apply_git_operation_result(
+        7,
+        PathBuf::from("/stale"),
+        Err("stale failure".to_string()),
+    ));
+    assert_eq!(app.status, "newer operation");
+}
+
+#[test]
 fn terminal_budget_is_global_and_fair_per_poll() {
     let allowances = fair_terminal_allowances(&[usize::MAX; 5], 64 * 1024, 16 * 1024);
     assert_eq!(

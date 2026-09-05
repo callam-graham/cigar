@@ -232,8 +232,9 @@ Syntax highlighting engine.
   slow worker can never overwrite newer state.
 - Under `#[cfg(test)]` these flows run inline instead of spawning a thread, so tests stay
   deterministic without needing to pump the event channel.
-- Current background flows: git status refresh, `consult-ripgrep` project search, and
-  git gutter marker computation.
+- Current background flows: git status refresh, Git previews and diff refreshes,
+  deferred Git section and branch-candidate loading, Git hunk/branch/stash/remote
+  operations, `consult-ripgrep` project search, and git gutter marker computation.
 
 ## Project Search Invariants
 - `consult-ripgrep` never scans the filesystem on the UI thread. `ripgrep_candidates`
