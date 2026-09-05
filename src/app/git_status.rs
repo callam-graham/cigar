@@ -52,21 +52,30 @@ const DEFERRED_SECTIONS: [&str; 5] = [
 ];
 
 pub(crate) fn status_snapshot(path: &Path) -> Result<GitStatusSnapshot> {
+    status_snapshot_with_sections(path, &HashSet::new())
+}
+
+pub(crate) fn status_snapshot_with_sections(
+    path: &Path,
+    expanded_sections: &HashSet<String>,
+) -> Result<GitStatusSnapshot> {
     let repo = gix::discover(path)?;
     let repo_root = repo
         .workdir()
         .map(Path::to_path_buf)
         .ok_or_else(|| anyhow!("Bare repositories are not supported"))?;
-    let branch = super::helpers::detect_git_branch(&repo_root);
+    let head_display = match (repo.head_name()?, repo.head_id().ok()) {
+        (Some(name), Some(_)) => name.shorten().to_string(),
+        (Some(name), None) => format!("(unborn: {})", name.shorten()),
+        (None, Some(id)) => format!("(detached at {})", id.shorten_or_id()),
+        (None, None) => "(unborn HEAD)".to_string(),
+    };
     let (staged, unstaged, untracked) = worktree_status_rows(&repo)?;
     let tracking = current_branch_tracking_summary(&repo);
 
     let mut rows = vec![
         GitStatusRow::Header(format!("Repository: {}", repo_root.display())),
-        GitStatusRow::Header(format!(
-            "Branch: {}",
-            branch.as_deref().unwrap_or("(detached)")
-        )),
+        GitStatusRow::Header(format!("Branch: {head_display}")),
     ];
     match tracking {
         Ok(Some(tracking)) => rows.push(GitStatusRow::Header(format!(
@@ -74,15 +83,19 @@ pub(crate) fn status_snapshot(path: &Path) -> Result<GitStatusSnapshot> {
             tracking.display
         ))),
         Ok(None) => {}
-        Err(err) => rows.push(GitStatusRow::Message(format!(
-            "Upstream unavailable: {err}"
-        ))),
+        Err(err) => rows.push(GitStatusRow::Error(format!("Upstream unavailable: {err}"))),
     }
     append_section(&mut rows, "Staged", staged);
     append_section(&mut rows, "Unstaged", unstaged);
     append_section(&mut rows, "Untracked", untracked);
     for title in DEFERRED_SECTIONS {
-        append_deferred_section(&mut rows, title);
+        if expanded_sections.contains(title) {
+            let section_rows = deferred_section_rows(&repo_root, title)
+                .unwrap_or_else(|err| vec![GitStatusRow::Error(err.to_string())]);
+            append_section(&mut rows, title, section_rows);
+        } else {
+            append_deferred_section(&mut rows, title);
+        }
     }
 
     Ok(GitStatusSnapshot {
@@ -219,7 +232,7 @@ fn append_rows_or_error<T>(
 ) {
     match result {
         Ok(entries) => rows.extend(entries.into_iter().map(map)),
-        Err(err) => rows.push(GitStatusRow::Message(format!("Error: {err}"))),
+        Err(err) => rows.push(GitStatusRow::Error(err.to_string())),
     }
 }
 
@@ -279,6 +292,7 @@ pub(crate) fn render_rows(rows: &[GitStatusRow], collapsed_sections: &HashSet<St
                 format!("  {marker} {name}")
             }
             GitStatusRow::Message(text) => format!("  {text}"),
+            GitStatusRow::Error(text) => format!("  Error: {text}"),
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -302,11 +316,10 @@ pub(crate) fn open_status_buffer(app: &mut App, snapshot: GitStatusSnapshot, act
                 .and_then(target_for_row),
             _ => None,
         };
-        let mut collapsed_sections = match &buffer.major_mode {
+        let collapsed_sections = match &buffer.major_mode {
             MajorMode::GitStatus(state) => state.collapsed_sections.clone(),
             _ => HashSet::new(),
         };
-        collapsed_sections.extend(deferred_placeholder_titles(&snapshot.rows));
         let text = render_rows(&snapshot.rows, &collapsed_sections);
         let initial_line = selected_target
             .as_ref()
@@ -439,7 +452,7 @@ pub(crate) fn target_for_row(row: &GitStatusRow) -> Option<GitTarget> {
             name: name.clone(),
             current: *current,
         }),
-        GitStatusRow::Header(_) | GitStatusRow::Message(_) => None,
+        GitStatusRow::Header(_) | GitStatusRow::Message(_) | GitStatusRow::Error(_) => None,
     }
 }
 
@@ -598,16 +611,15 @@ pub(crate) fn amend_head_commit_repo(
     Ok(commit_id)
 }
 
-pub(crate) fn head_commit_summary(repo_root: &Path) -> Result<String> {
+pub(crate) fn head_commit_message(repo_root: &Path) -> Result<String> {
     let repo = gix::discover(repo_root)?;
     let head_commit = repo
         .head_commit()
         .map_err(|_| anyhow!("No HEAD commit available"))?;
     Ok(head_commit
-        .message()?
-        .summary()
+        .message_raw()?
         .to_str_lossy()
-        .trim()
+        .trim_end()
         .to_string())
 }
 
@@ -1688,15 +1700,6 @@ fn ensure_repo_clean_for_stash_apply(repo_root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn ensure_repo_clean_for_checkout(repo_root: &Path) -> Result<()> {
-    if repo_has_changes(repo_root)? {
-        return Err(anyhow!(
-            "Branch checkout requires a clean worktree and index"
-        ));
-    }
-    Ok(())
-}
-
 fn repo_has_changes(repo_root: &Path) -> Result<bool> {
     let repo = gix::discover(repo_root)?;
     let mut iter = repo
@@ -2181,37 +2184,20 @@ fn drop_top_stash(repo: &gix::Repository, entry: &StashEntry) -> Result<()> {
 
 fn checkout_branch_ref(
     repo: &gix::Repository,
-    branch_ref: &FullName,
+    _branch_ref: &FullName,
     branch_name: &str,
 ) -> Result<()> {
     let repo_root = repo
         .workdir()
         .ok_or_else(|| anyhow!("Repository has no worktree"))?;
-    ensure_repo_clean_for_checkout(repo_root)?;
-    let current_tree_id = repo.head_tree_id().ok().map(|id| id.detach());
-    let target_commit_id = repo.find_reference(branch_ref.as_ref())?.id().detach();
-    let target_tree_id = repo.find_commit(target_commit_id)?.tree_id()?.detach();
-    reset_index_to_tree(repo, target_tree_id)?;
-    let paths = match current_tree_id {
-        Some(current_tree_id) => {
-            union_tree_paths_from_trees(repo, current_tree_id, target_tree_id)?
-        }
-        None => tree_paths(repo, target_tree_id)?,
-    };
-    restore_paths_to_tree(repo, target_tree_id, &paths)?;
-    repo.edit_reference(RefEdit {
-        change: Change::Update {
-            log: LogChange {
-                mode: RefLog::AndReference,
-                force_create_reflog: false,
-                message: format!("checkout: moving to {branch_name}").into(),
-            },
-            expected: PreviousValue::Any,
-            new: Target::Symbolic(branch_ref.clone()),
-        },
-        name: "HEAD".try_into()?,
-        deref: false,
-    })?;
+    // Let Git perform its normal two-tree checkout. It preserves unrelated staged and
+    // unstaged edits, and rejects only paths whose contents would actually be lost
+    // (including an untracked path that the destination branch would overwrite).
+    run_git_cli(
+        repo_root,
+        &["checkout", "--quiet", branch_name],
+        format!("Checked out {branch_name}"),
+    )?;
     Ok(())
 }
 
@@ -2416,9 +2402,7 @@ mod tests {
         );
         assert_eq!(
             rows,
-            vec![GitStatusRow::Message(
-                "Error: reflog unreadable".to_string()
-            )]
+            vec![GitStatusRow::Error("reflog unreadable".to_string())]
         );
         assert!(render_rows(&rows, &HashSet::new()).contains("Error: reflog unreadable"));
     }

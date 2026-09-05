@@ -59,8 +59,9 @@ use self::git_status::{
     push_current_branch_repo as git_push_current_branch_repo,
     push_current_branch_with_http_auth as git_push_current_branch_with_http_auth,
     render_rows as render_git_status_rows, stage_hunk as git_stage_hunk,
-    stage_path as git_stage_path, status_snapshot, target_for_row as git_target_for_row,
-    unstage_hunk as git_unstage_hunk, unstage_path as git_unstage_path,
+    stage_path as git_stage_path, status_snapshot_with_sections,
+    target_for_row as git_target_for_row, unstage_hunk as git_unstage_hunk,
+    unstage_path as git_unstage_path,
 };
 use self::helpers::{
     char_col_to_utf16_col, detect_git_branch, generate_hints, language_id_for_path,
@@ -185,6 +186,7 @@ struct GitStatusRefreshRequest {
     origin_buffer_id: usize,
     origin_focus: Focus,
     success_status: Option<String>,
+    expanded_sections: HashSet<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2276,11 +2278,33 @@ impl App {
         success_status: Option<String>,
     ) {
         let request = GitStatusRefreshRequest {
-            path,
+            path: path.clone(),
             opening,
             origin_buffer_id: self.editor.current().id,
             origin_focus: self.focus,
             success_status,
+            expanded_sections: self
+                .editor
+                .buffers
+                .iter()
+                .find_map(|buffer| match &buffer.major_mode {
+                    MajorMode::GitStatus(state) if state.repo_root == path => Some(
+                        state
+                            .rows
+                            .iter()
+                            .filter_map(|row| match row {
+                                crate::editor::GitStatusRow::Section { title, .. }
+                                    if !state.collapsed_sections.contains(title) =>
+                                {
+                                    Some(title.clone())
+                                }
+                                _ => None,
+                            })
+                            .collect(),
+                    ),
+                    _ => None,
+                })
+                .unwrap_or_default(),
         };
         if self.git_status_loading {
             self.queued_git_status_request = Some(request);
@@ -2299,10 +2323,12 @@ impl App {
             format!("Refreshing git status for {}…", request.path.display())
         };
         let path = request.path.clone();
+        let expanded_sections = request.expanded_sections.clone();
         self.git_status_request = Some(request);
         #[cfg(test)]
         {
-            let result = status_snapshot(&path).map_err(|err| err.to_string());
+            let result = status_snapshot_with_sections(&path, &expanded_sections)
+                .map_err(|err| err.to_string());
             self.apply_git_status_result(generation, result);
             return;
         }
@@ -2310,7 +2336,8 @@ impl App {
         {
             let tx = self.app_event_tx.clone();
             std::thread::spawn(move || {
-                let result = status_snapshot(&path).map_err(|err| err.to_string());
+                let result = status_snapshot_with_sections(&path, &expanded_sections)
+                    .map_err(|err| err.to_string());
                 let _ = tx.send(AppEvent::GitStatusReady { generation, result });
             });
         }
@@ -2544,9 +2571,7 @@ impl App {
                 for title in deferred {
                     let rows = self::git_status::deferred_section_rows(&repo_root, &title)
                         .unwrap_or_else(|err| {
-                            vec![crate::editor::GitStatusRow::Message(format!(
-                                "Error: {err}"
-                            ))]
+                            vec![crate::editor::GitStatusRow::Error(err.to_string())]
                         });
                     self::git_status::replace_section_rows(&mut state.rows, &title, rows);
                 }
@@ -2903,12 +2928,8 @@ impl App {
             let repo_root = self
                 .current_git_status_repo_root()
                 .expect("git status repository");
-            let rows =
-                self::git_status::deferred_section_rows(&repo_root, &title).unwrap_or_else(|err| {
-                    vec![crate::editor::GitStatusRow::Message(format!(
-                        "Error: {err}"
-                    ))]
-                });
+            let rows = self::git_status::deferred_section_rows(&repo_root, &title)
+                .unwrap_or_else(|err| vec![crate::editor::GitStatusRow::Error(err.to_string())]);
             if let MajorMode::GitStatus(state) = &mut self.editor.current_mut().major_mode {
                 self::git_status::replace_section_rows(&mut state.rows, &title, rows);
             }
@@ -3245,8 +3266,8 @@ impl App {
             self.status = "Select the latest commit to amend".to_string();
             return;
         };
-        match self::git_status::head_commit_summary(&repo_root) {
-            Ok(summary) => {
+        match self::git_status::head_commit_message(&repo_root) {
+            Ok(message) => {
                 let latest = match self::git_status::head_commit_short_id(&repo_root) {
                     Ok(latest) => latest,
                     Err(err) => {
@@ -3258,7 +3279,7 @@ impl App {
                     self.status = "Only the latest commit can be amended".to_string();
                     return;
                 }
-                self.open_git_commit_prompt(repo_root, true, summary);
+                self.open_git_commit_prompt(repo_root, true, message);
             }
             Err(err) => self.status = format!("Amend unavailable: {err}"),
         }

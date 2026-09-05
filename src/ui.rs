@@ -987,6 +987,14 @@ fn git_status_text(
                         .patch(row_style),
                 ))
                 .style(row_style),
+                GitStatusRow::Error(text) => Line::from(Span::styled(
+                    format!("Error: {text}"),
+                    Style::default()
+                        .fg(app.theme.syntax.constant)
+                        .add_modifier(Modifier::BOLD)
+                        .patch(row_style),
+                ))
+                .style(row_style),
             }
         })
         .collect::<Vec<_>>();

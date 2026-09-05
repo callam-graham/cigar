@@ -262,6 +262,53 @@ fn init_committed_repo() -> PathBuf {
 }
 
 #[test]
+fn git_status_labels_unborn_and_detached_head_distinctly() {
+    let unborn = unique_tmp_dir();
+    run_git(&unborn, &["init", "-q"]);
+    let snapshot = crate::app::git_status::status_snapshot(&unborn).expect("unborn snapshot");
+    assert!(snapshot.rows.iter().any(|row| matches!(
+        row,
+        crate::editor::GitStatusRow::Header(text) if text.contains("(unborn:")
+    )));
+
+    let detached = init_committed_repo();
+    run_git(&detached, &["checkout", "--detach", "--quiet"]);
+    let snapshot = crate::app::git_status::status_snapshot(&detached).expect("detached snapshot");
+    assert!(snapshot.rows.iter().any(|row| matches!(
+        row,
+        crate::editor::GitStatusRow::Header(text) if text.contains("(detached at ")
+    )));
+    let _ = fs::remove_dir_all(unborn);
+    let _ = fs::remove_dir_all(detached);
+}
+
+#[test]
+fn checkout_preserves_unrelated_changes_and_only_blocks_overwritten_untracked_paths() {
+    let dir = init_committed_repo();
+    run_git(&dir, &["checkout", "-b", "topic"]);
+    fs::write(dir.join("topic.txt"), "topic\n").expect("topic file");
+    run_git(&dir, &["add", "topic.txt"]);
+    run_git(&dir, &["commit", "-m", "topic file"]);
+    run_git(&dir, &["checkout", "master"]);
+
+    fs::write(dir.join("tracked.txt"), "local edit\n").expect("unrelated edit");
+    fs::write(dir.join("safe.txt"), "safe\n").expect("safe untracked");
+    crate::app::git_status::checkout_branch_repo(&dir, "topic").expect("safe checkout");
+    assert_eq!(
+        fs::read_to_string(dir.join("tracked.txt")).unwrap(),
+        "local edit\n"
+    );
+    assert_eq!(fs::read_to_string(dir.join("safe.txt")).unwrap(), "safe\n");
+
+    run_git(&dir, &["checkout", "master"]);
+    fs::write(dir.join("topic.txt"), "untracked collision\n").expect("collision");
+    let err = crate::app::git_status::checkout_branch_repo(&dir, "topic")
+        .expect_err("overwritten untracked path must block");
+    assert!(err.to_string().contains("would be overwritten by checkout"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn git_status_normalizes_staged_rename_and_preserves_its_source() {
     let dir = init_committed_repo();
     run_git(&dir, &["mv", "tracked.txt", "renamed.txt"]);
@@ -586,6 +633,31 @@ fn git_status_shift_a_amends_head_commit() {
 }
 
 #[test]
+fn git_status_amend_prompt_preserves_the_full_commit_message_body() {
+    let dir = init_committed_repo();
+    run_git(
+        &dir,
+        &[
+            "commit",
+            "--amend",
+            "-m",
+            "subject",
+            "-m",
+            "body line\n\nfooter",
+        ],
+    );
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    expand_git_section(&mut app, "Recent Commits");
+    move_cursor_to_buffer_line_containing(&mut app, " subject");
+    app.handle_key(key(KeyCode::Char('A'), KeyModifiers::SHIFT));
+
+    assert_eq!(app.minibuffer.input, "subject\n\nbody line\n\nfooter");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn git_status_shows_upstream_ahead_summary() {
     let dir = init_tracking_repo_with_local_ahead_commit();
 
@@ -704,6 +776,9 @@ fn git_status_u_applies_selected_stash() {
         "expected unstaged tracked change, got {}",
         String::from_utf8_lossy(&status.stdout)
     );
+    let refreshed = app.editor.current().text.to_string();
+    assert_eq!(refreshed.matches("stash@{0}").count(), 1);
+    assert!(refreshed.contains("[-] Stashes (1)"));
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -740,6 +815,9 @@ fn git_status_z_on_stash_row_pops_top_stash() {
         "expected refs/stash to be removed, got {}",
         String::from_utf8_lossy(&stash_ref.stdout)
     );
+    let refreshed = app.editor.current().text.to_string();
+    assert!(refreshed.contains("[-] Stashes (0)"));
+    assert!(!refreshed.contains("stash@{0}"));
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -769,6 +847,31 @@ fn git_status_tab_collapses_section_and_refresh_preserves_it() {
     let expanded = app.editor.current().text.to_string();
     assert!(expanded.contains("[-] Unstaged (1)"));
     assert!(expanded.contains("tracked.txt"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_status_refresh_preserves_expansion_and_semantic_file_selection() {
+    let dir = init_committed_repo();
+    fs::write(dir.join("z.txt"), "z\n").expect("z file");
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    move_cursor_to_buffer_line_containing(&mut app, "z.txt");
+
+    fs::write(dir.join("a.txt"), "a\n").expect("a file");
+    app.handle_key(key(KeyCode::Char('g'), KeyModifiers::NONE));
+
+    assert!(matches!(
+        app.current_git_status_target(),
+        Some(crate::editor::GitTarget::File { path, .. }) if path == Path::new("z.txt")
+    ));
+    assert!(
+        app.editor
+            .current()
+            .text
+            .to_string()
+            .contains("[-] Untracked (2)")
+    );
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -3382,6 +3485,7 @@ fn git_status_result_does_not_resurrect_closed_or_abandoned_open() {
         origin_buffer_id: origin_id,
         origin_focus: Focus::Editor,
         success_status: None,
+        expanded_sections: Default::default(),
     });
     let other_id = app.editor.alloc_id();
     app.editor

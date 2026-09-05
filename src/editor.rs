@@ -136,6 +136,7 @@ pub enum GitStatusRow {
         current: bool,
     },
     Message(String),
+    Error(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
