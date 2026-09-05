@@ -53,7 +53,13 @@ enum EditorAction {
     MoveVertical { direction: isize, selecting: bool },
     MoveLineStart { selecting: bool },
     MoveLineEnd { selecting: bool },
-    CommentCurrentLine,
+    ToggleCommentRegion,
+    DuplicateLines,
+    DeleteLines,
+    MoveLinesUp,
+    MoveLinesDown,
+    IndentRegion,
+    DedentRegion,
     Backspace,
     DeleteForward,
     InsertNewline,
@@ -116,6 +122,8 @@ enum EditorAction {
     KeybindingsPrevSection,
     KeybindingsQuit,
     TerminalPasteClipboard,
+    TerminalCopySelection,
+    TerminalScrollbackEnter,
     SelectAll,
 }
 
@@ -286,7 +294,8 @@ impl App {
     }
 
     fn classify_editor_action(&self, key: KeyEvent, selecting: bool) -> Option<EditorAction> {
-        text_mode::classify(key, selecting, self.viewport_rows)
+        let has_selection = self.editor.current().primary_selection_range().is_some();
+        text_mode::classify(key, selecting, self.viewport_rows, has_selection)
     }
 
     fn classify_dired_action(&self, key: KeyEvent) -> Option<EditorAction> {
@@ -457,9 +466,13 @@ impl App {
                 self.editor.current_mut().move_line_end(selecting);
                 self.ensure_cursor_visible();
             }
-            EditorAction::CommentCurrentLine => {
-                self.comment_current_line();
-            }
+            EditorAction::ToggleCommentRegion => self.toggle_comment_region(),
+            EditorAction::DuplicateLines => self.duplicate_current_lines(),
+            EditorAction::DeleteLines => self.delete_current_lines(),
+            EditorAction::MoveLinesUp => self.move_current_lines(-1),
+            EditorAction::MoveLinesDown => self.move_current_lines(1),
+            EditorAction::IndentRegion => self.indent_current_region(),
+            EditorAction::DedentRegion => self.dedent_current_region(),
             EditorAction::Backspace => {
                 if !self.delete_selection_if_any() {
                     self.editor.current_mut().backspace();
@@ -563,6 +576,8 @@ impl App {
             EditorAction::KeybindingsPrevSection => self.jump_keybindings_section(false),
             EditorAction::KeybindingsQuit => self.close_keybindings_buffer(),
             EditorAction::TerminalPasteClipboard => self.paste_terminal_clipboard(),
+            EditorAction::TerminalCopySelection => self.copy_terminal_selection(),
+            EditorAction::TerminalScrollbackEnter => self.enter_terminal_scrollback(),
             EditorAction::SelectAll => {
                 let len = self.editor.current().len_chars();
                 self.editor.current_mut().set_primary_selection(0, len);
@@ -577,6 +592,10 @@ impl App {
             self.execute_editor_action(action);
             return;
         }
+        if self.terminal_scrollback_is_active() {
+            self.handle_terminal_scrollback_key(key);
+            return;
+        }
         if let Some(action) = terminal_mode::classify_passthrough(key) {
             self.execute_editor_action(action);
             return;
@@ -588,6 +607,43 @@ impl App {
         match session.send_key(key) {
             Ok(()) => self.status.clear(),
             Err(err) => self.status = format!("Terminal input failed: {err}"),
+        }
+    }
+
+    /// Scrollback navigation consumes keys instead of forwarding them to the
+    /// PTY, so paging through output cannot disturb the running program.
+    fn handle_terminal_scrollback_key(&mut self, key: KeyEvent) {
+        let page = self.viewport_rows.max(1) as isize;
+        match (key.code, key.modifiers) {
+            (KeyCode::Esc, _) => self.exit_terminal_scrollback(),
+            (KeyCode::Char(ch), m)
+                if ch.eq_ignore_ascii_case(&'q') && !m.contains(KeyModifiers::CONTROL) =>
+            {
+                self.exit_terminal_scrollback()
+            }
+            (KeyCode::Up, _) => self.move_terminal_scrollback(-1),
+            (KeyCode::Down, _) => self.move_terminal_scrollback(1),
+            (KeyCode::PageUp, _) => self.move_terminal_scrollback(-page),
+            (KeyCode::PageDown, _) => self.move_terminal_scrollback(page),
+            (KeyCode::Home, _) => self.goto_terminal_scrollback_edge(false),
+            (KeyCode::End, _) => self.goto_terminal_scrollback_edge(true),
+            (KeyCode::Char(ch), m)
+                if ch.eq_ignore_ascii_case(&'v') && !m.contains(KeyModifiers::CONTROL) =>
+            {
+                self.toggle_terminal_scrollback_selection()
+            }
+            // Ctrl+Shift+C keeps its live-terminal meaning inside scrollback.
+            (KeyCode::Char(ch), m)
+                if ch.eq_ignore_ascii_case(&'c') && m.contains(KeyModifiers::SHIFT) =>
+            {
+                self.copy_terminal_selection()
+            }
+            (KeyCode::Char(ch), m)
+                if ch.eq_ignore_ascii_case(&'c') && !m.contains(KeyModifiers::CONTROL) =>
+            {
+                self.copy_terminal_selection()
+            }
+            _ => self.status = TERMINAL_SCROLLBACK_HINT.to_string(),
         }
     }
 

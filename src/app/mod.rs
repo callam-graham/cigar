@@ -31,6 +31,7 @@ pub(crate) mod agenda;
 mod commands;
 pub(crate) mod dired;
 mod editor_input;
+pub(crate) mod git_gutter;
 pub(crate) mod git_status;
 mod helpers;
 pub(crate) mod keybindings;
@@ -43,6 +44,7 @@ use self::agenda::{
 };
 use self::commands::run as run_command;
 use self::dired::{DiredCrumb, FileSystem, PendingInput, RealFileSystem};
+pub(crate) use self::git_gutter::GutterMark;
 use self::git_status::{
     checkout_branch_repo as git_checkout_branch_repo,
     checkout_previous_branch_repo as git_checkout_previous_branch_repo,
@@ -79,8 +81,10 @@ const IDLE_TERMINAL_POLL_MS: u64 = 48;
 const RECENT_TERMINAL_ACTIVITY_MS: u64 = 250;
 const MAX_CANDIDATES: usize = 200;
 const JUMP_ALPHABET: &str = "123456789";
-const RIPGREP_DEBOUNCE_MS: u64 = 120;
 const LSP_CHANGE_DEBOUNCE_MS: u64 = 200;
+const GIT_GUTTER_DEBOUNCE_MS: u64 = 300;
+const TERMINAL_SCROLLBACK_HINT: &str =
+    "Terminal scrollback: arrows/PgUp/PgDn/Home/End move, v select, c copy, Esc/q live input";
 const INLINE_HINT_DEBOUNCE_MS: u64 = 200;
 /// Extra lines fetched above and below the viewport so scrolling within a screen
 /// or two does not re-request inlay hints.
@@ -114,6 +118,28 @@ pub(crate) enum AppEvent {
         operation: GitRemoteOperation,
         result: std::result::Result<String, String>,
     },
+    #[cfg_attr(test, allow(dead_code))]
+    ProjectSearchReady {
+        generation: u64,
+        query: String,
+        root: PathBuf,
+        outcome: ProjectSearchOutcome,
+    },
+    #[cfg_attr(test, allow(dead_code))]
+    GitGutterReady {
+        generation: u64,
+        buffer_id: usize,
+        revision: u64,
+        marks: Option<git_gutter::GutterMarks>,
+    },
+}
+
+/// Result of one background project-search pass: the walked file list (so the
+/// UI thread can refresh its cache) plus the matching candidates.
+#[derive(Debug)]
+pub(crate) struct ProjectSearchOutcome {
+    files: Vec<PathBuf>,
+    results: Vec<Candidate>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,6 +147,35 @@ pub enum Focus {
     Editor,
     Minibuffer(MinibufferMode),
     Calendar(MinibufferMode),
+}
+
+/// Terminal scrollback navigation. While this is active for the focused
+/// terminal buffer, keys are handled by the editor instead of being forwarded
+/// to the PTY, so navigation never reaches the running program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TerminalScrollbackState {
+    buffer_id: usize,
+    cursor_line: usize,
+    anchor_line: Option<usize>,
+}
+
+impl TerminalScrollbackState {
+    /// Inclusive line range currently highlighted.
+    fn selection(&self) -> (usize, usize) {
+        match self.anchor_line {
+            Some(anchor) => (anchor.min(self.cursor_line), anchor.max(self.cursor_line)),
+            None => (self.cursor_line, self.cursor_line),
+        }
+    }
+}
+
+/// Cached git gutter markers for one buffer, keyed by the buffer revision the
+/// diff was produced from so stale results can be discarded.
+#[derive(Clone, Debug)]
+struct GitGutterEntry {
+    path: PathBuf,
+    revision: u64,
+    marks: Option<git_gutter::GutterMarks>,
 }
 
 #[derive(Clone)]
@@ -256,6 +311,16 @@ pub enum CommandId {
     ExpandRegionArgument,
     ExpandRegionClass,
     QueryReplace,
+    DuplicateLine,
+    DeleteLine,
+    MoveLineUp,
+    MoveLineDown,
+    IndentRegion,
+    DedentRegion,
+    CommentRegion,
+    GitGutter,
+    TerminalScrollback,
+    TerminalCopyScreen,
     ShowKeybinds,
     Keybindings,
     CopyToSystemClipboard,
@@ -784,7 +849,9 @@ pub struct App {
     project_files_cache: Option<Vec<PathBuf>>,
     ripgrep_cache_query: Option<String>,
     ripgrep_cache_results: Vec<Candidate>,
-    ripgrep_last_compute: Option<Instant>,
+    project_search_generation: u64,
+    project_search_inflight: Option<String>,
+    project_search_pending: Option<String>,
     pending_lsp_change: Option<PendingLspChange>,
     completion_popup: Option<CompletionPopupState>,
     pending_completion: Option<PendingCompletion>,
@@ -792,10 +859,16 @@ pub struct App {
     terminal_sessions: HashMap<usize, TerminalSession>,
     terminal_poll_cursor: usize,
     last_terminal_activity: Option<Instant>,
+    terminal_scrollback: Option<TerminalScrollbackState>,
     git_status_generation: u64,
     git_status_loading: bool,
     git_status_request: Option<GitStatusRefreshRequest>,
     queued_git_status_request: Option<GitStatusRefreshRequest>,
+    git_gutter_enabled: bool,
+    git_gutter_generation: u64,
+    git_gutter_entries: HashMap<usize, GitGutterEntry>,
+    git_gutter_inflight: HashMap<usize, u64>,
+    git_gutter_last_request: Option<Instant>,
     app_event_tx: Sender<AppEvent>,
     app_event_rx: Receiver<AppEvent>,
     fs: Box<dyn FileSystem>,
@@ -842,8 +915,11 @@ impl App {
                 buffer_id: initial_buffer_id,
                 viewport_top: 0,
                 viewport_left: 0,
-                viewport_rows: 1,
-                viewport_cols: 1,
+                // Zero means "no frame has measured this pane yet"; readers
+                // clamp to a usable minimum and terminals fall back to the
+                // default pty geometry instead of a placeholder size.
+                viewport_rows: 0,
+                viewport_cols: 0,
             },
             secondary_pane: None,
             active_pane: 0,
@@ -873,7 +949,9 @@ impl App {
             project_files_cache: None,
             ripgrep_cache_query: None,
             ripgrep_cache_results: Vec::new(),
-            ripgrep_last_compute: None,
+            project_search_generation: 0,
+            project_search_inflight: None,
+            project_search_pending: None,
             pending_lsp_change: None,
             completion_popup: None,
             pending_completion: None,
@@ -881,10 +959,16 @@ impl App {
             terminal_sessions: HashMap::new(),
             terminal_poll_cursor: 0,
             last_terminal_activity: None,
+            terminal_scrollback: None,
             git_status_generation: 0,
             git_status_loading: false,
             git_status_request: None,
             queued_git_status_request: None,
+            git_gutter_enabled: true,
+            git_gutter_generation: 0,
+            git_gutter_entries: HashMap::new(),
+            git_gutter_inflight: HashMap::new(),
+            git_gutter_last_request: None,
             app_event_tx,
             app_event_rx,
             fs: Box::new(RealFileSystem),
@@ -922,6 +1006,7 @@ impl App {
             };
             let completion_changed = self.poll_pending_completion();
             let highlight_changed = self.syntax.poll_results();
+            self.refresh_git_gutter();
             needs_redraw |= terminal_changed
                 || lsp_changed
                 || inline_changed
@@ -970,6 +1055,21 @@ impl App {
                 self.apply_git_remote_result(operation, result);
                 true
             }
+            AppEvent::ProjectSearchReady {
+                generation,
+                query,
+                root,
+                outcome,
+            } => {
+                self.apply_project_search_result(generation, query, root, outcome);
+                true
+            }
+            AppEvent::GitGutterReady {
+                generation,
+                buffer_id,
+                revision,
+                marks,
+            } => self.apply_git_gutter_result(generation, buffer_id, revision, marks),
             AppEvent::TerminalWake => false,
         }
     }
@@ -1214,6 +1314,10 @@ impl App {
                 "C-z          definition",
                 "C-A-Left     prev word end",
                 "C-A-Right    next word end",
+                "C-S-d/C-S-k  duplicate / delete line",
+                "A-S-Up/Down  move line up / down",
+                "Tab / S-Tab  indent / dedent region",
+                "C-A-z        comment / uncomment region",
                 "Home         text-start",
                 "PgUp/PgDn    top / end",
             ]);
@@ -1271,6 +1375,9 @@ impl App {
             entries.extend([
                 "F7           new terminal",
                 "C-S-v        paste clipboard",
+                "C-S-Up       enter scrollback",
+                "C-S-c        copy selection / screen",
+                "scrollback   arrows/PgUp/PgDn/Home/End, v select, c copy, Esc/q live",
                 "h / v        split h / v",
             ]);
         }
@@ -1422,6 +1529,11 @@ impl App {
     }
 
     fn ensure_cursor_visible(&mut self) {
+        if self.terminal_scrollback_is_active() {
+            // Scrollback owns the viewport; live output must not scroll it back.
+            self.ensure_terminal_scrollback_visible();
+            return;
+        }
         let buffer_id = self.editor.current().id;
         let is_terminal = self.editor.current().is_terminal_mode();
         let (cursor_line, cursor_col) = if is_terminal {
@@ -2015,9 +2127,17 @@ impl App {
         if let MajorMode::Terminal(state) = &mut buffer.major_mode {
             state.shell_name = launch.shell_name;
         }
-        let rows = self.viewport_rows.max(1) as u16;
-        let cols = self.active_viewport_cols().max(1) as u16;
-        let session = TerminalSession::spawn(command, &cwd, rows, cols, self.app_event_tx.clone())?;
+        // An unmeasured pane reports zero, which `spawn` turns into the default
+        // 80x24. Clamping it to 1x1 here instead would bake a one-column pty
+        // into the session, wrapping every character onto its own row.
+        let (rows, cols) = self.active_viewport_size();
+        let session = TerminalSession::spawn(
+            command,
+            &cwd,
+            rows as u16,
+            cols as u16,
+            self.app_event_tx.clone(),
+        )?;
 
         let idx = self.editor.add_buffer(buffer);
         self.terminal_sessions.insert(id, session);
@@ -2120,6 +2240,8 @@ impl App {
             return false;
         }
         self.git_status_loading = false;
+        // Repository state may have moved under us; recompute gutter markers.
+        self.invalidate_git_gutter_cache();
         let request = self.git_status_request.take();
         match result {
             Ok(snapshot) => {
@@ -2162,6 +2284,148 @@ impl App {
             }
         }
         true
+    }
+
+    /// Schedules a background gutter refresh for the current buffer when the
+    /// cached markers no longer match its revision. Never runs git on the UI
+    /// thread and never blocks a frame.
+    fn refresh_git_gutter(&mut self) {
+        let editor = &self.editor;
+        self.git_gutter_entries
+            .retain(|id, _| editor.find_buffer_index_by_id(*id).is_some());
+        if !self.git_gutter_enabled {
+            return;
+        }
+        if !self.editor.current().is_text_mode() {
+            return;
+        }
+        let Some(path) = self.editor.current().path.clone() else {
+            return;
+        };
+        let buffer_id = self.editor.current().id;
+        let revision = self.editor.current().text_revision;
+        if let Some(entry) = self.git_gutter_entries.get(&buffer_id)
+            && entry.path == path
+            && entry.revision == revision
+        {
+            return;
+        }
+        if self.git_gutter_inflight.contains_key(&buffer_id) {
+            return;
+        }
+        if let Some(last) = self.git_gutter_last_request
+            && last.elapsed() < Duration::from_millis(GIT_GUTTER_DEBOUNCE_MS)
+        {
+            return;
+        }
+        let text = self.editor.current().text.to_string();
+        self.launch_git_gutter_refresh(buffer_id, revision, path, text);
+    }
+
+    fn launch_git_gutter_refresh(
+        &mut self,
+        buffer_id: usize,
+        revision: u64,
+        path: PathBuf,
+        text: String,
+    ) {
+        self.git_gutter_generation = self.git_gutter_generation.wrapping_add(1);
+        let generation = self.git_gutter_generation;
+        self.git_gutter_inflight.insert(buffer_id, generation);
+        self.git_gutter_last_request = Some(Instant::now());
+        #[cfg(test)]
+        {
+            let marks = git_gutter::compute_marks(&path, &text);
+            self.apply_git_gutter_result(generation, buffer_id, revision, marks);
+        }
+        #[cfg(not(test))]
+        {
+            let tx = self.app_event_tx.clone();
+            std::thread::spawn(move || {
+                let marks = git_gutter::compute_marks(&path, &text);
+                let _ = tx.send(AppEvent::GitGutterReady {
+                    generation,
+                    buffer_id,
+                    revision,
+                    marks,
+                });
+            });
+        }
+    }
+
+    fn apply_git_gutter_result(
+        &mut self,
+        generation: u64,
+        buffer_id: usize,
+        revision: u64,
+        marks: Option<git_gutter::GutterMarks>,
+    ) -> bool {
+        if self.git_gutter_inflight.get(&buffer_id) != Some(&generation) {
+            return false;
+        }
+        self.git_gutter_inflight.remove(&buffer_id);
+        let Some(idx) = self.editor.find_buffer_index_by_id(buffer_id) else {
+            self.git_gutter_entries.remove(&buffer_id);
+            return false;
+        };
+        let Some(path) = self.editor.buffers[idx].path.clone() else {
+            self.git_gutter_entries.remove(&buffer_id);
+            return false;
+        };
+        self.git_gutter_entries.insert(
+            buffer_id,
+            GitGutterEntry {
+                path,
+                revision,
+                marks,
+            },
+        );
+        true
+    }
+
+    /// Drops cached markers so the next frame recomputes them. Used after git
+    /// operations that can change the baseline (commit, stage, discard, ...).
+    fn invalidate_git_gutter_cache(&mut self) {
+        self.git_gutter_entries.clear();
+        self.git_gutter_inflight.clear();
+        self.git_gutter_last_request = None;
+        self.git_gutter_generation = self.git_gutter_generation.wrapping_add(1);
+    }
+
+    fn toggle_git_gutter(&mut self) {
+        self.git_gutter_enabled = !self.git_gutter_enabled;
+        if self.git_gutter_enabled {
+            self.invalidate_git_gutter_cache();
+            self.status = "Git gutter enabled".to_string();
+        } else {
+            self.status = "Git gutter disabled".to_string();
+        }
+    }
+
+    pub(crate) fn has_git_gutter(&self, buffer_id: usize) -> bool {
+        self.git_gutter_marks(buffer_id).is_some()
+    }
+
+    fn git_gutter_marks(&self, buffer_id: usize) -> Option<&git_gutter::GutterMarks> {
+        if !self.git_gutter_enabled {
+            return None;
+        }
+        self.git_gutter_entries.get(&buffer_id)?.marks.as_ref()
+    }
+
+    /// Markers for the visible rows starting at `top`, one entry per row.
+    pub(crate) fn git_gutter_row_marks(
+        &self,
+        buffer_id: usize,
+        top: usize,
+        rows: usize,
+    ) -> Vec<Option<git_gutter::GutterMark>> {
+        let Some(marks) = self.git_gutter_marks(buffer_id) else {
+            return Vec::new();
+        };
+        (0..rows)
+            .map(|offset| marks.get(&(top + offset)).copied())
+            .collect()
     }
 
     fn cycle_git_status_visibility(&mut self) {
@@ -3205,6 +3469,159 @@ impl App {
             .map(|view| view.line_count)
     }
 
+    /// Scrollback state, but only while it belongs to the focused buffer.
+    fn terminal_scrollback_state(&self) -> Option<TerminalScrollbackState> {
+        let state = self.terminal_scrollback?;
+        (state.buffer_id == self.editor.current().id).then_some(state)
+    }
+
+    pub(crate) fn terminal_scrollback_is_active(&self) -> bool {
+        self.terminal_scrollback_state().is_some()
+    }
+
+    /// Inclusive highlighted line range for `buffer_id`, for rendering.
+    pub(crate) fn terminal_scrollback_selection(&self, buffer_id: usize) -> Option<(usize, usize)> {
+        let state = self.terminal_scrollback?;
+        (state.buffer_id == buffer_id).then(|| state.selection())
+    }
+
+    fn enter_terminal_scrollback(&mut self) {
+        if !self.editor.current().is_terminal_mode() {
+            self.status = "Current buffer is not a terminal buffer".to_string();
+            return;
+        }
+        let buffer_id = self.editor.current().id;
+        if self.terminal_scrollback_is_active() {
+            return;
+        }
+        let cursor_line = self
+            .terminal_cursor_for_buffer(buffer_id)
+            .map(|(line, _)| line)
+            .unwrap_or(0);
+        self.terminal_scrollback = Some(TerminalScrollbackState {
+            buffer_id,
+            cursor_line,
+            anchor_line: None,
+        });
+        self.ensure_terminal_scrollback_visible();
+        self.status = TERMINAL_SCROLLBACK_HINT.to_string();
+    }
+
+    fn exit_terminal_scrollback(&mut self) {
+        if self.terminal_scrollback.take().is_none() {
+            return;
+        }
+        self.ensure_cursor_visible();
+        self.status = "Terminal live input".to_string();
+    }
+
+    fn terminal_scrollback_last_line(&self) -> usize {
+        let Some(state) = self.terminal_scrollback else {
+            return 0;
+        };
+        self.terminal_line_count_for_buffer(state.buffer_id)
+            .unwrap_or(1)
+            .saturating_sub(1)
+    }
+
+    fn move_terminal_scrollback(&mut self, delta: isize) {
+        let last = self.terminal_scrollback_last_line();
+        let Some(state) = self.terminal_scrollback.as_mut() else {
+            return;
+        };
+        let current = state.cursor_line as isize;
+        let target = current.saturating_add(delta).clamp(0, last as isize);
+        state.cursor_line = target as usize;
+        self.ensure_terminal_scrollback_visible();
+    }
+
+    fn goto_terminal_scrollback_edge(&mut self, end: bool) {
+        let last = self.terminal_scrollback_last_line();
+        let Some(state) = self.terminal_scrollback.as_mut() else {
+            return;
+        };
+        state.cursor_line = if end { last } else { 0 };
+        self.ensure_terminal_scrollback_visible();
+    }
+
+    fn toggle_terminal_scrollback_selection(&mut self) {
+        let Some(state) = self.terminal_scrollback.as_mut() else {
+            return;
+        };
+        if state.anchor_line.is_some() {
+            state.anchor_line = None;
+            self.status = "Terminal selection cleared".to_string();
+        } else {
+            state.anchor_line = Some(state.cursor_line);
+            self.status = "Terminal selection started".to_string();
+        }
+    }
+
+    fn ensure_terminal_scrollback_visible(&mut self) {
+        let Some(state) = self.terminal_scrollback else {
+            return;
+        };
+        if state.buffer_id != self.editor.current().id {
+            return;
+        }
+        let rows = self.viewport_rows.max(1);
+        let top = self.active_viewport_top();
+        if state.cursor_line < top {
+            self.set_active_viewport_top(state.cursor_line);
+        } else if state.cursor_line >= top + rows {
+            self.set_active_viewport_top(state.cursor_line + 1 - rows);
+        }
+    }
+
+    /// Copies the scrollback selection, or the visible screen when nothing is
+    /// selected, into both the editor clipboard and the OS clipboard.
+    fn copy_terminal_selection(&mut self) {
+        if !self.editor.current().is_terminal_mode() {
+            self.status = "Current buffer is not a terminal buffer".to_string();
+            return;
+        }
+        let buffer_id = self.editor.current().id;
+        // Only an anchored scrollback selection counts; the bare scrollback
+        // cursor row is navigation feedback, not a selection.
+        let selected = self
+            .terminal_scrollback_state()
+            .filter(|state| state.anchor_line.is_some())
+            .map(|state| state.selection());
+        let (start, end) = match selected {
+            Some(range) => range,
+            None => {
+                let top = self.active_viewport_top();
+                (top, top + self.viewport_rows.max(1) - 1)
+            }
+        };
+        let count = end.saturating_sub(start) + 1;
+        let mut lines = {
+            let Some(session) = self.terminal_sessions.get(&buffer_id) else {
+                self.status = "Terminal session is not available".to_string();
+                return;
+            };
+            session.text_lines(start, count)
+        };
+        while lines.last().is_some_and(|line| line.trim().is_empty()) {
+            lines.pop();
+        }
+        if lines.is_empty() {
+            self.status = "Nothing to copy from the terminal".to_string();
+            return;
+        }
+        let copied = lines.len();
+        let text = lines.join("\n");
+        self.clipboard.text.set_plain(text.clone());
+        match self.system_clipboard.write_text(&text) {
+            Ok(()) => self.status = format!("Copied {copied} terminal line(s)"),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                self.status =
+                    format!("Copied {copied} terminal line(s); system clipboard tool not found");
+            }
+            Err(err) => self.status = format!("Terminal copy failed: {err}"),
+        }
+    }
+
     fn terminal_requires_confirmation(&self, buffer_id: usize) -> bool {
         self.terminal_sessions
             .get(&buffer_id)
@@ -3360,58 +3777,101 @@ impl App {
         out
     }
 
+    /// Non-blocking entry point for `consult-ripgrep`. Returns whatever results
+    /// are already cached and schedules a background search when the query has
+    /// changed. Fresh results arrive through `AppEvent::ProjectSearchReady`.
     fn ripgrep_candidates(&mut self) -> Vec<Candidate> {
         let pattern = self.minibuffer.input.trim().to_string();
-        let pattern = pattern.as_str();
         if pattern.len() < 2 {
             self.ripgrep_cache_query = None;
             self.ripgrep_cache_results.clear();
+            self.project_search_pending = None;
             return Vec::new();
         }
-        if self.ripgrep_cache_query.as_deref() == Some(pattern) {
+        if self.ripgrep_cache_query.as_deref() == Some(pattern.as_str()) {
             return self.ripgrep_cache_results.clone();
         }
-        if let Some(last) = self.ripgrep_last_compute
-            && last.elapsed() < Duration::from_millis(RIPGREP_DEBOUNCE_MS)
-        {
-            return self.ripgrep_cache_results.clone();
-        }
+        self.request_project_search(pattern);
+        self.ripgrep_cache_results.clone()
+    }
 
-        let Ok(regex) = RegexBuilder::new(pattern).case_insensitive(true).build() else {
-            return Vec::new();
+    fn request_project_search(&mut self, pattern: String) {
+        if self.project_search_inflight.as_deref() == Some(pattern.as_str()) {
+            return;
+        }
+        if self.project_search_inflight.is_some() {
+            // Only the newest query is worth running once the current one lands.
+            self.project_search_pending = Some(pattern);
+            return;
+        }
+        self.launch_project_search(pattern);
+    }
+
+    fn launch_project_search(&mut self, pattern: String) {
+        self.project_search_generation = self.project_search_generation.wrapping_add(1);
+        let generation = self.project_search_generation;
+        self.project_search_inflight = Some(pattern.clone());
+        let root = self.working_context().search_root;
+        let cached_files = if root == self.root_dir {
+            self.project_files_cache.clone()
+        } else {
+            None
         };
-
-        let mut out = Vec::new();
-        let search_root = self.working_context().search_root;
-        for path in self.project_file_paths() {
-            let Ok(content) = fs::read_to_string(&path) else {
-                continue;
-            };
-            for (line_idx, line) in content.lines().enumerate() {
-                if let Some(mat) = regex.find(line) {
-                    let rel = path.strip_prefix(&search_root).unwrap_or(path.as_path());
-                    out.push(Candidate {
-                        label: format!("{}:{}", rel.display(), line_idx + 1),
-                        annotation: line.trim().to_string(),
-                        action: CandidateAction::Ripgrep {
-                            path: path.clone(),
-                            line: line_idx + 1,
-                            col: mat.start() + 1,
-                        },
-                    });
-                    if out.len() >= MAX_CANDIDATES {
-                        self.ripgrep_cache_query = Some(pattern.to_string());
-                        self.ripgrep_cache_results = out.clone();
-                        self.ripgrep_last_compute = Some(Instant::now());
-                        return out;
-                    }
-                }
-            }
+        #[cfg(test)]
+        {
+            let outcome = run_project_search(&root, &pattern, cached_files);
+            self.apply_project_search_result(generation, pattern, root, outcome);
         }
-        self.ripgrep_cache_query = Some(pattern.to_string());
-        self.ripgrep_cache_results = out.clone();
-        self.ripgrep_last_compute = Some(Instant::now());
-        out
+        #[cfg(not(test))]
+        {
+            let tx = self.app_event_tx.clone();
+            std::thread::spawn(move || {
+                let outcome = run_project_search(&root, &pattern, cached_files);
+                let _ = tx.send(AppEvent::ProjectSearchReady {
+                    generation,
+                    query: pattern,
+                    root,
+                    outcome,
+                });
+            });
+        }
+    }
+
+    /// Applies a completed background search. Stale generations are dropped so
+    /// slow searches can never overwrite newer results.
+    fn apply_project_search_result(
+        &mut self,
+        generation: u64,
+        query: String,
+        root: PathBuf,
+        outcome: ProjectSearchOutcome,
+    ) -> bool {
+        if generation != self.project_search_generation {
+            return false;
+        }
+        self.project_search_inflight = None;
+        if root == self.root_dir {
+            self.project_files_cache = Some(outcome.files);
+        }
+        self.ripgrep_cache_query = Some(query.clone());
+        self.ripgrep_cache_results = outcome.results;
+
+        let mut applied = false;
+        if matches!(self.focus, Focus::Minibuffer(MinibufferMode::Ripgrep))
+            && self.minibuffer.input.trim() == query
+        {
+            self.minibuffer.candidates = self.ripgrep_cache_results.clone();
+            self.minibuffer.candidates.truncate(MAX_CANDIDATES);
+            self.clamp_minibuffer_selection(MinibufferMode::Ripgrep);
+            applied = true;
+        }
+
+        if let Some(pending) = self.project_search_pending.take()
+            && pending != query
+        {
+            self.launch_project_search(pending);
+        }
+        applied
     }
 
     fn project_file_paths(&mut self) -> Vec<PathBuf> {
@@ -3421,26 +3881,7 @@ impl App {
         {
             return cached.clone();
         }
-        let mut out = Vec::new();
-        for result in WalkBuilder::new(&search_root)
-            .hidden(false)
-            .ignore(true)
-            .parents(true)
-            .require_git(false)
-            .git_ignore(true)
-            .git_exclude(true)
-            .git_global(true)
-            .build()
-        {
-            let Ok(entry) = result else {
-                continue;
-            };
-            let path = entry.path();
-            if !path.is_file() || is_in_git_dir(path) {
-                continue;
-            }
-            out.push(path.to_path_buf());
-        }
+        let out = walk_project_files(&search_root);
         if search_root == self.root_dir {
             self.project_files_cache = Some(out.clone());
         }
@@ -3488,7 +3929,10 @@ impl App {
     fn invalidate_ripgrep_cache(&mut self) {
         self.ripgrep_cache_query = None;
         self.ripgrep_cache_results.clear();
-        self.ripgrep_last_compute = None;
+        self.project_search_pending = None;
+        self.project_search_inflight = None;
+        // Bumping the generation makes any in-flight search result stale.
+        self.project_search_generation = self.project_search_generation.wrapping_add(1);
     }
 
     fn invalidate_project_search_cache(&mut self) {
@@ -3496,91 +3940,114 @@ impl App {
         self.invalidate_ripgrep_cache();
     }
 
-    fn comment_current_line(&mut self) {
-        if !self.editor.current().is_text_mode() {
-            self.status = "Current buffer is not a text buffer".to_string();
-            return;
+    fn require_text_buffer(&mut self) -> bool {
+        if self.editor.current().is_text_mode() {
+            return true;
         }
+        self.status = "Current buffer is not a text buffer".to_string();
+        false
+    }
 
+    fn structural_indent_unit(&self) -> String {
         let path = self.editor.current().path.as_deref();
-        let (prefix, suffix) = comment_tokens_for_path(path);
-        let (line, _) = self.editor.current().line_col();
-        let line_start = self.editor.current().text.line_to_char(line);
-        let line_end = self.editor.current().text.line_to_char(line + 1);
-        let mut insert_at = line_start;
-        while insert_at < line_end {
-            let ch = self.editor.current().text.char(insert_at);
-            if ch == ' ' || ch == '\t' {
-                insert_at += 1;
-                continue;
-            }
-            break;
-        }
+        let preferred = current_path_preferred_indent_unit(path);
+        self.editor.current().indent_unit(preferred)
+    }
 
-        let uncomment = {
-            let buffer = self.editor.current();
-            let remaining = buffer.text.slice(insert_at..line_end).to_string();
-            remaining.starts_with(prefix)
-                && (suffix.is_empty()
-                    || trim_line_ending(&remaining[prefix.len()..]).ends_with(suffix))
-        };
-
-        {
-            let buffer = self.editor.current_mut();
-            buffer.record_undo_snapshot();
-            if uncomment {
-                buffer
-                    .text
-                    .remove(insert_at..insert_at + prefix.chars().count());
-                if !suffix.is_empty() {
-                    let line_end = buffer.text.line_to_char(line + 1);
-                    let mut content_end = line_end;
-                    while content_end > 0
-                        && matches!(buffer.text.char(content_end - 1), '\r' | '\n')
-                    {
-                        content_end -= 1;
-                    }
-                    let suffix_start = content_end.saturating_sub(suffix.chars().count());
-                    if buffer.text.slice(suffix_start..content_end).to_string() == suffix {
-                        buffer.text.remove(suffix_start..content_end);
-                    }
-                }
-                buffer.cursor = buffer.cursor.saturating_sub(prefix.chars().count());
-            } else {
-                if !suffix.is_empty() {
-                    let mut suffix_at = line_end;
-                    if suffix_at > line_start {
-                        let ch = buffer.text.char(suffix_at.saturating_sub(1));
-                        if ch == '\n' {
-                            suffix_at = suffix_at.saturating_sub(1);
-                            if suffix_at > line_start
-                                && buffer.text.char(suffix_at.saturating_sub(1)) == '\r'
-                            {
-                                suffix_at = suffix_at.saturating_sub(1);
-                            }
-                        }
-                    }
-                    buffer.text.insert(suffix_at, suffix);
-                }
-                buffer.text.insert(insert_at, prefix);
-                buffer.cursor = if buffer.cursor >= insert_at {
-                    buffer.cursor + prefix.chars().count()
-                } else {
-                    buffer.cursor
-                };
-            }
-            buffer.dirty = true;
-            buffer.text_revision = buffer.text_revision.saturating_add(1);
-            buffer.clear_selection();
-        }
-
+    fn finish_structural_edit(&mut self, status: String) {
         self.on_current_buffer_changed();
         self.ensure_cursor_visible();
-        self.status = if uncomment {
-            "Uncommented current line".to_string()
+        self.status = status;
+    }
+
+    fn duplicate_current_lines(&mut self) {
+        if !self.require_text_buffer() {
+            return;
+        }
+        let count = self.editor.current_mut().duplicate_lines();
+        if count == 0 {
+            self.status = "Nothing to duplicate".to_string();
+            return;
+        }
+        self.finish_structural_edit(format!("Duplicated {count} line(s)"));
+    }
+
+    fn delete_current_lines(&mut self) {
+        if !self.require_text_buffer() {
+            return;
+        }
+        let count = self.editor.current_mut().delete_lines();
+        if count == 0 {
+            self.status = "Nothing to delete".to_string();
+            return;
+        }
+        self.finish_structural_edit(format!("Deleted {count} line(s)"));
+    }
+
+    fn move_current_lines(&mut self, direction: isize) {
+        if !self.require_text_buffer() {
+            return;
+        }
+        if !self.editor.current_mut().move_lines(direction) {
+            self.status = if direction < 0 {
+                "Already at the first line".to_string()
+            } else {
+                "Already at the last line".to_string()
+            };
+            return;
+        }
+        let label = if direction < 0 { "up" } else { "down" };
+        self.finish_structural_edit(format!("Moved line(s) {label}"));
+    }
+
+    fn indent_current_region(&mut self) {
+        if !self.require_text_buffer() {
+            return;
+        }
+        let unit = self.structural_indent_unit();
+        let count = self.editor.current_mut().indent_lines(&unit);
+        if count == 0 {
+            self.status = "Nothing to indent".to_string();
+            return;
+        }
+        self.finish_structural_edit(format!("Indented {count} line(s)"));
+    }
+
+    fn dedent_current_region(&mut self) {
+        if !self.require_text_buffer() {
+            return;
+        }
+        let unit = self.structural_indent_unit();
+        let count = self.editor.current_mut().dedent_lines(&unit);
+        if count == 0 {
+            self.status = "Nothing to dedent".to_string();
+            return;
+        }
+        self.finish_structural_edit(format!("Dedented {count} line(s)"));
+    }
+
+    fn toggle_comment_region(&mut self) {
+        if !self.require_text_buffer() {
+            return;
+        }
+        let path = self.editor.current().path.as_deref();
+        let (prefix, suffix) = comment_tokens_for_path(path);
+        let buffer = self.editor.current_mut();
+        let (count, uncommented) = buffer.toggle_comment_lines(prefix, suffix);
+        if count == 0 {
+            self.status = "Nothing to comment".to_string();
+            return;
+        }
+        let verb = if uncommented {
+            "Uncommented"
         } else {
-            "Commented current line".to_string()
+            "Commented"
         };
+        self.finish_structural_edit(format!("{verb} {count} line(s)"));
+    }
+
+    fn comment_current_line(&mut self) {
+        self.toggle_comment_region();
     }
 
     fn working_context(&self) -> WorkingContext {
@@ -5417,10 +5884,6 @@ fn comment_tokens_for_path(path: Option<&Path>) -> (&'static str, &'static str) 
     }
 }
 
-fn trim_line_ending(line: &str) -> &str {
-    line.trim_end_matches(['\r', '\n'])
-}
-
 fn git_repository_root(directory: &Path) -> Option<PathBuf> {
     let output = ProcessCommand::new("git")
         .arg("-C")
@@ -5433,6 +5896,75 @@ fn git_repository_root(directory: &Path) -> Option<PathBuf> {
     }
     let root = String::from_utf8_lossy(&output.stdout).trim().to_string();
     (!root.is_empty()).then(|| PathBuf::from(root))
+}
+
+/// Walks the project tree honouring ignore files. Runs on a worker thread for
+/// project search, so it must not touch `App` state.
+fn walk_project_files(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for result in WalkBuilder::new(root)
+        .hidden(false)
+        .ignore(true)
+        .parents(true)
+        .require_git(false)
+        .git_ignore(true)
+        .git_exclude(true)
+        .git_global(true)
+        .build()
+    {
+        let Ok(entry) = result else {
+            continue;
+        };
+        let path = entry.path();
+        if !path.is_file() || is_in_git_dir(path) {
+            continue;
+        }
+        out.push(path.to_path_buf());
+    }
+    out
+}
+
+/// Scans `root` for `pattern`, reusing an already walked file list when one is
+/// available. Pure so it can be driven from a worker thread and from tests.
+fn run_project_search(
+    root: &Path,
+    pattern: &str,
+    cached_files: Option<Vec<PathBuf>>,
+) -> ProjectSearchOutcome {
+    let files = cached_files.unwrap_or_else(|| walk_project_files(root));
+    let Ok(regex) = RegexBuilder::new(pattern).case_insensitive(true).build() else {
+        return ProjectSearchOutcome {
+            files,
+            results: Vec::new(),
+        };
+    };
+
+    let mut results = Vec::new();
+    'files: for path in &files {
+        let Ok(content) = fs::read_to_string(path) else {
+            continue;
+        };
+        for (line_idx, line) in content.lines().enumerate() {
+            let Some(mat) = regex.find(line) else {
+                continue;
+            };
+            let rel = path.strip_prefix(root).unwrap_or(path.as_path());
+            results.push(Candidate {
+                label: format!("{}:{}", rel.display(), line_idx + 1),
+                annotation: line.trim().to_string(),
+                action: CandidateAction::Ripgrep {
+                    path: path.clone(),
+                    line: line_idx + 1,
+                    col: mat.start() + 1,
+                },
+            });
+            if results.len() >= MAX_CANDIDATES {
+                break 'files;
+            }
+        }
+    }
+
+    ProjectSearchOutcome { files, results }
 }
 
 fn find_literal_matches(buffer: &Buffer, needle: &str) -> Vec<(usize, usize)> {

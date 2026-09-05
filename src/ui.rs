@@ -1,13 +1,14 @@
 use ratatui::Frame;
 use ratatui::layout::Alignment;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::calendar::{CalendarEventStore, Monthly};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph};
 use time::Date;
 use unicode_width::UnicodeWidthStr;
 
+use crate::app::GutterMark;
 use crate::app::dired::{self, DiredStyleKey};
 use crate::app::git_status::visible_rows as visible_git_status_rows;
 use crate::app::keybindings::{
@@ -154,17 +155,39 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         let preview_area = pane_sections.get(1).copied();
         let show_line_numbers =
             !is_special_mode && !is_dired && app.line_number_mode() != LineNumberMode::None;
-        let cols = if is_special_mode || !show_line_numbers {
-            vec![editor_content_area]
+        let show_git_gutter = !is_special_mode && !is_dired && app.has_git_gutter(buffer_id);
+        let line_number_width = if show_line_numbers {
+            total_lines.to_string().len().max(2) as u16 + 1
         } else {
-            let gutter_width = total_lines.to_string().len().max(2) as u16 + 1;
-            Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([Constraint::Length(gutter_width), Constraint::Min(1)])
-                .split(editor_content_area)
-                .to_vec()
+            0
         };
-        let text_area = if show_line_numbers { cols[1] } else { cols[0] };
+        // One column for the marker plus one blank separator column, so text
+        // never sits flush against a `+`/`~`/`_` glyph.
+        let git_gutter_width = if show_git_gutter { 2 } else { 0 };
+        let mut constraints = Vec::new();
+        if line_number_width > 0 {
+            constraints.push(Constraint::Length(line_number_width));
+        }
+        if git_gutter_width > 0 {
+            constraints.push(Constraint::Length(git_gutter_width));
+        }
+        constraints.push(Constraint::Min(1));
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints(constraints)
+            .split(editor_content_area)
+            .to_vec();
+        let line_number_area = if line_number_width > 0 {
+            Some(cols[0])
+        } else {
+            None
+        };
+        let git_gutter_area = if git_gutter_width > 0 {
+            Some(cols[usize::from(line_number_width > 0)])
+        } else {
+            None
+        };
+        let text_area = cols[cols.len() - 1];
         app.update_pane_viewport_size(
             pane_idx,
             editor_content_area.height as usize,
@@ -221,8 +244,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             }
         };
 
-        if show_line_numbers {
-            let gutter_width = total_lines.to_string().len().max(2) as u16 + 1;
+        if let Some(gutter_area) = line_number_area {
+            let gutter_width = line_number_width;
             let mut gutter_lines = Vec::new();
             for visual_row in 0..(content_area.height as usize) {
                 let line_idx = viewport_top + visual_row;
@@ -256,7 +279,25 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                     gutter_style,
                 )));
             }
-            frame.render_widget(Paragraph::new(Text::from(gutter_lines)), cols[0]);
+            frame.render_widget(Paragraph::new(Text::from(gutter_lines)), gutter_area);
+        }
+        if let Some(gutter_area) = git_gutter_area {
+            let marks =
+                app.git_gutter_row_marks(buffer_id, viewport_top, content_area.height as usize);
+            let mut marker_lines = Vec::new();
+            for (visual_row, mark) in marks.into_iter().enumerate() {
+                if viewport_top + visual_row >= total_lines {
+                    break;
+                }
+                match mark {
+                    Some(mark) => marker_lines.push(Line::from(Span::styled(
+                        mark.symbol(),
+                        Style::default().fg(git_gutter_color(app, mark)),
+                    ))),
+                    None => marker_lines.push(Line::default()),
+                }
+            }
+            frame.render_widget(Paragraph::new(Text::from(marker_lines)), gutter_area);
         }
         if app.editor.buffers[buffer_idx].is_terminal_mode() {
             app.render_terminal_buffer(
@@ -266,6 +307,16 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 viewport_top,
                 viewport_left,
             );
+            if let Some((start, end)) = app.terminal_scrollback_selection(buffer_id) {
+                highlight_terminal_rows(
+                    frame,
+                    text_area,
+                    viewport_top,
+                    start,
+                    end,
+                    app.theme.ui.selection_bg,
+                );
+            }
         } else {
             frame.render_widget(
                 Paragraph::new(Text::from(text_lines))
@@ -313,11 +364,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 );
             }
             if app.jump.is_some() && pane_idx == active_pane {
-                let gutter_area = if show_line_numbers {
-                    cols[0]
-                } else {
-                    text_area
-                };
+                let gutter_area = line_number_area.unwrap_or(text_area);
                 draw_jump_labels(
                     frame,
                     app,
@@ -383,6 +430,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         app.git_branch(),
         &app.lsp.status_brief(),
         app.is_macro_recording(),
+        app.terminal_scrollback_is_active(),
         dired_clipboard.as_deref(),
         dired_sort,
         dired_filter,
@@ -583,6 +631,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             };
             let shows_cursor = buffer.shows_editor_cursor() || buffer.is_terminal_mode();
             if !shows_cursor {
+                return;
+            }
+            if buffer.is_terminal_mode() && app.terminal_scrollback_is_active() {
+                // Scrollback highlights the selected rows instead.
                 return;
             }
             let clamped_line = active_cursor_line.saturating_sub(active_viewport_top) as u16;
@@ -1630,6 +1682,38 @@ fn centered_rect(area: Rect, width_pct: u16, height: u16) -> Rect {
     }
 }
 
+fn git_gutter_color(app: &App, mark: GutterMark) -> Color {
+    match mark {
+        GutterMark::Added => app.theme.ui.git_added,
+        GutterMark::Modified => app.theme.ui.git_modified,
+        GutterMark::Deleted => app.theme.ui.git_removed,
+    }
+}
+
+/// Paints the scrollback selection background over already-rendered terminal
+/// rows. `start`/`end` are inclusive absolute terminal rows.
+fn highlight_terminal_rows(
+    frame: &mut Frame,
+    area: Rect,
+    viewport_top: usize,
+    start: usize,
+    end: usize,
+    bg: Color,
+) {
+    let buf = frame.buffer_mut();
+    for y_off in 0..area.height {
+        let row = viewport_top + y_off as usize;
+        if row < start || row > end {
+            continue;
+        }
+        for x_off in 0..area.width {
+            if let Some(cell) = buf.cell_mut((area.x + x_off, area.y + y_off)) {
+                cell.set_bg(bg);
+            }
+        }
+    }
+}
+
 fn inset_rect(area: Rect, horizontal: u16, vertical: u16) -> Rect {
     let twice_horizontal = horizontal.saturating_mul(2);
     let twice_vertical = vertical.saturating_mul(2);
@@ -1649,6 +1733,7 @@ fn status_left_text(
     git_branch: Option<&str>,
     lsp_brief: &str,
     macro_recording: bool,
+    terminal_scrollback: bool,
     dired_clipboard: Option<&str>,
     dired_sort: Option<&str>,
     dired_filter: Option<&str>,
@@ -1659,6 +1744,9 @@ fn status_left_text(
     };
     if macro_recording {
         status.push_str(" | REC");
+    }
+    if terminal_scrollback {
+        status.push_str(" | SCROLLBACK");
     }
     if let Some(indicator) = dired_clipboard {
         status.push_str(" | ");
@@ -1703,10 +1791,31 @@ mod tests {
         assert_eq!(char_col_to_screen_col(&buffer, 0, 2), 5);
     }
 
+    fn status_text_with_flags(macro_recording: bool, terminal_scrollback: bool) -> String {
+        status_left_text(
+            "file.rs",
+            Some("main"),
+            "lsp:ready",
+            macro_recording,
+            terminal_scrollback,
+            None,
+            None,
+            None,
+        )
+    }
+
     #[test]
     fn status_text_includes_macro_recording_indicator() {
-        let status = status_left_text("file.rs", Some("main"), "lsp:ready", true, None, None, None);
+        let status = status_text_with_flags(true, false);
         assert!(status.contains("| REC"));
+        assert!(!status.contains("SCROLLBACK"));
+    }
+
+    #[test]
+    fn status_text_includes_terminal_scrollback_indicator() {
+        let status = status_text_with_flags(false, true);
+        assert!(status.contains("| SCROLLBACK"));
+        assert!(!status.contains("| REC"));
     }
 
     #[test]
@@ -1715,6 +1824,7 @@ mod tests {
             "*dired:/tmp*",
             Some("main"),
             "lsp:ready",
+            false,
             false,
             Some("Copy: file.txt"),
             Some("modified"),

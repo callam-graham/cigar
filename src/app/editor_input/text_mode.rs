@@ -6,8 +6,40 @@ pub(super) fn classify(
     key: KeyEvent,
     selecting: bool,
     viewport_rows: usize,
+    has_selection: bool,
 ) -> Option<EditorAction> {
     let action = match (key.code, key.modifiers) {
+        (KeyCode::Char(ch), m)
+            if ch.eq_ignore_ascii_case(&'d')
+                && m.contains(KeyModifiers::CONTROL)
+                && m.contains(KeyModifiers::SHIFT)
+                && !m.contains(KeyModifiers::ALT) =>
+        {
+            EditorAction::DuplicateLines
+        }
+        (KeyCode::Char(ch), m)
+            if ch.eq_ignore_ascii_case(&'k')
+                && m.contains(KeyModifiers::CONTROL)
+                && m.contains(KeyModifiers::SHIFT)
+                && !m.contains(KeyModifiers::ALT) =>
+        {
+            EditorAction::DeleteLines
+        }
+        (KeyCode::Up, m)
+            if m.contains(KeyModifiers::ALT)
+                && m.contains(KeyModifiers::SHIFT)
+                && !m.contains(KeyModifiers::CONTROL) =>
+        {
+            EditorAction::MoveLinesUp
+        }
+        (KeyCode::Down, m)
+            if m.contains(KeyModifiers::ALT)
+                && m.contains(KeyModifiers::SHIFT)
+                && !m.contains(KeyModifiers::CONTROL) =>
+        {
+            EditorAction::MoveLinesDown
+        }
+        (KeyCode::BackTab, _) => EditorAction::DedentRegion,
         (KeyCode::Char('s'), KeyModifiers::CONTROL) => EditorAction::SaveBuffer,
         (KeyCode::Char('x'), KeyModifiers::CONTROL) => EditorAction::Cut,
         (KeyCode::Char('c'), KeyModifiers::CONTROL) => EditorAction::Copy,
@@ -94,13 +126,14 @@ pub(super) fn classify(
         (KeyCode::Char('z'), m)
             if m.contains(KeyModifiers::CONTROL) && m.contains(KeyModifiers::ALT) =>
         {
-            EditorAction::CommentCurrentLine
+            EditorAction::ToggleCommentRegion
         }
         (KeyCode::Home, _) => EditorAction::MoveLineStart { selecting },
         (KeyCode::End, _) => EditorAction::MoveLineEnd { selecting },
         (KeyCode::Backspace, _) => EditorAction::Backspace,
         (KeyCode::Delete, _) => EditorAction::DeleteForward,
         (KeyCode::Enter, _) => EditorAction::InsertNewline,
+        (KeyCode::Tab, _) if has_selection => EditorAction::IndentRegion,
         (KeyCode::Tab, _) => EditorAction::InsertChar('\t'),
         (KeyCode::Char(ch), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
             if let Some(closing) = super::paired_closing_delimiter(ch) {

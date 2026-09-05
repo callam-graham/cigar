@@ -22,10 +22,24 @@ pub(super) fn classify_universal(key: KeyEvent) -> Option<EditorAction> {
 
 pub(super) fn classify_passthrough(key: KeyEvent) -> Option<EditorAction> {
     match (key.code, key.modifiers) {
-        (KeyCode::Char('v'), m)
-            if m.contains(KeyModifiers::CONTROL) && m.contains(KeyModifiers::SHIFT) =>
+        (KeyCode::Char(ch), m)
+            if ch.eq_ignore_ascii_case(&'v')
+                && m.contains(KeyModifiers::CONTROL)
+                && m.contains(KeyModifiers::SHIFT) =>
         {
             Some(EditorAction::TerminalPasteClipboard)
+        }
+        (KeyCode::Char(ch), m)
+            if ch.eq_ignore_ascii_case(&'c')
+                && m.contains(KeyModifiers::CONTROL)
+                && m.contains(KeyModifiers::SHIFT) =>
+        {
+            Some(EditorAction::TerminalCopySelection)
+        }
+        (KeyCode::Up, m)
+            if m.contains(KeyModifiers::CONTROL) && m.contains(KeyModifiers::SHIFT) =>
+        {
+            Some(EditorAction::TerminalScrollbackEnter)
         }
         _ => None,
     }

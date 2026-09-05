@@ -1740,6 +1740,172 @@ fn ctrl_alt_z_comments_unknown_file_type_with_hash_fallback() {
     assert_eq!(app.editor.current().text.to_string(), "# hello\n");
 }
 
+fn text_app(name: &str, text: &str) -> App {
+    let mut app = App::new().expect("app");
+    app.editor.current_mut().path = Some(PathBuf::from(name));
+    app.editor.current_mut().text = Rope::from_str(text);
+    app.editor.current_mut().set_cursor_line_col(0, 0);
+    app
+}
+
+#[test]
+fn ctrl_shift_d_duplicates_the_current_line_and_follows_the_cursor() {
+    let mut app = text_app("main.rs", "alpha\nbeta\n");
+    app.editor.current_mut().set_cursor_line_col(0, 2);
+
+    app.handle_key(key(
+        KeyCode::Char('D'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ));
+
+    assert_eq!(
+        app.editor.current().text.to_string(),
+        "alpha\nalpha\nbeta\n"
+    );
+    assert_eq!(app.editor.current().line_col(), (1, 2));
+    assert_eq!(app.status, "Duplicated 1 line(s)");
+}
+
+#[test]
+fn ctrl_shift_k_deletes_the_selected_lines_as_one_undo_step() {
+    let mut app = text_app("main.rs", "a\nb\nc\n");
+    app.editor.current_mut().set_primary_selection(0, 3);
+
+    app.handle_key(key(
+        KeyCode::Char('K'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ));
+
+    assert_eq!(app.editor.current().text.to_string(), "c\n");
+    assert_eq!(app.status, "Deleted 2 line(s)");
+
+    assert!(app.editor.current_mut().undo());
+    assert_eq!(app.editor.current().text.to_string(), "a\nb\nc\n");
+}
+
+#[test]
+fn alt_shift_arrows_move_lines_without_adding_cursors() {
+    let mut app = text_app("main.rs", "one\ntwo\nthree\n");
+    app.editor.current_mut().set_cursor_line_col(0, 1);
+
+    app.handle_key(key(KeyCode::Down, KeyModifiers::ALT | KeyModifiers::SHIFT));
+
+    assert_eq!(app.editor.current().text.to_string(), "two\none\nthree\n");
+    assert_eq!(app.editor.current().line_col(), (1, 1));
+    assert!(app.editor.current().secondary_cursors().is_empty());
+
+    app.handle_key(key(KeyCode::Up, KeyModifiers::ALT | KeyModifiers::SHIFT));
+
+    assert_eq!(app.editor.current().text.to_string(), "one\ntwo\nthree\n");
+    assert_eq!(app.editor.current().line_col(), (0, 1));
+}
+
+#[test]
+fn alt_arrows_without_shift_still_add_cursors() {
+    let mut app = text_app("main.rs", "one\ntwo\n");
+
+    app.handle_key(key(KeyCode::Down, KeyModifiers::ALT));
+
+    assert_eq!(app.editor.current().text.to_string(), "one\ntwo\n");
+    assert_eq!(app.editor.current().secondary_cursors().len(), 1);
+}
+
+#[test]
+fn move_line_refuses_to_leave_the_buffer_and_reports_it() {
+    let mut app = text_app("main.rs", "one\ntwo\n");
+
+    app.handle_key(key(KeyCode::Up, KeyModifiers::ALT | KeyModifiers::SHIFT));
+
+    assert_eq!(app.editor.current().text.to_string(), "one\ntwo\n");
+    assert_eq!(app.status, "Already at the first line");
+}
+
+#[test]
+fn tab_indents_and_shift_tab_dedents_the_selected_region() {
+    let mut app = text_app("main.rs", "fn main() {\nbody();\n}\n");
+    let len = app.editor.current().len_chars();
+    app.editor.current_mut().set_primary_selection(0, len);
+
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+
+    assert_eq!(
+        app.editor.current().text.to_string(),
+        "    fn main() {\n    body();\n    }\n"
+    );
+    assert_eq!(app.status, "Indented 3 line(s)");
+
+    app.handle_key(key(KeyCode::BackTab, KeyModifiers::SHIFT));
+
+    assert_eq!(
+        app.editor.current().text.to_string(),
+        "fn main() {\nbody();\n}\n"
+    );
+    assert_eq!(app.status, "Dedented 3 line(s)");
+}
+
+#[test]
+fn tab_without_a_selection_still_inserts_a_tab_character() {
+    let mut app = text_app("main.rs", "abc\n");
+    app.editor.current_mut().set_cursor_line_col(0, 0);
+
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+
+    assert_eq!(app.editor.current().text.to_string(), "\tabc\n");
+}
+
+#[test]
+fn ctrl_alt_z_toggles_comments_for_a_selected_region() {
+    let mut app = text_app("main.rs", "a\nb\nc\n");
+    app.editor.current_mut().set_primary_selection(0, 4);
+
+    app.handle_key(key(
+        KeyCode::Char('z'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ));
+
+    assert_eq!(app.editor.current().text.to_string(), "// a\n// b\nc\n");
+    assert_eq!(app.status, "Commented 2 line(s)");
+
+    app.handle_key(key(
+        KeyCode::Char('z'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ));
+
+    assert_eq!(app.editor.current().text.to_string(), "a\nb\nc\n");
+    assert_eq!(app.status, "Uncommented 2 line(s)");
+}
+
+#[test]
+fn structural_line_commands_are_available_from_the_command_list() {
+    let mut app = text_app("main.rs", "alpha\n");
+
+    app.run_command(CommandId::DuplicateLine);
+    assert_eq!(app.editor.current().text.to_string(), "alpha\nalpha\n");
+    assert_eq!(app.focus, Focus::Editor);
+
+    app.run_command(CommandId::MoveLineDown);
+    assert_eq!(app.editor.current().text.to_string(), "alpha\nalpha\n");
+
+    app.run_command(CommandId::DeleteLine);
+    assert_eq!(app.editor.current().text.to_string(), "alpha\n");
+}
+
+#[test]
+fn structural_line_commands_refuse_non_text_buffers() {
+    let mut app = App::new().expect("app");
+    app.editor.current_mut().major_mode = MajorMode::Terminal(crate::editor::TerminalState {
+        shell_name: "sh".to_string(),
+        exited: false,
+        last_update: None,
+    });
+    let before = app.editor.current().text.to_string();
+
+    app.run_command(CommandId::DuplicateLine);
+
+    assert_eq!(app.editor.current().text.to_string(), before);
+    assert_eq!(app.status, "Current buffer is not a text buffer");
+}
+
 #[test]
 fn debounced_lsp_change_sends_latest_buffer_state_once_flushed() {
     let mut app = App::new().expect("app");
@@ -1883,6 +2049,398 @@ fn kill_buffer_flow_prompts_before_closing_live_terminal() {
     app.resolve_kill_terminal_confirmation('n');
     assert_eq!(app.focus, Focus::Editor);
     assert!(app.editor.find_buffer_index_by_id(terminal_id).is_some());
+}
+
+#[cfg(not(windows))]
+fn pump_terminal_until_lines(app: &mut App, buffer_id: usize, wanted: usize) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        app.poll_terminal_sessions();
+        if app
+            .terminal_line_count_for_buffer(buffer_id)
+            .unwrap_or_default()
+            >= wanted
+        {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+#[test]
+fn terminal_scrollback_consumes_keys_instead_of_forwarding_them_to_the_pty() {
+    let mut app = App::new().expect("app");
+    app.open_terminal_from_command(crate::app::terminal::TerminalCommand::DefaultShell)
+        .expect("open terminal");
+
+    app.enter_terminal_scrollback();
+
+    assert!(app.terminal_scrollback_is_active());
+    assert_eq!(app.status, TERMINAL_SCROLLBACK_HINT);
+
+    // Navigation and unmapped keys are handled by the editor, not sent to the
+    // shell; the scrollback hint is re-shown for anything unmapped.
+    for code in [
+        KeyCode::Up,
+        KeyCode::Down,
+        KeyCode::PageUp,
+        KeyCode::PageDown,
+        KeyCode::Home,
+        KeyCode::End,
+        KeyCode::Char('x'),
+    ] {
+        app.handle_key(key(code, KeyModifiers::NONE));
+        assert!(
+            app.terminal_scrollback_is_active(),
+            "{code:?} left scrollback"
+        );
+    }
+    assert_eq!(app.status, TERMINAL_SCROLLBACK_HINT);
+
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+
+    assert!(!app.terminal_scrollback_is_active());
+    assert_eq!(app.status, "Terminal live input");
+
+    // Back in live mode the same key is routed to the PTY instead.
+    app.handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE));
+    assert_ne!(app.status, TERMINAL_SCROLLBACK_HINT);
+}
+
+#[test]
+fn terminal_scrollback_leaves_reserved_editor_keys_working() {
+    let mut app = App::new().expect("app");
+    app.open_terminal_from_command(crate::app::terminal::TerminalCommand::DefaultShell)
+        .expect("open terminal");
+    app.enter_terminal_scrollback();
+
+    app.handle_key(key(KeyCode::Char('q'), KeyModifiers::CONTROL));
+
+    assert_eq!(
+        app.focus,
+        Focus::Minibuffer(MinibufferMode::ConfirmQuitTerminal)
+    );
+    app.resolve_quit_terminal_confirmation(false);
+}
+
+#[test]
+fn terminal_scrollback_and_copy_require_a_terminal_buffer() {
+    let mut app = App::new().expect("app");
+
+    app.run_command(CommandId::TerminalScrollback);
+
+    assert!(!app.terminal_scrollback_is_active());
+    assert_eq!(app.status, "Current buffer is not a terminal buffer");
+
+    app.run_command(CommandId::TerminalCopyScreen);
+
+    assert_eq!(app.status, "Current buffer is not a terminal buffer");
+}
+
+/// Opens a terminal that prints `l1`, `l2`, `l3` and waits for the output,
+/// with a stub OS clipboard installed. Returns the terminal buffer id.
+#[cfg(not(windows))]
+fn open_three_line_terminal(app: &mut App, copied: Rc<RefCell<Vec<String>>>) -> usize {
+    app.system_clipboard = Box::new(StubSystemClipboard {
+        copied,
+        pasted: Rc::new(RefCell::new(Ok(String::new()))),
+    });
+    // No frame is drawn in tests, so the viewport size has to be set by hand.
+    app.viewport_rows = 5;
+    let cwd = app.root_dir.clone();
+    app.open_terminal(
+        crate::app::terminal::TerminalCommand::Program {
+            program: "sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "printf 'l1\\r\\nl2\\r\\nl3\\r\\n'".to_string(),
+            ],
+        },
+        cwd,
+    )
+    .expect("open terminal");
+    let buffer_id = app.editor.current().id;
+    assert!(
+        pump_terminal_until_lines(app, buffer_id, 4),
+        "terminal never produced the expected output"
+    );
+    buffer_id
+}
+
+#[cfg(not(windows))]
+#[test]
+fn terminal_scrollback_selection_copies_rows_to_both_clipboards() {
+    let copied = Rc::new(RefCell::new(Vec::new()));
+    let mut app = App::new().expect("app");
+    let buffer_id = open_three_line_terminal(&mut app, copied.clone());
+
+    app.enter_terminal_scrollback();
+    app.handle_key(key(KeyCode::Home, KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('v'), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+
+    assert_eq!(app.terminal_scrollback_selection(buffer_id), Some((0, 2)));
+
+    app.handle_key(key(KeyCode::Char('c'), KeyModifiers::NONE));
+
+    assert_eq!(app.clipboard.text.text, "l1\nl2\nl3");
+    assert_eq!(copied.borrow().as_slice(), &[String::from("l1\nl2\nl3")]);
+    assert_eq!(app.status, "Copied 3 terminal line(s)");
+}
+
+#[cfg(not(windows))]
+#[test]
+fn ctrl_shift_c_without_a_selection_copies_the_visible_terminal_screen() {
+    let copied = Rc::new(RefCell::new(Vec::new()));
+    let mut app = App::new().expect("app");
+    open_three_line_terminal(&mut app, copied.clone());
+
+    app.handle_key(key(
+        KeyCode::Char('C'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ));
+
+    // Trailing blank rows of the visible screen are trimmed off.
+    assert_eq!(app.clipboard.text.text, "l1\nl2\nl3");
+    assert_eq!(copied.borrow().as_slice(), &[String::from("l1\nl2\nl3")]);
+    assert_eq!(app.status, "Copied 3 terminal line(s)");
+    assert!(!app.terminal_scrollback_is_active());
+}
+
+#[cfg(not(windows))]
+#[test]
+fn terminal_scrollback_cursor_row_alone_is_not_treated_as_a_selection() {
+    let copied = Rc::new(RefCell::new(Vec::new()));
+    let mut app = App::new().expect("app");
+    let buffer_id = open_three_line_terminal(&mut app, copied.clone());
+
+    app.enter_terminal_scrollback();
+    app.handle_key(key(KeyCode::Home, KeyModifiers::NONE));
+    // The cursor row is highlighted, but nothing is anchored yet.
+    assert_eq!(app.terminal_scrollback_selection(buffer_id), Some((0, 0)));
+
+    app.handle_key(key(KeyCode::Char('c'), KeyModifiers::NONE));
+
+    assert_eq!(app.clipboard.text.text, "l1\nl2\nl3");
+}
+
+#[test]
+fn git_gutter_marks_modified_and_added_lines_for_tracked_files() {
+    let dir = init_committed_repo();
+    let path = dir.join("tracked.txt");
+
+    let mut app = App::new().expect("app");
+    app.open_path(&path).expect("open tracked file");
+    let buffer_id = app.editor.current().id;
+
+    app.refresh_git_gutter();
+
+    // Tracked and unchanged: the gutter column exists but stays blank.
+    assert!(app.has_git_gutter(buffer_id));
+    let marks = app.git_gutter_row_marks(buffer_id, 0, 2);
+    assert_eq!(marks, vec![None, None]);
+
+    app.editor.current_mut().replace_text("ONE\ntwo\n", true);
+    // The refresh is debounced; clear the throttle so the test does not sleep.
+    app.git_gutter_last_request = None;
+    app.refresh_git_gutter();
+
+    let marks = app.git_gutter_row_marks(buffer_id, 0, 3);
+    assert_eq!(marks[0], Some(GutterMark::Modified));
+    assert_eq!(marks[1], Some(GutterMark::Added));
+    assert_eq!(marks[2], None);
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_gutter_marks_the_seam_left_by_deleted_lines() {
+    let dir = init_committed_repo();
+    let path = dir.join("tracked.txt");
+    fs::write(&path, "one\ntwo\nthree\n").expect("extend tracked");
+    run_git(&dir, &["commit", "-am", "grow"]);
+
+    let mut app = App::new().expect("app");
+    app.open_path(&path).expect("open tracked file");
+    let buffer_id = app.editor.current().id;
+    app.editor.current_mut().replace_text("one\nthree\n", true);
+
+    app.refresh_git_gutter();
+
+    let marks = app.git_gutter_row_marks(buffer_id, 0, 2);
+    assert_eq!(marks[0], Some(GutterMark::Deleted));
+    assert_eq!(marks[1], None);
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_gutter_cache_is_invalidated_and_recomputed() {
+    let dir = init_committed_repo();
+    let path = dir.join("tracked.txt");
+
+    let mut app = App::new().expect("app");
+    app.open_path(&path).expect("open tracked file");
+    let buffer_id = app.editor.current().id;
+    app.refresh_git_gutter();
+    assert!(app.has_git_gutter(buffer_id));
+
+    // Git operations move the baseline, so the cache is dropped wholesale.
+    app.invalidate_git_gutter_cache();
+    assert!(!app.has_git_gutter(buffer_id));
+
+    app.refresh_git_gutter();
+    assert!(app.has_git_gutter(buffer_id));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_gutter_command_toggles_the_gutter_off_and_on() {
+    let dir = init_committed_repo();
+    let path = dir.join("tracked.txt");
+
+    let mut app = App::new().expect("app");
+    app.open_path(&path).expect("open tracked file");
+    let buffer_id = app.editor.current().id;
+    app.refresh_git_gutter();
+    assert!(app.has_git_gutter(buffer_id));
+
+    app.run_command(CommandId::GitGutter);
+
+    assert_eq!(app.status, "Git gutter disabled");
+    assert!(!app.has_git_gutter(buffer_id));
+    assert!(app.git_gutter_row_marks(buffer_id, 0, 4).is_empty());
+
+    app.run_command(CommandId::GitGutter);
+    app.refresh_git_gutter();
+
+    assert_eq!(app.status, "Git gutter enabled");
+    assert!(app.has_git_gutter(buffer_id));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_gutter_is_absent_for_untracked_files() {
+    let dir = init_committed_repo();
+    let path = dir.join("untracked.txt");
+    fs::write(&path, "hello\n").expect("write untracked file");
+
+    let mut app = App::new().expect("app");
+    app.open_path(&path).expect("open untracked file");
+    let buffer_id = app.editor.current().id;
+
+    app.refresh_git_gutter();
+
+    assert!(!app.has_git_gutter(buffer_id));
+    assert!(app.git_gutter_row_marks(buffer_id, 0, 4).is_empty());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_gutter_is_never_computed_for_non_text_buffers() {
+    let mut app = App::new().expect("app");
+    app.editor.current_mut().major_mode = MajorMode::Terminal(crate::editor::TerminalState {
+        shell_name: "sh".to_string(),
+        exited: false,
+        last_update: None,
+    });
+    let buffer_id = app.editor.current().id;
+
+    app.refresh_git_gutter();
+
+    assert!(!app.has_git_gutter(buffer_id));
+    assert!(app.git_gutter_row_marks(buffer_id, 0, 4).is_empty());
+}
+
+#[test]
+fn project_search_returns_matches_and_caches_the_walked_file_list() {
+    let tmp = unique_tmp_dir();
+    fs::write(tmp.join("hay.txt"), "nothing\nneedle here\n").expect("write hay");
+    fs::write(tmp.join("chaff.txt"), "nothing\n").expect("write chaff");
+
+    let mut app = App::new().expect("app");
+    app.root_dir = tmp.clone();
+    app.minibuffer.input = "needle".to_string();
+
+    let results = app.ripgrep_candidates();
+
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].label, "hay.txt:2");
+    assert_eq!(results[0].annotation, "needle here");
+    let CandidateAction::Ripgrep { path, line, col } = &results[0].action else {
+        panic!("expected a ripgrep candidate");
+    };
+    assert!(path.ends_with("hay.txt"));
+    assert_eq!((*line, *col), (2, 1));
+
+    // The background walk feeds the shared project file cache.
+    let cached = app.project_files_cache.clone().expect("file cache");
+    assert!(cached.iter().any(|path| path.ends_with("chaff.txt")));
+    // A repeated query is served straight from the result cache.
+    assert_eq!(app.ripgrep_candidates().len(), 1);
+
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn project_search_queues_only_the_newest_query_while_one_is_in_flight() {
+    let mut app = App::new().expect("app");
+    app.project_search_inflight = Some("ne".to_string());
+
+    app.request_project_search("nee".to_string());
+    app.request_project_search("need".to_string());
+    app.request_project_search("needl".to_string());
+
+    assert_eq!(app.project_search_inflight.as_deref(), Some("ne"));
+    assert_eq!(app.project_search_pending.as_deref(), Some("needl"));
+}
+
+#[test]
+fn stale_project_search_results_never_overwrite_newer_ones() {
+    let mut app = App::new().expect("app");
+    app.ripgrep_cache_query = Some("fresh".to_string());
+    app.ripgrep_cache_results = vec![Candidate {
+        label: "kept".to_string(),
+        annotation: String::new(),
+        action: CandidateAction::File(PathBuf::from("kept.txt")),
+    }];
+    let root = app.root_dir.clone();
+    let stale_generation = app.project_search_generation.wrapping_sub(1);
+
+    let applied = app.apply_project_search_result(
+        stale_generation,
+        "stale".to_string(),
+        root,
+        ProjectSearchOutcome {
+            files: Vec::new(),
+            results: Vec::new(),
+        },
+    );
+
+    assert!(!applied);
+    assert_eq!(app.ripgrep_cache_query.as_deref(), Some("fresh"));
+    assert_eq!(app.ripgrep_cache_results.len(), 1);
+}
+
+#[test]
+fn project_search_invalidation_cancels_in_flight_and_pending_queries() {
+    let mut app = App::new().expect("app");
+    app.project_search_inflight = Some("old".to_string());
+    app.project_search_pending = Some("older".to_string());
+    app.ripgrep_cache_query = Some("old".to_string());
+    let generation = app.project_search_generation;
+
+    app.invalidate_ripgrep_cache();
+
+    assert!(app.project_search_inflight.is_none());
+    assert!(app.project_search_pending.is_none());
+    assert!(app.ripgrep_cache_query.is_none());
+    assert!(app.ripgrep_cache_results.is_empty());
+    assert_ne!(app.project_search_generation, generation);
 }
 
 #[test]

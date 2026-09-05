@@ -19,6 +19,37 @@
 - `F8`: Kill-buffer picker (tag buffers, then close with save prompts for unsaved)
 - `M-x dired`: Open dired command (same behavior as `Ctrl+Alt+Shift+D`)
 
+## Structural Line Editing
+All structural line commands work in `Text` mode only, act on the selected line
+span (or the cursor line when there is no selection), and are a single undo step.
+- `Ctrl+Shift+D`: Duplicate the current line or the selected lines below themselves
+- `Ctrl+Shift+K`: Delete the current line or the selected lines
+- `Alt+Shift+Up` / `Alt+Shift+Down`: Move the current line or the selected lines up / down
+- `Tab` (with an active selection): Indent the selected lines by one indent unit
+- `Shift+Tab`: Dedent the current line or the selected lines by one indent unit
+- `Ctrl+Alt+Z`: Comment or uncomment the current line or the selected lines using a
+  file-type-aware comment token (fallback `#`); the region is uncommented only when
+  every non-blank line in it is already commented
+- The indent unit is inferred from the indentation above the region (a tab wins over
+  spaces), falling back to the file-type preference and then to four spaces
+- Blank lines are skipped when indenting and commenting, and keep their position
+- Equivalent commands: `M-x duplicate-line`, `M-x delete-line`, `M-x move-line-up`,
+  `M-x move-line-down`, `M-x indent-region`, `M-x dedent-region`, `M-x comment-region`
+- The `Ctrl+Shift+...` bindings need a terminal that reports `Shift` together with
+  `Ctrl` (the same requirement as the existing `Ctrl+Shift+Z` redo binding); the
+  `M-x` commands always work
+
+## Git Gutter
+- Text buffers backed by a file inside a git repository show a change marker column
+  (marker plus one separator column) between the line numbers and the text
+- `+` added line, `~` modified line, `_` one or more lines deleted at that seam
+- The baseline is the committed `HEAD` blob, falling back to the staged index blob for
+  files that exist only in the index; untracked and binary files get no gutter
+- Markers are computed on a background worker against the in-memory buffer text, so
+  they update as you type without blocking the UI
+- `M-x git-gutter`: Toggle the gutter on/off for all text buffers
+- No gutter is shown in terminal, dired, agenda, git status, or git diff buffers
+
 ## Major Modes
 - `Text` mode: Existing editing keybindings and text operations
 - Markdown files do not auto-pair single quotes
@@ -104,8 +135,33 @@
 - On Linux, `M-x terminal` prefers `nu` when the `nu` command is available; otherwise it falls back to the normal default shell
 - Most keys are sent directly to the terminal process instead of editing the buffer
 - Reserved editor keys in terminal buffers: `Alt+X`, `F4`, `F5`, `F7`, `F8`, `Ctrl+Q`
+- `Ctrl+Left` / `Ctrl+Right`: Send word-backward / word-forward movement to the terminal
 - `Ctrl+Shift+V`: Paste the editor clipboard into the terminal
+- `Ctrl+Shift+C`: Copy the scrollback selection, or the visible screen when nothing is
+  selected, into both the editor clipboard and the OS clipboard
+- `Ctrl+Shift+Up` (or `M-x terminal-scrollback`): Enter scrollback navigation mode
 - Terminal buffers are not file-backed and cannot be saved
+
+### Terminal Scrollback Mode
+While scrollback is active every key is handled by the editor, so navigation never
+reaches the running program. The reserved editor keys above still work, and the
+status line shows `SCROLLBACK`.
+- `Up` / `Down`: Move the scrollback cursor one row
+- `PageUp` / `PageDown`: Move the scrollback cursor one screen
+- `Home` / `End`: Jump to the oldest / newest scrollback row
+- `v`: Start or clear a row selection anchored at the scrollback cursor
+- `c`, `Ctrl+Shift+C` (or `M-x terminal-copy`): Copy the selection, or the visible
+  screen when nothing is selected, to the editor and OS clipboards
+- `Esc` or `q`: Return to live terminal input
+- Any other key re-shows the scrollback hint instead of being forwarded to the shell
+- The scrollback cursor row is highlighted for orientation; only `v` starts a real
+  selection, so `c` without `v` still copies the visible screen
+- The viewport is frozen while scrollback is open: new shell output keeps arriving but
+  does not scroll the view away from where you are reading
+- Rows are addressed in the same coordinate space the terminal renders with, so the
+  selection can span scrollback and the live screen
+- Limitation: the scrollback ring is bounded, so very old rows are dropped while
+  scrollback is open and row indices shift with them
 
 ## Git Status Mode
 - `M-x git-status`: Open the git porcelain for the repository containing the current file/directory
@@ -228,7 +284,16 @@ Press `Ctrl+Alt+C`, then one of:
 - `M-x show-keybinds`: Show the current-buffer keybinding popup
 - `M-x keybindings`: Open the full keybinding manual in a read-only buffer (also `F1`)
 - `M-x terminal`: Open a terminal buffer using the default shell
+- `M-x terminal-scrollback`: Enter terminal scrollback navigation mode
+- `M-x terminal-copy`: Copy the terminal selection or visible screen to the clipboard
 - `M-x git-status`: Open a Magit-style git status buffer for the current repository
+- `M-x git-gutter`: Toggle the git change gutter for text buffers
+- `M-x duplicate-line` / `M-x delete-line`: Duplicate / delete the current line or selection
+- `M-x move-line-up` / `M-x move-line-down`: Move the current line or selection
+- `M-x indent-region` / `M-x dedent-region`: Indent / dedent the current line or selection
+- `M-x comment-region`: Comment or uncomment the current line or selection
+- `consult-ripgrep` scans the project on a background worker; results stream in as they
+  are found and stale results from superseded queries are discarded
 
 ## Minibuffer
 - `Enter`: Accept current input/selection

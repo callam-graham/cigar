@@ -1520,6 +1520,24 @@ fn worktree_stat(full_path: PathBuf) -> Result<gix::index::entry::Stat> {
     Ok(gix::index::entry::Stat::from_fs(&metadata)?)
 }
 
+/// Baseline text the editor gutter diffs against: the committed `HEAD` blob,
+/// falling back to the staged index blob for files that only exist in the
+/// index. `Ok(None)` means the path is untracked or not diffable as text.
+pub(crate) fn gutter_baseline_text(repo_root: &Path, rel_path: &Path) -> Result<Option<String>> {
+    let repo = gix::discover(repo_root)?;
+    let bytes = match head_blob_bytes(&repo, rel_path)? {
+        Some(bytes) => Some(bytes),
+        None => index_blob_bytes(&repo, rel_path)?,
+    };
+    let Some(bytes) = bytes else {
+        return Ok(None);
+    };
+    if is_binary(&bytes) {
+        return Ok(None);
+    }
+    Ok(String::from_utf8(bytes).ok())
+}
+
 fn head_blob_bytes(repo: &gix::Repository, rel_path: &Path) -> Result<Option<Vec<u8>>> {
     let head_tree_id = repo.head_tree_id_or_empty()?.detach();
     tree_blob_bytes(repo, head_tree_id, rel_path)
@@ -1747,7 +1765,7 @@ fn is_binary(bytes: &[u8]) -> bool {
     bytes.contains(&0)
 }
 
-fn split_lines(text: &str) -> Vec<String> {
+pub(crate) fn split_lines(text: &str) -> Vec<String> {
     if text.is_empty() {
         Vec::new()
     } else {
@@ -1758,13 +1776,13 @@ fn split_lines(text: &str) -> Vec<String> {
 }
 
 #[derive(Clone, Debug)]
-enum DiffOp {
+pub(crate) enum DiffOp {
     Equal(String),
     Delete(String),
     Insert(String),
 }
 
-fn diff_lines(old: &[String], new: &[String]) -> Vec<DiffOp> {
+pub(crate) fn diff_lines(old: &[String], new: &[String]) -> Vec<DiffOp> {
     if old.len().saturating_mul(new.len()) > 200_000 {
         let mut ops = old.iter().cloned().map(DiffOp::Delete).collect::<Vec<_>>();
         ops.extend(new.iter().cloned().map(DiffOp::Insert));

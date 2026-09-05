@@ -45,6 +45,9 @@ High-level orchestration of editor behavior.
   - text-mode bindings
   - dired-mode bindings.
 - Handles macro toggle/run input and macro event replay.
+- Terminal buffers route through `handle_terminal_key`, which checks reserved editor
+  keys, then terminal scrollback mode (which consumes every key), then terminal-only
+  passthrough bindings, and only then forwards the key to the PTY.
 - Key classification is split into dedicated submodules under `src/app/editor_input/`:
   - `universal_mode.rs`
   - `text_mode.rs`
@@ -65,6 +68,20 @@ High-level orchestration of editor behavior.
   - per-pane buffer mapping and viewport tracking
   - active pane focus movement and split open/close flows
   - pane normalization when buffers are removed.
+
+- `src/app/git_gutter.rs`
+- Git change markers for text buffers:
+  - repository discovery for a buffer path
+  - diff of the git baseline (`HEAD` blob, then staged index blob) against the
+    in-memory buffer text
+  - mapping of diff ops onto a sparse `line -> GutterMark` map
+    (`Added` / `Modified` / `Deleted`)
+- Identical leading/trailing lines are trimmed before diffing. This is required for
+  correctness, not just speed: `git_status::diff_lines` degrades to
+  "delete everything, insert everything" once `old.len() * new.len() > 200_000`,
+  which would otherwise mark every line of any file over a few hundred lines.
+- Contains no `App` state so it can run on a background worker; the app schedules it
+  and receives results via `AppEvent::GitGutterReady`.
 
 - `src/app/helpers.rs`
 - Utility helpers used by app logic:
@@ -110,10 +127,13 @@ Ratatui rendering layer.
 - Uses dired-specific row rendering for dired buffers (icons, extension-based colors, optional details columns).
 - Suppresses line-number gutter for dired buffers.
 - Text buffers can render line numbers in three modes: `none` (default), `relative`, or `absolute`.
+- Text buffers can render a two-column git change gutter between the line-number gutter and the text, driven entirely by `App::has_git_gutter` / `App::git_gutter_row_marks`.
+- Terminal buffers render a scrollback row selection by repainting the selection background over the already-drawn rows, and suppress the terminal cursor while scrollback is active.
 - Renders dired rows without a heading row; entries start at the first line.
 - Highlights the active dired row instead of rendering a terminal cursor/marker in dired.
 - Uses theme-driven editor background and status/minibuffer styling.
 - Shows `REC` in the status line while macro recording is active.
+- Shows `SCROLLBACK` in the status line while terminal scrollback mode is active.
 - In dired buffers, status line can show staged file clipboard state (`Copy: ...` / `Cut: ...`).
 - Renders the read-only keybindings manual with styled title/section/entry/note rows; entry key and description columns come from `app::keybindings`, so rendered text always matches the buffer text.
 
@@ -168,6 +188,9 @@ Syntax highlighting engine.
 - Dired-focused app tests: `src/app/tests/dired.rs`
 - Keybinding-manual tests: `src/app/tests/keybindings.rs`
 - Dired unit tests for row/goto helpers: `src/app/dired.rs` (`#[cfg(test)]` module).
+- Editing-semantics unit tests (including structural line editing): `src/editor.rs`.
+- Git gutter diff-mapping unit tests: `src/app/git_gutter.rs`.
+- Terminal screen/key-encoding unit tests: `src/app/terminal.rs`.
 
 ## Runtime Data Flow (high-level)
 1. `main` creates `App` and enters app run loop.
@@ -198,6 +221,50 @@ Syntax highlighting engine.
 - Keep dired rendering-only concerns in `src/ui.rs`; avoid moving file operation semantics into UI.
 - LSP protocol handling changes belong in `src/lsp.rs`; keep app layer on domain-level operations.
 - Keep pane/split invariants in `src/app/panes.rs` (avoid duplicating pane-selection logic in UI/input modules).
+- Anything that walks the filesystem or reads git objects for a whole project must run
+  off the UI thread and report back through `AppEvent`; never block the run loop on it.
+
+## Background Work Invariants
+- Long-running work is dispatched to `std::thread::spawn` and delivered as an `AppEvent`
+  on `app_event_tx`; the run loop applies it and requests a redraw.
+- Every background flow carries a monotonically increasing generation counter. Results
+  whose generation no longer matches the app's current generation are discarded, so a
+  slow worker can never overwrite newer state.
+- Under `#[cfg(test)]` these flows run inline instead of spawning a thread, so tests stay
+  deterministic without needing to pump the event channel.
+- Current background flows: git status refresh, `consult-ripgrep` project search, and
+  git gutter marker computation.
+
+## Project Search Invariants
+- `consult-ripgrep` never scans the filesystem on the UI thread. `ripgrep_candidates`
+  returns the cached results for the last completed query and schedules a new search.
+- At most one search runs at a time; a newer query while one is in flight replaces the
+  single pending slot, so only the latest query is queued.
+- Completed searches also refresh `project_files_cache` when they walked the app root,
+  so `consult-find` benefits from the background walk.
+- Known limitation: `consult-find`'s own first walk (`project_file_paths`) is still
+  synchronous when the cache is cold.
+
+## Git Gutter Invariants
+- Markers are only computed for `MajorMode::Text` buffers that have a path; terminal,
+  dired, agenda, git status and git diff buffers never reserve a gutter column.
+- Cache entries are keyed by buffer id and validated against `(path, text_revision)`;
+  a mismatch schedules a refresh, debounced by `GIT_GUTTER_DEBOUNCE_MS`.
+- Cache entries for closed buffers are dropped each frame.
+- `invalidate_git_gutter_cache` is called after a git status refresh lands, because
+  repository operations can move the baseline the gutter diffs against.
+- `Some(empty map)` means "tracked, no changes" (a blank gutter column is reserved);
+  `None` means "no gutter" (untracked, binary, or outside a repository).
+
+## Terminal Scrollback Invariants
+- Scrollback state is per terminal buffer id and is only active while that buffer is
+  focused; it is inert (and invisible) for every other buffer.
+- While scrollback is active `handle_terminal_key` consumes every key that is not a
+  reserved editor key, so navigation can never reach the PTY.
+- Scrollback owns the viewport: `ensure_cursor_visible` defers to
+  `ensure_terminal_scrollback_visible`, so live output cannot scroll the view.
+- Scrollback rows use the same absolute coordinate space as terminal rendering
+  (scrollback rows first, then live screen rows).
 
 ## Dired Behavior Invariants
 - Dired uses one shared buffer instance across directories (single-dired-buffer invariant).

@@ -10,7 +10,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use ratatui::buffer::Buffer as FrameBuffer;
 use ratatui::layout::Rect;
@@ -434,6 +434,35 @@ impl TerminalScreen {
             cursor_col: self.current().cursor_col,
             line_count,
         }
+    }
+
+    /// Plain text for `count` rows starting at absolute row `start`. Rows are
+    /// addressed exactly like rendering does, so scrollback and the live screen
+    /// share one coordinate space.
+    fn plain_lines(&self, start: usize, count: usize) -> Vec<String> {
+        let visible_end = self.visible_end();
+        let scrollback_len = if self.alternate_active {
+            0
+        } else {
+            self.scrollback.len()
+        };
+        let current = self.current();
+        let mut lines = Vec::with_capacity(count);
+        for offset in 0..count {
+            let row_index = start + offset;
+            let row = if !self.alternate_active && row_index < scrollback_len {
+                Some(self.scrollback[row_index].as_slice())
+            } else {
+                let visible_row = row_index.saturating_sub(scrollback_len);
+                if visible_row < visible_end {
+                    current.cells.get(visible_row).map(Vec::as_slice)
+                } else {
+                    None
+                }
+            };
+            lines.push(row.map(plain_terminal_row).unwrap_or_default());
+        }
+        lines
     }
 
     #[cfg(test)]
@@ -1201,6 +1230,11 @@ impl TerminalSession {
         &self.last_view
     }
 
+    /// Plain text of the requested rows, used by scrollback copy-out.
+    pub fn text_lines(&self, start: usize, count: usize) -> Vec<String> {
+        self.screen.plain_lines(start, count)
+    }
+
     pub fn render_into(&self, buf: &mut FrameBuffer, area: Rect, start: usize, left: usize) {
         self.screen.render_into(buf, area, start, left);
     }
@@ -1367,6 +1401,10 @@ pub fn terminal_exited_state(buffer: &mut crate::editor::Buffer, exited: bool) {
 }
 
 pub fn encode_key(key: KeyEvent) -> Vec<u8> {
+    if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+        return Vec::new();
+    }
+
     let mut out = Vec::new();
     if key.modifiers.contains(KeyModifiers::ALT)
         && !matches!(key.code, KeyCode::Esc)
@@ -1378,6 +1416,12 @@ pub fn encode_key(key: KeyEvent) -> Vec<u8> {
     match key.code {
         KeyCode::Backspace => out.push(0x7f),
         KeyCode::Enter => out.push(b'\r'),
+        KeyCode::Left if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            encode_ctrl_arrow(&mut out, b'D', key.modifiers)
+        }
+        KeyCode::Right if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            encode_ctrl_arrow(&mut out, b'C', key.modifiers)
+        }
         KeyCode::Left => out.extend_from_slice(b"\x1b[D"),
         KeyCode::Right => out.extend_from_slice(b"\x1b[C"),
         KeyCode::Up => out.extend_from_slice(b"\x1b[A"),
@@ -1404,6 +1448,17 @@ pub fn encode_key(key: KeyEvent) -> Vec<u8> {
         _ => {}
     }
     out
+}
+
+fn encode_ctrl_arrow(out: &mut Vec<u8>, direction: u8, modifiers: KeyModifiers) {
+    let mut modifier = 5;
+    if modifiers.contains(KeyModifiers::SHIFT) {
+        modifier += 1;
+    }
+    if modifiers.contains(KeyModifiers::ALT) {
+        modifier += 2;
+    }
+    out.extend_from_slice(format!("\x1b[1;{modifier}{}", direction as char).as_bytes());
 }
 
 fn control_char(ch: char) -> Option<u8> {
@@ -1433,6 +1488,13 @@ fn trimmed_row_len(row: &[TerminalCell]) -> usize {
         .rposition(|cell| cell.ch != ' ')
         .map(|idx| idx + 1)
         .unwrap_or(0)
+}
+
+fn plain_terminal_row(row: &[TerminalCell]) -> String {
+    row[..trimmed_row_len(row)]
+        .iter()
+        .map(|cell| cell.ch)
+        .collect()
 }
 
 #[cfg(test)]
@@ -1594,6 +1656,60 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_horizontal_arrows_encode_word_movement() {
+        let left = encode_key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
+        let right = encode_key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL));
+
+        assert_eq!(left, b"\x1b[1;5D".to_vec());
+        assert_eq!(right, b"\x1b[1;5C".to_vec());
+    }
+
+    #[test]
+    fn ctrl_horizontal_arrows_preserve_shift_and_alt_modifiers() {
+        let ctrl_shift = encode_key(KeyEvent::new(
+            KeyCode::Left,
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        let ctrl_alt = encode_key(KeyEvent::new(
+            KeyCode::Right,
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        let ctrl_alt_shift = encode_key(KeyEvent::new(
+            KeyCode::Left,
+            KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT,
+        ));
+
+        assert_eq!(ctrl_shift, b"\x1b[1;6D".to_vec());
+        assert_eq!(ctrl_alt, b"\x1b[1;7C".to_vec());
+        assert_eq!(ctrl_alt_shift, b"\x1b[1;8D".to_vec());
+    }
+
+    #[test]
+    fn horizontal_arrow_encoding_preserves_existing_non_control_behavior() {
+        let plain = encode_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        let shifted = encode_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+        let alt = encode_key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT));
+
+        assert_eq!(plain, b"\x1b[D".to_vec());
+        assert_eq!(shifted, b"\x1b[C".to_vec());
+        assert_eq!(alt, b"\x1b\x1b[D".to_vec());
+    }
+
+    #[test]
+    fn enhanced_keyboard_event_kinds_forward_press_and_repeat_only() {
+        let press =
+            KeyEvent::new_with_kind(KeyCode::Right, KeyModifiers::CONTROL, KeyEventKind::Press);
+        let repeat =
+            KeyEvent::new_with_kind(KeyCode::Right, KeyModifiers::CONTROL, KeyEventKind::Repeat);
+        let release =
+            KeyEvent::new_with_kind(KeyCode::Right, KeyModifiers::CONTROL, KeyEventKind::Release);
+
+        assert_eq!(encode_key(press), b"\x1b[1;5C".to_vec());
+        assert_eq!(encode_key(repeat), b"\x1b[1;5C".to_vec());
+        assert!(encode_key(release).is_empty());
+    }
+
+    #[test]
     fn terminal_screen_handles_carriage_return() {
         let mut screen = TerminalScreen::new(4, 8);
         screen.process(b"hello\rxy");
@@ -1609,6 +1725,37 @@ mod tests {
         screen.process(b"main\x1b[?1049halt\x1b[?1049l");
         let lines = screen.render_lines(0, 1);
         assert_eq!(lines[0].spans[0].content.as_ref(), "main");
+    }
+
+    #[test]
+    fn plain_lines_expose_scrollback_and_live_rows_in_one_coordinate_space() {
+        let mut screen = TerminalScreen::new(2, 8);
+        screen.process(b"one\r\ntwo\r\nthree\r\nfour");
+
+        // Two rows scrolled off into scrollback, two rows still on screen.
+        assert_eq!(screen.scrollback.len(), 2);
+        let lines = screen.plain_lines(0, 4);
+        assert_eq!(lines, vec!["one", "two", "three", "four"]);
+    }
+
+    #[test]
+    fn plain_lines_trim_trailing_blanks_and_pad_past_the_end() {
+        let mut screen = TerminalScreen::new(3, 8);
+        screen.process(b"hi");
+
+        let lines = screen.plain_lines(0, 3);
+        assert_eq!(lines[0], "hi");
+        assert_eq!(lines[1], "");
+        assert_eq!(lines[2], "");
+    }
+
+    #[test]
+    fn plain_lines_read_the_alternate_screen_without_scrollback() {
+        let mut screen = TerminalScreen::new(2, 8);
+        screen.process(b"one\r\ntwo\r\nthree\x1b[?1049halt");
+
+        let lines = screen.plain_lines(0, 1);
+        assert_eq!(lines, vec!["alt"]);
     }
 
     #[test]

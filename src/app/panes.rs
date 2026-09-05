@@ -80,6 +80,15 @@ impl App {
             .unwrap_or(1)
     }
 
+    /// Raw size of the active pane, where `0` means no frame has measured it
+    /// yet. Callers that need a drawable size clamp it themselves; callers
+    /// that can do better with a real default (a pty, say) keep the zero.
+    pub(super) fn active_viewport_size(&self) -> (usize, usize) {
+        self.pane_state(self.active_pane)
+            .map(|p| (p.viewport_rows, p.viewport_cols))
+            .unwrap_or((0, 0))
+    }
+
     pub(super) fn set_active_viewport_top(&mut self, top: usize) {
         if let Some(pane) = self.pane_state_mut(self.active_pane) {
             pane.viewport_top = top;
@@ -209,12 +218,15 @@ impl App {
     pub(super) fn open_split(&mut self, orientation: SplitOrientation) {
         if self.secondary_pane.is_none() {
             let buffer_id = self.choose_split_buffer_id();
+            // The new pane inherits the active pane's size verbatim, including
+            // an unmeasured zero, until the next frame measures it for real.
+            let (viewport_rows, viewport_cols) = self.active_viewport_size();
             self.secondary_pane = Some(PaneState {
                 buffer_id,
                 viewport_top: self.active_viewport_top(),
                 viewport_left: self.active_viewport_left(),
-                viewport_rows: self.viewport_rows.max(1),
-                viewport_cols: self.active_viewport_cols(),
+                viewport_rows,
+                viewport_cols,
             });
         }
         self.split_orientation = Some(orientation);

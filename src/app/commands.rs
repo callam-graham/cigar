@@ -336,6 +336,86 @@ pub(super) const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         spec: CommandSpec {
+            id: CommandId::DuplicateLine,
+            name: "duplicate-line",
+            annotation: "Duplicate the current line or selected lines",
+        },
+        handler: duplicate_line,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::DeleteLine,
+            name: "delete-line",
+            annotation: "Delete the current line or selected lines",
+        },
+        handler: delete_line,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::MoveLineUp,
+            name: "move-line-up",
+            annotation: "Move the current line or selected lines up",
+        },
+        handler: move_line_up,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::MoveLineDown,
+            name: "move-line-down",
+            annotation: "Move the current line or selected lines down",
+        },
+        handler: move_line_down,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::IndentRegion,
+            name: "indent-region",
+            annotation: "Indent the current line or selected lines by one indent unit",
+        },
+        handler: indent_region,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::DedentRegion,
+            name: "dedent-region",
+            annotation: "Dedent the current line or selected lines by one indent unit",
+        },
+        handler: dedent_region,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::CommentRegion,
+            name: "comment-region",
+            annotation: "Comment or uncomment the current line or selected lines",
+        },
+        handler: comment_region,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::GitGutter,
+            name: "git-gutter",
+            annotation: "Toggle the git change gutter for text buffers",
+        },
+        handler: git_gutter,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::TerminalScrollback,
+            name: "terminal-scrollback",
+            annotation: "Enter terminal scrollback navigation mode",
+        },
+        handler: terminal_scrollback,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::TerminalCopyScreen,
+            name: "terminal-copy",
+            annotation: "Copy the terminal selection or visible screen to the clipboard",
+        },
+        handler: terminal_copy,
+    },
+    CommandEntry {
+        spec: CommandSpec {
             id: CommandId::ShowKeybinds,
             name: "show-keybinds",
             annotation: "Show current-buffer keybindings popup",
@@ -444,6 +524,56 @@ fn expand_region_argument(app: &mut App) {
 
 fn expand_region_class(app: &mut App) {
     app.expand_region_semantic(SemanticExpandTarget::Class);
+}
+
+fn duplicate_line(app: &mut App) {
+    app.duplicate_current_lines();
+    app.focus = Focus::Editor;
+}
+
+fn delete_line(app: &mut App) {
+    app.delete_current_lines();
+    app.focus = Focus::Editor;
+}
+
+fn move_line_up(app: &mut App) {
+    app.move_current_lines(-1);
+    app.focus = Focus::Editor;
+}
+
+fn move_line_down(app: &mut App) {
+    app.move_current_lines(1);
+    app.focus = Focus::Editor;
+}
+
+fn indent_region(app: &mut App) {
+    app.indent_current_region();
+    app.focus = Focus::Editor;
+}
+
+fn dedent_region(app: &mut App) {
+    app.dedent_current_region();
+    app.focus = Focus::Editor;
+}
+
+fn comment_region(app: &mut App) {
+    app.toggle_comment_region();
+    app.focus = Focus::Editor;
+}
+
+fn git_gutter(app: &mut App) {
+    app.toggle_git_gutter();
+    app.focus = Focus::Editor;
+}
+
+fn terminal_scrollback(app: &mut App) {
+    app.enter_terminal_scrollback();
+    app.focus = Focus::Editor;
+}
+
+fn terminal_copy(app: &mut App) {
+    app.copy_terminal_selection();
+    app.focus = Focus::Editor;
 }
 
 fn show_keybinds(app: &mut App) {

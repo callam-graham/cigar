@@ -35,6 +35,9 @@ pub struct UiTheme {
     pub selection_bg: Color,
     pub jump_hint_fg: Color,
     pub jump_hint_bg: Color,
+    pub git_added: Color,
+    pub git_modified: Color,
+    pub git_removed: Color,
 }
 
 pub const THEMES: &[Theme] = &[
@@ -65,6 +68,9 @@ pub const THEMES: &[Theme] = &[
             selection_bg: Color::Rgb(48, 78, 128),
             jump_hint_fg: Color::Black,
             jump_hint_bg: Color::Yellow,
+            git_added: Color::Green,
+            git_modified: Color::Yellow,
+            git_removed: Color::Red,
         },
     },
     Theme {
@@ -94,6 +100,9 @@ pub const THEMES: &[Theme] = &[
             selection_bg: Color::Rgb(69, 133, 136),
             jump_hint_fg: Color::Rgb(40, 40, 40),
             jump_hint_bg: Color::Rgb(254, 128, 25),
+            git_added: Color::Rgb(184, 187, 38),
+            git_modified: Color::Rgb(250, 189, 47),
+            git_removed: Color::Rgb(251, 73, 52),
         },
     },
     Theme {
@@ -123,6 +132,9 @@ pub const THEMES: &[Theme] = &[
             selection_bg: Color::Rgb(67, 76, 94),
             jump_hint_fg: Color::Rgb(46, 52, 64),
             jump_hint_bg: Color::Rgb(235, 203, 139),
+            git_added: Color::Rgb(163, 190, 140),
+            git_modified: Color::Rgb(235, 203, 139),
+            git_removed: Color::Rgb(191, 97, 106),
         },
     },
 ];

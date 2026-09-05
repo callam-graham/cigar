@@ -1067,6 +1067,397 @@ impl Buffer {
         self.text.slice(start..end).to_string()
     }
 
+    /// Inclusive line span covered by the primary selection, or the cursor line
+    /// when nothing is selected. Structural line commands operate on this span.
+    pub fn selected_line_span(&self) -> (usize, usize) {
+        match self.primary_selection_range() {
+            Some((start, end)) => {
+                let first = self.text.char_to_line(start);
+                let last = self.text.char_to_line(end.saturating_sub(1).max(start));
+                (first, last.max(first))
+            }
+            None => {
+                let line = self.line_col().0;
+                (line, line)
+            }
+        }
+    }
+
+    /// Indent unit inferred from the text around the structural line span,
+    /// falling back to the file-type preference and then four spaces.
+    pub fn indent_unit(&self, preferred_indent_unit: Option<&str>) -> String {
+        let from_line = self
+            .selected_line_span()
+            .0
+            .min(self.text.len_lines().saturating_sub(1));
+        infer_indent_unit(&self.text, from_line, preferred_indent_unit)
+    }
+
+    /// Duplicates the lines covered by the selection (or the cursor line) and
+    /// leaves the cursor/selection on the new copy. Returns the line count.
+    pub fn duplicate_lines(&mut self) -> usize {
+        let (first, last) = self.selected_line_span();
+        let block_start = self.text.line_to_char(first);
+        let block_end = self.text.line_to_char(last + 1);
+        if block_end <= block_start {
+            return 0;
+        }
+        let block = self.text.slice(block_start..block_end).to_string();
+        let copy = if block.ends_with('\n') {
+            block
+        } else {
+            format!("{block}\n")
+        };
+
+        self.record_undo_snapshot();
+        let shift = copy.chars().count();
+        self.text.insert(block_start, &copy);
+        self.cursor += shift;
+        self.selection_anchor = self.selection_anchor.map(|anchor| anchor + shift);
+        self.clear_secondary_cursors();
+        self.mark_text_mutated();
+        last - first + 1
+    }
+
+    /// Deletes the lines covered by the selection (or the cursor line).
+    /// Returns the number of removed lines.
+    pub fn delete_lines(&mut self) -> usize {
+        let (first, last) = self.selected_line_span();
+        let mut start = self.text.line_to_char(first);
+        let end = self.text.line_to_char(last + 1);
+        let terminated = end > start && self.text.char(end - 1) == '\n';
+        if !terminated && first > 0 {
+            // Final line of a file without a trailing newline: also drop the
+            // newline that terminates the previous line.
+            start -= 1;
+        }
+        if end <= start {
+            return 0;
+        }
+
+        self.record_undo_snapshot();
+        self.text.remove(start..end);
+        self.cursor = start.min(self.len_chars());
+        self.selection_anchor = None;
+        self.clear_secondary_cursors();
+        self.mark_text_mutated();
+        last - first + 1
+    }
+
+    /// Moves the lines covered by the selection (or the cursor line) one line
+    /// up (`direction < 0`) or down (`direction > 0`).
+    pub fn move_lines(&mut self, direction: isize) -> bool {
+        if direction == 0 {
+            return false;
+        }
+        let direction = if direction < 0 { -1isize } else { 1isize };
+        let (first, last) = self.selected_line_span();
+        let last_line = last_content_line(&self.text);
+        if direction < 0 && first == 0 {
+            return false;
+        }
+        if direction > 0 && last >= last_line {
+            return false;
+        }
+
+        let (region_first, region_last) = if direction < 0 {
+            (first - 1, last)
+        } else {
+            (first, last + 1)
+        };
+        let region_start = self.text.line_to_char(region_first);
+        let region_end = self.text.line_to_char(region_last + 1);
+        let region = self.text.slice(region_start..region_end).to_string();
+
+        let mut contents = Vec::new();
+        let mut terminators = Vec::new();
+        for line in region.split_inclusive('\n') {
+            let (content, terminator) = split_line_terminator(line);
+            contents.push(content.to_string());
+            terminators.push(terminator.to_string());
+        }
+        if contents.len() < 2 {
+            return false;
+        }
+        if direction < 0 {
+            let head = contents.remove(0);
+            contents.push(head);
+        } else {
+            let tail = contents.pop().expect("region has at least two lines");
+            contents.insert(0, tail);
+        }
+        let mut rebuilt = String::with_capacity(region.len());
+        for (content, terminator) in contents.iter().zip(terminators.iter()) {
+            rebuilt.push_str(content);
+            rebuilt.push_str(terminator);
+        }
+
+        let (cursor_line, cursor_col) = self.line_col();
+        let anchor_line_col = self
+            .selection_anchor
+            .map(|anchor| self.line_col_for_cursor(anchor));
+
+        self.record_undo_snapshot();
+        self.text.remove(region_start..region_end);
+        self.text.insert(region_start, &rebuilt);
+
+        let shift_line = |line: usize| -> usize {
+            if direction < 0 {
+                line.saturating_sub(1)
+            } else {
+                line + 1
+            }
+        };
+        let new_cursor = self.char_index_for_line_col(shift_line(cursor_line), cursor_col);
+        let new_anchor = match anchor_line_col {
+            Some((line, col)) => Some(self.char_index_for_line_col(shift_line(line), col)),
+            None => None,
+        };
+        self.cursor = new_cursor;
+        self.selection_anchor = new_anchor;
+        self.clear_secondary_cursors();
+        self.mark_text_mutated();
+        true
+    }
+
+    /// Inserts `unit` at the start of every non-blank line in the span.
+    /// Returns the number of indented lines.
+    pub fn indent_lines(&mut self, unit: &str) -> usize {
+        if unit.is_empty() {
+            return 0;
+        }
+        let (first, last) = self.selected_line_span();
+        let len_lines = self.text.len_lines();
+        let targets = (first..=last)
+            .filter(|&line| line < len_lines && !line_is_blank(&self.text, line))
+            .collect::<Vec<_>>();
+        if targets.is_empty() {
+            return 0;
+        }
+
+        let (cursor_line, cursor_col) = self.line_col();
+        let anchor_line_col = self
+            .selection_anchor
+            .map(|anchor| self.line_col_for_cursor(anchor));
+        let unit_len = unit.chars().count();
+
+        self.record_undo_snapshot();
+        for &line in targets.iter().rev() {
+            let line_start = self.text.line_to_char(line);
+            self.text.insert(line_start, unit);
+        }
+
+        let shift = |line: usize, col: usize| -> usize {
+            if col > 0 && targets.contains(&line) {
+                col + unit_len
+            } else {
+                col
+            }
+        };
+        let new_cursor = self.char_index_for_line_col(cursor_line, shift(cursor_line, cursor_col));
+        let new_anchor = match anchor_line_col {
+            Some((line, col)) => Some(self.char_index_for_line_col(line, shift(line, col))),
+            None => None,
+        };
+        self.cursor = new_cursor;
+        self.selection_anchor = new_anchor;
+        self.clear_secondary_cursors();
+        self.mark_text_mutated();
+        targets.len()
+    }
+
+    /// Removes up to one indent `unit` of leading whitespace from every line in
+    /// the span. Returns the number of dedented lines.
+    pub fn dedent_lines(&mut self, unit: &str) -> usize {
+        let unit_len = unit.chars().count().max(1);
+        let (first, last) = self.selected_line_span();
+        let len_lines = self.text.len_lines();
+
+        let mut removals = Vec::new();
+        for line in first..=last {
+            if line >= len_lines {
+                continue;
+            }
+            let line_start = self.text.line_to_char(line);
+            let line_end = self.text.line_to_char(line + 1);
+            let mut removed = 0usize;
+            let mut idx = line_start;
+            while removed < unit_len && idx < line_end {
+                match self.text.char(idx) {
+                    '\t' => {
+                        idx += 1;
+                        break;
+                    }
+                    ' ' => {
+                        removed += 1;
+                        idx += 1;
+                    }
+                    _ => break,
+                }
+            }
+            let count = idx - line_start;
+            if count > 0 {
+                removals.push((line, count));
+            }
+        }
+        if removals.is_empty() {
+            return 0;
+        }
+
+        let (cursor_line, cursor_col) = self.line_col();
+        let anchor_line_col = self
+            .selection_anchor
+            .map(|anchor| self.line_col_for_cursor(anchor));
+
+        self.record_undo_snapshot();
+        for &(line, count) in removals.iter().rev() {
+            let line_start = self.text.line_to_char(line);
+            self.text.remove(line_start..line_start + count);
+        }
+
+        let shift = |line: usize, col: usize| -> usize {
+            match removals.iter().find(|(target, _)| *target == line) {
+                Some((_, count)) => col.saturating_sub(*count),
+                None => col,
+            }
+        };
+        let new_cursor = self.char_index_for_line_col(cursor_line, shift(cursor_line, cursor_col));
+        let new_anchor = match anchor_line_col {
+            Some((line, col)) => Some(self.char_index_for_line_col(line, shift(line, col))),
+            None => None,
+        };
+        self.cursor = new_cursor;
+        self.selection_anchor = new_anchor;
+        self.clear_secondary_cursors();
+        self.mark_text_mutated();
+        removals.len()
+    }
+
+    /// Comments or uncomments every line in the span using the supplied tokens.
+    /// The region is uncommented when every actionable line already starts with
+    /// the comment token. Returns `(line_count, uncommented)`.
+    pub fn toggle_comment_lines(&mut self, prefix: &str, suffix: &str) -> (usize, bool) {
+        let token = prefix.trim_end();
+        if token.is_empty() {
+            return (0, false);
+        }
+        let suffix_token = suffix.trim();
+        let had_selection = self.primary_selection_range().is_some();
+        let (first, last) = self.selected_line_span();
+        let len_lines = self.text.len_lines();
+
+        let mut targets = (first..=last)
+            .filter(|&line| line < len_lines && !line_is_blank(&self.text, line))
+            .collect::<Vec<_>>();
+        if targets.is_empty() {
+            targets = (first..=last).filter(|&line| line < len_lines).collect();
+        }
+        if targets.is_empty() {
+            return (0, false);
+        }
+
+        let uncomment = targets
+            .iter()
+            .all(|&line| self.matches_at(self.first_text_col_char_index(line), token));
+
+        self.record_undo_snapshot();
+        let mut cursor = self.cursor;
+        let mut anchor = self.selection_anchor;
+
+        for &line in targets.iter().rev() {
+            if uncomment {
+                if !suffix_token.is_empty() {
+                    let content_end = self.line_content_end(line);
+                    let suffix_len = suffix_token.chars().count();
+                    if content_end >= suffix_len
+                        && self.matches_at(content_end - suffix_len, suffix_token)
+                    {
+                        let mut remove_start = content_end - suffix_len;
+                        if remove_start > 0 && self.matches_at(remove_start - 1, " ") {
+                            remove_start -= 1;
+                        }
+                        self.text.remove(remove_start..content_end);
+                        cursor = shift_after_removal(cursor, remove_start, content_end);
+                        anchor =
+                            anchor.map(|pos| shift_after_removal(pos, remove_start, content_end));
+                    }
+                }
+                let start = self.first_text_col_char_index(line);
+                let mut remove_len = token.chars().count();
+                if prefix.ends_with(' ') && self.matches_at(start + remove_len, " ") {
+                    remove_len += 1;
+                }
+                self.text.remove(start..start + remove_len);
+                cursor = shift_after_removal(cursor, start, start + remove_len);
+                anchor = anchor.map(|pos| shift_after_removal(pos, start, start + remove_len));
+            } else {
+                if !suffix_token.is_empty() {
+                    let content_end = self.line_content_end(line);
+                    let suffix_len = suffix.chars().count();
+                    self.text.insert(content_end, suffix);
+                    if cursor > content_end {
+                        cursor += suffix_len;
+                    }
+                    anchor = anchor.map(|pos| {
+                        if pos > content_end {
+                            pos + suffix_len
+                        } else {
+                            pos
+                        }
+                    });
+                }
+                let insert_at = self.first_text_col_char_index(line);
+                let prefix_len = prefix.chars().count();
+                self.text.insert(insert_at, prefix);
+                if cursor >= insert_at {
+                    cursor += prefix_len;
+                }
+                anchor = anchor.map(|pos| {
+                    if pos >= insert_at {
+                        pos + prefix_len
+                    } else {
+                        pos
+                    }
+                });
+            }
+        }
+
+        let len = self.len_chars();
+        self.cursor = cursor.min(len);
+        self.selection_anchor = anchor.map(|pos| pos.min(len));
+        if had_selection {
+            // Keep the region covering the same whole lines so repeated toggles
+            // stay stable instead of drifting past the inserted comment token.
+            let last_line = self.text.len_lines().saturating_sub(1);
+            let span_start = self.text.line_to_char(first.min(last_line));
+            let span_end = self.line_content_end(last.min(last_line));
+            self.set_primary_selection(span_start, span_end);
+        }
+        self.clear_secondary_cursors();
+        self.mark_text_mutated();
+        (targets.len(), uncomment)
+    }
+
+    fn line_content_end(&self, line: usize) -> usize {
+        let start = self.text.line_to_char(line);
+        let mut end = self.text.line_to_char(line + 1);
+        if end > start && self.text.char(end - 1) == '\n' {
+            end -= 1;
+            if end > start && self.text.char(end - 1) == '\r' {
+                end -= 1;
+            }
+        }
+        end
+    }
+
+    fn matches_at(&self, idx: usize, needle: &str) -> bool {
+        let len = needle.chars().count();
+        if len == 0 || idx + len > self.len_chars() {
+            return false;
+        }
+        self.text.slice(idx..idx + len) == needle
+    }
+
     pub fn undo(&mut self) -> bool {
         let Some(snapshot) = self.undo_stack.pop() else {
             return false;
@@ -1928,6 +2319,39 @@ fn line_is_blank(text: &Rope, line: usize) -> bool {
     text.line(line).to_string().trim().is_empty()
 }
 
+/// Index of the last line that actually holds content. A trailing newline makes
+/// ropey report one extra empty line, which structural line moves must ignore.
+fn last_content_line(text: &Rope) -> usize {
+    let lines = text.len_lines();
+    if lines > 1 && text.len_chars() > 0 && text.char(text.len_chars() - 1) == '\n' {
+        lines - 2
+    } else {
+        lines.saturating_sub(1)
+    }
+}
+
+/// Splits one `split_inclusive('\n')` chunk into its content and terminator.
+fn split_line_terminator(line: &str) -> (&str, &str) {
+    if let Some(rest) = line.strip_suffix('\n') {
+        match rest.strip_suffix('\r') {
+            Some(content) => (content, &line[content.len()..]),
+            None => (rest, &line[rest.len()..]),
+        }
+    } else {
+        (line, "")
+    }
+}
+
+fn shift_after_removal(pos: usize, start: usize, end: usize) -> usize {
+    if pos <= start {
+        pos
+    } else if pos >= end {
+        pos - (end - start)
+    } else {
+        start
+    }
+}
+
 struct NewlineEdit {
     start: usize,
     end: usize,
@@ -2387,5 +2811,222 @@ mod tests {
         assert_eq!(b.text.to_string(), "start\n");
         assert!(b.redo());
         assert_eq!(b.text.to_string(), "start!\n");
+    }
+
+    fn buffer_with(text: &str) -> Buffer {
+        let mut b = Buffer::scratch(0);
+        b.text = ropey::Rope::from_str(text);
+        b.cursor = 0;
+        b
+    }
+
+    #[test]
+    fn selected_line_span_excludes_line_after_selection_end() {
+        let mut b = buffer_with("one\ntwo\nthree\n");
+        b.set_primary_selection(0, 8);
+        assert_eq!(b.selected_line_span(), (0, 1));
+    }
+
+    #[test]
+    fn duplicate_lines_copies_current_line_and_follows_cursor() {
+        let mut b = buffer_with("alpha\nbeta\n");
+        b.set_cursor_line_col(0, 2);
+
+        assert_eq!(b.duplicate_lines(), 1);
+        assert_eq!(b.text.to_string(), "alpha\nalpha\nbeta\n");
+        assert_eq!(b.line_col(), (1, 2));
+    }
+
+    #[test]
+    fn duplicate_lines_terminates_unterminated_final_line() {
+        let mut b = buffer_with("alpha");
+        b.set_cursor_line_col(0, 5);
+
+        assert_eq!(b.duplicate_lines(), 1);
+        assert_eq!(b.text.to_string(), "alpha\nalpha");
+        assert_eq!(b.line_col(), (1, 5));
+    }
+
+    #[test]
+    fn duplicate_lines_copies_whole_selection_block() {
+        let mut b = buffer_with("a\nb\nc\n");
+        b.set_primary_selection(0, 4);
+
+        assert_eq!(b.duplicate_lines(), 2);
+        assert_eq!(b.text.to_string(), "a\nb\na\nb\nc\n");
+    }
+
+    #[test]
+    fn delete_lines_removes_selected_block() {
+        let mut b = buffer_with("a\nb\nc\n");
+        b.set_primary_selection(0, 3);
+
+        assert_eq!(b.delete_lines(), 2);
+        assert_eq!(b.text.to_string(), "c\n");
+        assert_eq!(b.cursor, 0);
+    }
+
+    #[test]
+    fn delete_lines_drops_leading_newline_for_unterminated_last_line() {
+        let mut b = buffer_with("a\nb");
+        b.set_cursor_line_col(1, 0);
+
+        assert_eq!(b.delete_lines(), 1);
+        assert_eq!(b.text.to_string(), "a");
+    }
+
+    #[test]
+    fn delete_lines_is_undoable() {
+        let mut b = buffer_with("a\nb\n");
+        b.set_cursor_line_col(0, 0);
+        b.delete_lines();
+        assert_eq!(b.text.to_string(), "b\n");
+
+        assert!(b.undo());
+        assert_eq!(b.text.to_string(), "a\nb\n");
+    }
+
+    #[test]
+    fn move_lines_swaps_with_neighbour_and_keeps_cursor() {
+        let mut b = buffer_with("one\ntwo\nthree\n");
+        b.set_cursor_line_col(0, 1);
+
+        assert!(b.move_lines(1));
+        assert_eq!(b.text.to_string(), "two\none\nthree\n");
+        assert_eq!(b.line_col(), (1, 1));
+
+        assert!(b.move_lines(-1));
+        assert_eq!(b.text.to_string(), "one\ntwo\nthree\n");
+        assert_eq!(b.line_col(), (0, 1));
+    }
+
+    #[test]
+    fn move_lines_preserves_missing_trailing_newline() {
+        let mut b = buffer_with("a\nb");
+        b.set_cursor_line_col(0, 0);
+
+        assert!(b.move_lines(1));
+        assert_eq!(b.text.to_string(), "b\na");
+    }
+
+    #[test]
+    fn move_lines_refuses_past_buffer_edges() {
+        let mut b = buffer_with("a\nb\n");
+        b.set_cursor_line_col(0, 0);
+        assert!(!b.move_lines(-1));
+
+        b.set_cursor_line_col(1, 0);
+        assert!(!b.move_lines(1));
+        assert_eq!(b.text.to_string(), "a\nb\n");
+    }
+
+    #[test]
+    fn move_lines_moves_whole_selection_block() {
+        let mut b = buffer_with("a\nb\nc\n");
+        b.set_primary_selection(0, 4);
+
+        assert!(b.move_lines(1));
+        assert_eq!(b.text.to_string(), "c\na\nb\n");
+        assert_eq!(b.selected_line_span(), (1, 2));
+    }
+
+    #[test]
+    fn indent_lines_skips_blank_lines_and_shifts_cursor() {
+        let mut b = buffer_with("a\n\nb\n");
+        b.set_primary_selection(0, 5);
+
+        assert_eq!(b.indent_lines("  "), 2);
+        assert_eq!(b.text.to_string(), "  a\n\n  b\n");
+    }
+
+    #[test]
+    fn dedent_lines_removes_one_indent_unit() {
+        let mut b = buffer_with("    a\n  b\nc\n");
+        b.set_primary_selection(0, 11);
+
+        assert_eq!(b.dedent_lines("    "), 2);
+        assert_eq!(b.text.to_string(), "a\nb\nc\n");
+    }
+
+    #[test]
+    fn dedent_lines_treats_a_tab_as_one_unit() {
+        let mut b = buffer_with("\ta\n");
+        b.set_cursor_line_col(0, 2);
+
+        assert_eq!(b.dedent_lines("    "), 1);
+        assert_eq!(b.text.to_string(), "a\n");
+        assert_eq!(b.line_col(), (0, 1));
+    }
+
+    #[test]
+    fn indent_then_dedent_round_trips() {
+        let mut b = buffer_with("fn main() {\n    body();\n}\n");
+        b.set_primary_selection(0, b.len_chars());
+        let original = b.text.to_string();
+
+        assert_eq!(b.indent_lines("    "), 3);
+        assert_eq!(b.dedent_lines("    "), 3);
+        assert_eq!(b.text.to_string(), original);
+    }
+
+    #[test]
+    fn toggle_comment_lines_comments_then_uncomments_region() {
+        let mut b = buffer_with("a\nb\n");
+        b.set_primary_selection(0, 4);
+
+        let (count, uncommented) = b.toggle_comment_lines("// ", "");
+        assert_eq!((count, uncommented), (2, false));
+        assert_eq!(b.text.to_string(), "// a\n// b\n");
+
+        let (count, uncommented) = b.toggle_comment_lines("// ", "");
+        assert_eq!((count, uncommented), (2, true));
+        assert_eq!(b.text.to_string(), "a\nb\n");
+    }
+
+    #[test]
+    fn toggle_comment_lines_preserves_indentation() {
+        let mut b = buffer_with("    print('x')\n");
+        b.set_cursor_line_col(0, 4);
+
+        let (count, uncommented) = b.toggle_comment_lines("# ", "");
+        assert_eq!((count, uncommented), (1, false));
+        assert_eq!(b.text.to_string(), "    # print('x')\n");
+        assert_eq!(b.line_col(), (0, 6));
+    }
+
+    #[test]
+    fn toggle_comment_lines_handles_wrapping_tokens() {
+        let mut b = buffer_with("<p>hi</p>\n");
+        b.set_cursor_line_col(0, 0);
+
+        b.toggle_comment_lines("<!-- ", " -->");
+        assert_eq!(b.text.to_string(), "<!-- <p>hi</p> -->\n");
+
+        let (_, uncommented) = b.toggle_comment_lines("<!-- ", " -->");
+        assert!(uncommented);
+        assert_eq!(b.text.to_string(), "<p>hi</p>\n");
+    }
+
+    #[test]
+    fn toggle_comment_lines_keeps_the_region_on_the_same_lines() {
+        let mut b = buffer_with("a\nb\nc\n");
+        b.set_primary_selection(0, 4);
+
+        b.toggle_comment_lines("// ", "");
+        assert_eq!(b.text.to_string(), "// a\n// b\nc\n");
+        // The region still covers exactly the two commented lines, including
+        // the freshly inserted tokens.
+        assert_eq!(b.primary_selection_range(), Some((0, 9)));
+        assert_eq!(b.selected_line_span(), (0, 1));
+    }
+
+    #[test]
+    fn toggle_comment_lines_recomments_when_only_some_lines_are_commented() {
+        let mut b = buffer_with("// a\nb\n");
+        b.set_primary_selection(0, 7);
+
+        let (count, uncommented) = b.toggle_comment_lines("// ", "");
+        assert_eq!((count, uncommented), (2, false));
+        assert_eq!(b.text.to_string(), "// // a\n// b\n");
     }
 }
