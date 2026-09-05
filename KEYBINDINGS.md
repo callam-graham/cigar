@@ -168,14 +168,14 @@ status line shows `SCROLLBACK`.
 - `F6`: Open or refresh the current repository git status buffer
 - Header shows current branch plus upstream/tracking status when configured
 - `Up` / `Down` / `PageUp` / `PageDown`: Move between git status rows
-- `Enter`: Open the file on the current change row, preview the selected stash or commit-like row, or checkout the selected branch row
+- `Enter`: Open the file on the current change row, preview the selected stash or commit-like row, or confirm checkout of the selected branch row
 - `?`: Open the git status mode help popup
 - `Tab`: Collapse or expand the section under the cursor
 - `Shift+Tab`: Collapse or expand all sections
 - `g`: Refresh repository status
 - `n` / `p`: Jump to the next / previous visible section
 - `s`: Stage the current item, or confirm staging all unstaged paths from the `Unstaged` section header
-- `u`: Unstage the current file item, or apply the selected stash row
+- `u`: Unstage the current file item, or confirm applying the selected stash row
 - `k`: Discard the current file item, with confirmation
 - `c`: Start a commit flow
 - `Shift+C`: Open the git commit actions popup
@@ -191,11 +191,12 @@ status line shows `SCROLLBACK`.
 - Remote popup:
   - `p`: Push the current branch using the configured upstream; HTTP(S) remotes prompt for a username and masked password
   - `l`: Pull the current branch from upstream using `git pull --ff-only`; HTTP(S) remotes prompt for a username and masked password
-- `z`: Start a stash flow on file rows, or pop `stash@{0}` on the selected top stash row
+- `z`: Start a confirmed stash flow on file rows, or confirm popping `stash@{0}` on the selected top stash row
 - `d`: Preview a diff for the current change, stash row, or commit-like row
 - Recent branches are shown from `HEAD` reflog history and can be checked out like normal branch rows
 - Commit-like rows are shown in both `Recent Commits` and `HEAD Reflog` sections
 - Current limitations: stash apply/pop require a clean repository and the current `HEAD` to match the stash base; only `stash@{0}` pop is supported right now
+- Destructive Git confirmations show the repository, current branch, affected files, and the specific loss/overwrite risk before accepting `y`
 
 ## Git Diff Mode
 - Opened from git status via `d`, or `Enter` on a stash or commit-like row

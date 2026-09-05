@@ -234,7 +234,8 @@ impl MinibufferController {
             MinibufferMode::ConfirmCreateFile
             | MinibufferMode::ConfirmCreateAgenda
             | MinibufferMode::ConfirmCreateNote
-            | MinibufferMode::ConfirmGitDiscard
+            | MinibufferMode::ConfirmGitOperation
+            | MinibufferMode::ConfirmGitStageAll
             | MinibufferMode::ConfirmQuitSave
             | MinibufferMode::ConfirmQuitTerminal
             | MinibufferMode::ConfirmKillBufferSave
@@ -339,7 +340,8 @@ impl MinibufferController {
             | MinibufferMode::ConfirmCreateFile
             | MinibufferMode::ConfirmCreateNote
             | MinibufferMode::ConfirmCreateAgenda
-            | MinibufferMode::ConfirmGitDiscard
+            | MinibufferMode::ConfirmGitOperation
+            | MinibufferMode::ConfirmGitStageAll
             | MinibufferMode::ConfirmQuitSave
             | MinibufferMode::ConfirmQuitTerminal
             | MinibufferMode::ConfirmKillBufferSave

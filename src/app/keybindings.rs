@@ -261,10 +261,7 @@ pub(super) const SECTIONS: &[KeybindingSection] = &[
         "Git Status Mode",
         &[
             ("Up/Down/PgUp/PgDn", "Move between rows"),
-            (
-                "Enter",
-                "Open the file, preview a stash or commit, or checkout a branch",
-            ),
+            ("Enter", "Open/preview an item, or confirm branch checkout"),
             (
                 "Tab / Shift+Tab",
                 "Collapse or expand the section / all sections",
@@ -275,18 +272,18 @@ pub(super) const SECTIONS: &[KeybindingSection] = &[
                 "s",
                 "Stage the item, or all unstaged paths from the section header",
             ),
-            ("u", "Unstage the file, or apply the selected stash"),
+            ("u", "Unstage the file, or confirm stash apply"),
             ("k", "Discard the file, with confirmation"),
             ("c / Shift+C", "Start a commit / open the commit popup"),
             ("Shift+A", "Amend HEAD from the selected latest commit row"),
-            ("z", "Stash file rows, or pop the selected top stash"),
+            ("z", "Confirm stash, or confirm popping the top stash"),
             ("b / Shift+P", "Branch popup / remote popup"),
             ("d", "Preview a diff for the row under the cursor"),
             ("?", "Git status mode help popup"),
         ],
         &[
             "The header shows the current branch plus upstream tracking when configured.",
-            "Stash apply/pop needs a clean repository matching the stash base; only stash@{0} pop is supported.",
+            "Destructive Git confirmation shows repository, branch, affected files, and risk. Stash apply/pop needs a clean matching repository.",
         ],
     ),
     section(

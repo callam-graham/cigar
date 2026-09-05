@@ -204,7 +204,8 @@ pub enum MinibufferMode {
     ConfirmForceCloseBuffers,
     DiredRename,
     DiredAdd,
-    ConfirmGitDiscard,
+    ConfirmGitOperation,
+    ConfirmGitStageAll,
     ConfirmDiredDelete,
     ConfirmDiredArchive,
     ConfirmDiredExtract,
@@ -535,37 +536,36 @@ struct WorkingContext {
 enum PendingConfirm {
     CreateFile(PathBuf),
     CreateNote(PathBuf),
-    GitDiscard {
-        repo_root: PathBuf,
-        path: PathBuf,
-    },
-    GitDeleteBranch {
-        repo_root: PathBuf,
-        name: String,
-    },
-    GitStageAll {
-        repo_root: PathBuf,
-    },
-    GitDiscardHunk {
-        repo_root: PathBuf,
-        target: GitTarget,
-        line: usize,
-    },
-    QuitSave {
-        buffer_id: usize,
-    },
-    QuitTerminal {
-        buffer_id: usize,
-    },
-    KillSave {
-        buffer_id: usize,
-    },
-    KillTerminal {
-        buffer_id: usize,
-    },
-    ForceCloseBuffers {
-        ids: Vec<usize>,
-    },
+    GitDestructive(GitDestructiveConfirmation),
+    GitStageAll { repo_root: PathBuf },
+    QuitSave { buffer_id: usize },
+    QuitTerminal { buffer_id: usize },
+    KillSave { buffer_id: usize },
+    KillTerminal { buffer_id: usize },
+    ForceCloseBuffers { ids: Vec<usize> },
+}
+
+#[derive(Clone, Debug)]
+struct GitDestructiveConfirmation {
+    repo_root: PathBuf,
+    branch: String,
+    affected_files: Vec<PathBuf>,
+    risk: String,
+    action: GitDestructiveAction,
+}
+
+#[derive(Clone, Debug)]
+enum GitDestructiveAction {
+    DiscardPath(PathBuf),
+    DiscardHunk { target: GitTarget, line: usize },
+    DeleteBranch(String),
+    CheckoutBranch(String),
+    CheckoutPrevious,
+    CreateBranchAndCheckout(String),
+    StashPush { message: String },
+    ApplyStash(usize),
+    PopStash(usize),
+    Amend { message: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1882,12 +1882,13 @@ impl App {
             MinibufferMode::ConfirmCreateFile
             | MinibufferMode::ConfirmCreateAgenda
             | MinibufferMode::ConfirmCreateNote
-            | MinibufferMode::ConfirmGitDiscard
             | MinibufferMode::ConfirmDiredDelete
             | MinibufferMode::ConfirmDiredArchive
             | MinibufferMode::ConfirmDiredExtract
             | MinibufferMode::QueryReplaceConfirm
+            | MinibufferMode::ConfirmGitStageAll
             | MinibufferMode::ConfirmForceCloseBuffers => Some("Type y or n"),
+            MinibufferMode::ConfirmGitOperation => Some("Type y to proceed or n to cancel"),
             MinibufferMode::ConfirmQuitSave => Some("Type y, n, a, or c"),
             MinibufferMode::ConfirmQuitTerminal => Some("Type y or c"),
             MinibufferMode::ConfirmKillBufferSave | MinibufferMode::ConfirmKillTerminal => {
@@ -1914,9 +1915,14 @@ impl App {
                 'n' => self.resolve_create_note_confirmation(false),
                 _ => self.status = "Type y or n".to_string(),
             },
-            MinibufferMode::ConfirmGitDiscard => match ch.to_ascii_lowercase() {
-                'y' => self.resolve_git_discard_confirmation(true),
-                'n' => self.resolve_git_discard_confirmation(false),
+            MinibufferMode::ConfirmGitOperation => match ch.to_ascii_lowercase() {
+                'y' => self.resolve_git_destructive_confirmation(true),
+                'n' => self.resolve_git_destructive_confirmation(false),
+                _ => self.status = "Type y to proceed or n to cancel".to_string(),
+            },
+            MinibufferMode::ConfirmGitStageAll => match ch.to_ascii_lowercase() {
+                'y' => self.resolve_git_stage_all_confirmation(true),
+                'n' => self.resolve_git_stage_all_confirmation(false),
                 _ => self.status = "Type y or n".to_string(),
             },
             MinibufferMode::ConfirmQuitSave => match ch.to_ascii_lowercase() {
@@ -1971,6 +1977,93 @@ impl App {
             _ => return false,
         }
         true
+    }
+
+    fn request_git_destructive_action(
+        &mut self,
+        repo_root: PathBuf,
+        affected_files: Vec<PathBuf>,
+        risk: impl Into<String>,
+        action: GitDestructiveAction,
+    ) {
+        let branch = self::helpers::detect_git_branch(&repo_root)
+            .unwrap_or_else(|| "(detached HEAD)".to_string());
+        self.pending_confirm = Some(PendingConfirm::GitDestructive(GitDestructiveConfirmation {
+            repo_root,
+            branch,
+            affected_files,
+            risk: risk.into(),
+            action,
+        }));
+        self.focus = Focus::Minibuffer(MinibufferMode::ConfirmGitOperation);
+        self.minibuffer.prompt = "Destructive Git operation (y/n) ".to_string();
+        self.minibuffer.input.clear();
+        self.minibuffer.candidates.clear();
+        self.minibuffer.selected = 0;
+        self.status = "Review repository, branch, files, and risk before confirming".to_string();
+    }
+
+    fn current_git_changed_paths(&self) -> Vec<PathBuf> {
+        let MajorMode::GitStatus(state) = &self.editor.current().major_mode else {
+            return Vec::new();
+        };
+        let mut paths = state
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                crate::editor::GitStatusRow::File { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+
+    pub fn git_destructive_confirmation_lines(&self) -> Option<Vec<String>> {
+        let Some(PendingConfirm::GitDestructive(pending)) = &self.pending_confirm else {
+            return None;
+        };
+        let operation = match &pending.action {
+            GitDestructiveAction::DiscardPath(_) => "Discard file changes".to_string(),
+            GitDestructiveAction::DiscardHunk { .. } => "Discard diff hunk".to_string(),
+            GitDestructiveAction::DeleteBranch(name) => format!("Delete branch {name}"),
+            GitDestructiveAction::CheckoutBranch(name) => format!("Checkout branch {name}"),
+            GitDestructiveAction::CheckoutPrevious => "Checkout previous branch".to_string(),
+            GitDestructiveAction::CreateBranchAndCheckout(name) => {
+                format!("Create and checkout branch {name}")
+            }
+            GitDestructiveAction::StashPush { .. } => "Stash tracked changes".to_string(),
+            GitDestructiveAction::ApplyStash(index) => format!("Apply stash@{{{index}}}"),
+            GitDestructiveAction::PopStash(index) => format!("Pop stash@{{{index}}}"),
+            GitDestructiveAction::Amend { .. } => "Amend HEAD commit".to_string(),
+        };
+        let mut lines = vec![
+            format!("Operation: {operation}"),
+            format!("Repository: {}", pending.repo_root.display()),
+            format!("Branch: {}", pending.branch),
+            "Affected files:".to_string(),
+        ];
+        if pending.affected_files.is_empty() {
+            lines.push("  (none; operation requires a clean worktree)".to_string());
+        } else {
+            lines.extend(
+                pending
+                    .affected_files
+                    .iter()
+                    .take(8)
+                    .map(|path| format!("  {}", path.display())),
+            );
+            if pending.affected_files.len() > 8 {
+                lines.push(format!(
+                    "  … and {} more file(s)",
+                    pending.affected_files.len() - 8
+                ));
+            }
+        }
+        lines.push(format!("Risk: {}", pending.risk));
+        lines.push("Press y to proceed, n or Esc to cancel".to_string());
+        Some(lines)
     }
 
     fn accept_minibuffer(&mut self, mode: MinibufferMode) {
@@ -2034,14 +2127,12 @@ impl App {
                 self.focus = Focus::Editor;
             }
             CandidateAction::GitBranchCheckout { repo_root, name } => {
-                match git_checkout_branch_repo(&repo_root, &name) {
-                    Ok(()) => {
-                        self.refresh_git_status();
-                        self.status = format!("Checked out {name}");
-                    }
-                    Err(err) => self.status = format!("Checkout failed: {err}"),
-                }
-                self.focus = Focus::Editor;
+                self.request_git_destructive_action(
+                    repo_root,
+                    Vec::new(),
+                    "checkout replaces the index and worktree with the selected branch",
+                    GitDestructiveAction::CheckoutBranch(name),
+                );
             }
             CandidateAction::Theme(name) => {
                 self.apply_theme(&name, true);
@@ -2541,13 +2632,12 @@ impl App {
             self.status = "No active repository".to_string();
             return;
         };
-        match git_checkout_previous_branch_repo(&repo_root) {
-            Ok(name) => {
-                self.refresh_git_status();
-                self.status = format!("Checked out previous branch {name}");
-            }
-            Err(err) => self.status = format!("Checkout previous branch failed: {err}"),
-        }
+        self.request_git_destructive_action(
+            repo_root,
+            Vec::new(),
+            "checkout replaces the index and worktree with the previous branch",
+            GitDestructiveAction::CheckoutPrevious,
+        );
     }
 
     fn delete_branch_from_git_status(&mut self) {
@@ -2563,16 +2653,12 @@ impl App {
             self.status = "Cannot delete the currently checked out branch".to_string();
             return;
         }
-        self.pending_confirm = Some(PendingConfirm::GitDeleteBranch {
+        self.request_git_destructive_action(
             repo_root,
-            name: name.clone(),
-        });
-        self.focus = Focus::Minibuffer(MinibufferMode::ConfirmGitDiscard);
-        self.minibuffer.prompt = format!("Delete branch {name}? (y/n) ");
-        self.minibuffer.input.clear();
-        self.minibuffer.candidates.clear();
-        self.minibuffer.selected = 0;
-        self.status = format!("Delete branch {name}? Type y or n");
+            Vec::new(),
+            "deleting a branch can make unmerged commits difficult to recover",
+            GitDestructiveAction::DeleteBranch(name),
+        );
     }
 
     fn merge_selected_branch_from_git_status(&mut self) {
@@ -2785,13 +2871,12 @@ impl App {
                     self.status = "No active repository".to_string();
                     return;
                 };
-                match git_checkout_branch_repo(&repo_root, &name) {
-                    Ok(()) => {
-                        self.refresh_git_status();
-                        self.status = format!("Checked out {name}");
-                    }
-                    Err(err) => self.status = format!("Checkout failed: {err}"),
-                }
+                self.request_git_destructive_action(
+                    repo_root,
+                    Vec::new(),
+                    "checkout replaces the index and worktree with the selected branch",
+                    GitDestructiveAction::CheckoutBranch(name),
+                );
             }
             GitTarget::Section { .. } => {
                 self.status = "No actionable item on this row".to_string();
@@ -2989,13 +3074,19 @@ impl App {
             self.status = "Not in a git diff buffer".to_string();
             return;
         };
-        self.pending_confirm = Some(PendingConfirm::GitDiscardHunk {
-            repo_root: state.repo_root.clone(),
-            target: state.source_target.clone(),
-            line: self.editor.current().line_col().0,
-        });
-        self.focus = Focus::Minibuffer(MinibufferMode::ConfirmGitDiscard);
-        self.status = "Discard current hunk? Type y or n".to_string();
+        let affected = match &state.source_target {
+            GitTarget::File { path, .. } => vec![path.clone()],
+            _ => Vec::new(),
+        };
+        self.request_git_destructive_action(
+            state.repo_root.clone(),
+            affected,
+            "discard permanently overwrites the selected unstaged hunk",
+            GitDestructiveAction::DiscardHunk {
+                target: state.source_target.clone(),
+                line: self.editor.current().line_col().0,
+            },
+        );
     }
 
     fn on_git_diff_changed(&mut self, success_status: String) {
@@ -3054,7 +3145,7 @@ impl App {
                 self.pending_confirm = Some(PendingConfirm::GitStageAll {
                     repo_root: repo_root.clone(),
                 });
-                self.focus = Focus::Minibuffer(MinibufferMode::ConfirmGitDiscard);
+                self.focus = Focus::Minibuffer(MinibufferMode::ConfirmGitStageAll);
                 self.minibuffer.prompt = "Stage all unstaged changes? (y/n) ".to_string();
                 self.minibuffer.input.clear();
                 self.minibuffer.candidates.clear();
@@ -3087,13 +3178,14 @@ impl App {
             return;
         };
         if let GitTarget::Stash { index, .. } = target.clone() {
-            match self::git_status::apply_stash(&repo_root, index) {
-                Ok(()) => {
-                    self.refresh_git_status();
-                    self.status = format!("Applied stash@{{{index}}}");
-                }
-                Err(err) => self.status = format!("Apply stash failed: {err}"),
-            }
+            let files =
+                self::git_status::stash_affected_paths(&repo_root, index).unwrap_or_default();
+            self.request_git_destructive_action(
+                repo_root,
+                files,
+                "stash apply overwrites index and worktree paths with stashed content",
+                GitDestructiveAction::ApplyStash(index),
+            );
             return;
         }
         let GitTarget::File { path, staged, .. } = target else {
@@ -3128,15 +3220,12 @@ impl App {
                 "Discard only applies to unstaged or untracked rows right now".to_string();
             return;
         }
-        self.pending_confirm = Some(PendingConfirm::GitDiscard {
-            repo_root: repo_root.clone(),
-            path: path.clone(),
-        });
-        self.focus = Focus::Minibuffer(MinibufferMode::ConfirmGitDiscard);
-        self.minibuffer.prompt = format!("Discard {}? (y/n) ", path.display());
-        self.minibuffer.input.clear();
-        self.minibuffer.candidates.clear();
-        self.minibuffer.selected = 0;
+        self.request_git_destructive_action(
+            repo_root,
+            vec![path.clone()],
+            "discard permanently removes unstaged changes or the untracked file",
+            GitDestructiveAction::DiscardPath(path),
+        );
     }
 
     fn commit_from_git_status(&mut self) {
@@ -3181,13 +3270,14 @@ impl App {
             return;
         };
         if let Some(GitTarget::Stash { index, .. }) = self.current_git_status_target() {
-            match self::git_status::pop_stash(&repo_root, index) {
-                Ok(()) => {
-                    self.refresh_git_status();
-                    self.status = format!("Popped stash@{{{index}}}");
-                }
-                Err(err) => self.status = format!("Pop stash failed: {err}"),
-            }
+            let files =
+                self::git_status::stash_affected_paths(&repo_root, index).unwrap_or_default();
+            self.request_git_destructive_action(
+                repo_root,
+                files,
+                "stash pop overwrites files and permanently removes the stash if apply succeeds",
+                GitDestructiveAction::PopStash(index),
+            );
             return;
         }
         self.open_git_stash_prompt(repo_root);
@@ -3209,11 +3299,17 @@ impl App {
         self.minibuffer.candidates.clear();
         self.minibuffer.selected = 0;
 
-        let result = if pending.amend {
-            self::git_status::amend_head_commit_repo(&pending.repo_root, &message)
-        } else {
-            git_commit_repo(&pending.repo_root, &message)
-        };
+        if pending.amend {
+            let files = self.current_git_changed_paths();
+            self.request_git_destructive_action(
+                pending.repo_root,
+                files,
+                "amend replaces the current HEAD commit and rewrites its commit identity",
+                GitDestructiveAction::Amend { message },
+            );
+            return;
+        }
+        let result = git_commit_repo(&pending.repo_root, &message);
         match result {
             Ok(commit_id) => {
                 self.start_git_status_refresh(pending.repo_root.clone(), false);
@@ -3240,18 +3336,13 @@ impl App {
             self.focus = Focus::Editor;
             return;
         };
-        self.focus = Focus::Editor;
-        self.minibuffer.input.clear();
-        self.minibuffer.candidates.clear();
-        self.minibuffer.selected = 0;
-
-        match self::git_status::stash_push_repo(&pending.repo_root, Some(message.as_str())) {
-            Ok(stash_id) => {
-                self.start_git_status_refresh(pending.repo_root.clone(), false);
-                self.status = format!("Saved stash {}", stash_id);
-            }
-            Err(err) => self.status = format!("Stash failed: {err}"),
-        }
+        let files = self.current_git_changed_paths();
+        self.request_git_destructive_action(
+            pending.repo_root,
+            files,
+            "stash saves tracked changes then resets those files to HEAD",
+            GitDestructiveAction::StashPush { message },
+        );
     }
 
     fn resolve_git_branch_submit(&mut self) {
@@ -3265,39 +3356,68 @@ impl App {
             self.focus = Focus::Editor;
             return;
         };
-        self.focus = Focus::Editor;
-        self.minibuffer.input.clear();
-        self.minibuffer.candidates.clear();
-        self.minibuffer.selected = 0;
-
-        match git_create_branch_and_checkout_repo(&pending.repo_root, &name) {
-            Ok(()) => {
-                self.start_git_status_refresh(pending.repo_root.clone(), false);
-                self.status = format!("Created and checked out {name}");
-            }
-            Err(err) => self.status = format!("Branch create failed: {err}"),
-        }
+        self.request_git_destructive_action(
+            pending.repo_root,
+            Vec::new(),
+            "checkout changes HEAD and replaces the index and worktree",
+            GitDestructiveAction::CreateBranchAndCheckout(name),
+        );
     }
 
-    fn resolve_git_discard_confirmation(&mut self, confirm: bool) {
-        let Some(pending) = self.pending_confirm.take() else {
-            self.status = "No pending git discard".to_string();
+    fn resolve_git_stage_all_confirmation(&mut self, confirm: bool) {
+        let Some(PendingConfirm::GitStageAll { repo_root }) = self.pending_confirm.take() else {
+            self.status = "No pending stage-all operation".to_string();
             self.focus = Focus::Editor;
             return;
         };
         self.focus = Focus::Editor;
         if !confirm {
-            self.status = "Discard cancelled".to_string();
+            self.status = "Stage all cancelled".to_string();
             return;
         }
-        match pending {
-            PendingConfirm::GitDiscard { repo_root, path } => {
-                match git_discard_path(&repo_root, &path) {
-                    Ok(()) => self.refresh_git_status(),
-                    Err(err) => self.status = format!("Discard failed: {err}"),
+        match self::git_status::stage_all_unstaged_paths(&repo_root) {
+            Ok(count) => {
+                self.refresh_git_status();
+                self.status = format!("Staged {count} unstaged path(s)");
+            }
+            Err(err) => self.status = format!("Stage all failed: {err}"),
+        }
+    }
+
+    fn resolve_git_destructive_confirmation(&mut self, confirm: bool) {
+        let Some(PendingConfirm::GitDestructive(pending)) = self.pending_confirm.take() else {
+            self.status = "No pending destructive Git operation".to_string();
+            self.focus = Focus::Editor;
+            return;
+        };
+        self.focus = Focus::Editor;
+        if !confirm {
+            self.status = "Git operation cancelled".to_string();
+            return;
+        }
+        let repo_root = pending.repo_root;
+        match pending.action {
+            GitDestructiveAction::DiscardPath(path) => match git_discard_path(&repo_root, &path) {
+                Ok(()) => self.refresh_git_status(),
+                Err(err) => self.status = format!("Discard failed: {err}"),
+            },
+            GitDestructiveAction::DiscardHunk { target, line } => {
+                match git_discard_hunk(&repo_root, &target, line) {
+                    Ok(()) => {
+                        self.refresh_git_diff_current_item();
+                        self.start_git_status_refresh_with_status(
+                            repo_root,
+                            false,
+                            Some("Discarded current hunk".to_string()),
+                        );
+                        if !self.status.starts_with("Diff refresh failed:") {
+                            self.status = "Discarded current hunk".to_string();
+                        }
+                    }
+                    Err(err) => self.status = format!("Discard hunk failed: {err}"),
                 }
             }
-            PendingConfirm::GitDeleteBranch { repo_root, name } => {
+            GitDestructiveAction::DeleteBranch(name) => {
                 match git_delete_branch_repo(&repo_root, &name) {
                     Ok(()) => {
                         self.refresh_git_status();
@@ -3306,35 +3426,68 @@ impl App {
                     Err(err) => self.status = format!("Delete branch failed: {err}"),
                 }
             }
-            PendingConfirm::GitStageAll { repo_root } => {
-                match self::git_status::stage_all_unstaged_paths(&repo_root) {
-                    Ok(count) => {
+            GitDestructiveAction::CheckoutBranch(name) => {
+                match git_checkout_branch_repo(&repo_root, &name) {
+                    Ok(()) => {
                         self.refresh_git_status();
-                        self.status = format!("Staged {count} unstaged path(s)");
+                        self.status = format!("Checked out {name}");
                     }
-                    Err(err) => self.status = format!("Stage all failed: {err}"),
+                    Err(err) => self.status = format!("Checkout failed: {err}"),
                 }
             }
-            PendingConfirm::GitDiscardHunk {
-                repo_root,
-                target,
-                line,
-            } => match git_discard_hunk(&repo_root, &target, line) {
-                Ok(()) => {
-                    self.refresh_git_diff_current_item();
-                    self.start_git_status_refresh_with_status(
-                        repo_root,
-                        false,
-                        Some("Discarded current hunk".to_string()),
-                    );
-                    if !self.status.starts_with("Diff refresh failed:") {
-                        self.status = "Discarded current hunk".to_string();
+            GitDestructiveAction::CheckoutPrevious => {
+                match git_checkout_previous_branch_repo(&repo_root) {
+                    Ok(name) => {
+                        self.refresh_git_status();
+                        self.status = format!("Checked out previous branch {name}");
                     }
+                    Err(err) => self.status = format!("Checkout previous branch failed: {err}"),
                 }
-                Err(err) => self.status = format!("Discard hunk failed: {err}"),
-            },
-            _ => {
-                self.status = "No pending git discard".to_string();
+            }
+            GitDestructiveAction::CreateBranchAndCheckout(name) => {
+                match git_create_branch_and_checkout_repo(&repo_root, &name) {
+                    Ok(()) => {
+                        self.start_git_status_refresh(repo_root, false);
+                        self.status = format!("Created and checked out {name}");
+                    }
+                    Err(err) => self.status = format!("Branch create failed: {err}"),
+                }
+            }
+            GitDestructiveAction::StashPush { message } => {
+                match self::git_status::stash_push_repo(&repo_root, Some(&message)) {
+                    Ok(stash_id) => {
+                        self.start_git_status_refresh(repo_root, false);
+                        self.status = format!("Saved stash {stash_id}");
+                    }
+                    Err(err) => self.status = format!("Stash failed: {err}"),
+                }
+            }
+            GitDestructiveAction::ApplyStash(index) => {
+                match self::git_status::apply_stash(&repo_root, index) {
+                    Ok(()) => {
+                        self.refresh_git_status();
+                        self.status = format!("Applied stash@{{{index}}}");
+                    }
+                    Err(err) => self.status = format!("Apply stash failed: {err}"),
+                }
+            }
+            GitDestructiveAction::PopStash(index) => {
+                match self::git_status::pop_stash(&repo_root, index) {
+                    Ok(()) => {
+                        self.refresh_git_status();
+                        self.status = format!("Popped stash@{{{index}}}");
+                    }
+                    Err(err) => self.status = format!("Pop stash failed: {err}"),
+                }
+            }
+            GitDestructiveAction::Amend { message } => {
+                match self::git_status::amend_head_commit_repo(&repo_root, &message) {
+                    Ok(commit_id) => {
+                        self.start_git_status_refresh(repo_root, false);
+                        self.status = format!("Amended {commit_id}");
+                    }
+                    Err(err) => self.status = format!("Amend failed: {err}"),
+                }
             }
         }
     }

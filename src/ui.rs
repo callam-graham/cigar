@@ -623,6 +623,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if app.is_dired_goto_pending() {
         draw_dired_goto_popup(frame, app);
     }
+    if let Some(lines) = app.git_destructive_confirmation_lines() {
+        draw_git_destructive_confirmation(frame, app, &lines);
+    }
     match app.focus {
         Focus::Editor => {
             let Some(buffer) = active_buffer_index.and_then(|idx| app.editor.buffers.get(idx))
@@ -671,6 +674,38 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
         Focus::Calendar(_) => {}
     }
+}
+
+fn draw_git_destructive_confirmation(frame: &mut Frame, app: &App, lines: &[String]) {
+    let max_line_width = lines
+        .iter()
+        .map(|line| UnicodeWidthStr::width(line.as_str()))
+        .max()
+        .unwrap_or(20);
+    let width = (max_line_width as u16 + 4)
+        .min(frame.area().width.saturating_sub(2))
+        .max(24);
+    let height = (lines.len() as u16 + 2)
+        .min(frame.area().height.saturating_sub(2))
+        .max(5);
+    let frame_area = frame.area();
+    let area = Rect {
+        x: frame_area.x + frame_area.width.saturating_sub(width) / 2,
+        y: frame_area.y + frame_area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, area);
+    let block = Block::default()
+        .title(" Confirm destructive Git operation ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(app.theme.ui.git_removed));
+    frame.render_widget(
+        Paragraph::new(lines.join("\n"))
+            .block(block)
+            .wrap(ratatui::widgets::Wrap { trim: false }),
+        area,
+    );
 }
 
 fn minibuffer_display_input(app: &App) -> String {

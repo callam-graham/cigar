@@ -443,7 +443,7 @@ fn git_status_s_on_unstaged_header_confirms_and_stages_all_unstaged_paths() {
 
     assert_eq!(
         app.focus,
-        Focus::Minibuffer(MinibufferMode::ConfirmGitDiscard)
+        Focus::Minibuffer(MinibufferMode::ConfirmGitStageAll)
     );
     app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
 
@@ -468,7 +468,7 @@ fn git_status_k_discards_unstaged_tracked_change() {
     app.handle_key(key(KeyCode::Char('k'), KeyModifiers::NONE));
     assert_eq!(
         app.focus,
-        Focus::Minibuffer(MinibufferMode::ConfirmGitDiscard)
+        Focus::Minibuffer(MinibufferMode::ConfirmGitOperation)
     );
     app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
 
@@ -476,6 +476,25 @@ fn git_status_k_discards_unstaged_tracked_change() {
         fs::read_to_string(dir.join("tracked.txt")).expect("tracked after discard"),
         "one\n"
     );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn destructive_git_confirmation_can_cancel_without_mutating_files() {
+    let dir = init_committed_repo();
+    fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
+
+    assert_eq!(app.focus, Focus::Editor);
+    assert_eq!(
+        fs::read_to_string(dir.join("tracked.txt")).expect("tracked after cancel"),
+        "two\n"
+    );
+    assert_eq!(app.status, "Git operation cancelled");
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -540,6 +559,11 @@ fn git_status_shift_a_amends_head_commit() {
 
     app.minibuffer.input = "amended initial".to_string();
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        app.focus,
+        Focus::Minibuffer(MinibufferMode::ConfirmGitOperation)
+    );
+    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
 
     let log = Command::new("git")
         .args(["log", "-1", "--pretty=%s"])
@@ -590,6 +614,26 @@ fn git_status_z_stashes_tracked_change() {
 
     app.minibuffer.input = "shelve tracked".to_string();
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        app.focus,
+        Focus::Minibuffer(MinibufferMode::ConfirmGitOperation)
+    );
+    let confirmation = app
+        .git_destructive_confirmation_lines()
+        .expect("confirmation");
+    assert!(
+        confirmation
+            .iter()
+            .any(|line| line.contains(&dir.display().to_string()))
+    );
+    assert!(
+        confirmation
+            .iter()
+            .any(|line| line.contains("Branch: master"))
+    );
+    assert!(confirmation.iter().any(|line| line.contains("tracked.txt")));
+    assert!(confirmation.iter().any(|line| line.starts_with("Risk:")));
+    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
     expand_git_section(&mut app, "Stashes");
 
     assert_eq!(
@@ -636,9 +680,15 @@ fn git_status_u_applies_selected_stash() {
     app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
     app.handle_key(key(KeyCode::Char('z'), KeyModifiers::NONE));
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
     expand_git_section(&mut app, "Stashes");
     app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
     app.handle_key(key(KeyCode::Char('u'), KeyModifiers::NONE));
+    assert_eq!(
+        app.focus,
+        Focus::Minibuffer(MinibufferMode::ConfirmGitOperation)
+    );
+    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
 
     assert_eq!(
         fs::read_to_string(dir.join("tracked.txt")).expect("tracked after apply stash"),
@@ -666,9 +716,15 @@ fn git_status_z_on_stash_row_pops_top_stash() {
     app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
     app.handle_key(key(KeyCode::Char('z'), KeyModifiers::NONE));
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
     expand_git_section(&mut app, "Stashes");
     app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
     app.handle_key(key(KeyCode::Char('z'), KeyModifiers::NONE));
+    assert_eq!(
+        app.focus,
+        Focus::Minibuffer(MinibufferMode::ConfirmGitOperation)
+    );
+    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
 
     assert_eq!(
         fs::read_to_string(dir.join("tracked.txt")).expect("tracked after pop stash"),
@@ -743,6 +799,11 @@ fn git_status_enter_on_stash_row_opens_stash_diff_buffer() {
     app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
     app.handle_key(key(KeyCode::Char('z'), KeyModifiers::NONE));
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        app.focus,
+        Focus::Minibuffer(MinibufferMode::ConfirmGitOperation)
+    );
+    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
     expand_git_section(&mut app, "Stashes");
     app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
@@ -870,6 +931,11 @@ fn git_status_branch_popup_n_creates_and_checks_out_branch() {
     assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::GitBranchName));
     app.minibuffer.input = "feature".to_string();
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        app.focus,
+        Focus::Minibuffer(MinibufferMode::ConfirmGitOperation)
+    );
+    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
 
     let branch = Command::new("git")
         .args(["branch", "--show-current"])
@@ -919,6 +985,11 @@ fn git_status_branch_popup_b_checks_out_selected_minibuffer_branch() {
     app.minibuffer.input = "top".to_string();
     app.refresh_candidates(MinibufferMode::GitBranchCheckout);
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        app.focus,
+        Focus::Minibuffer(MinibufferMode::ConfirmGitOperation)
+    );
+    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
 
     let branch = Command::new("git")
         .args(["branch", "--show-current"])
@@ -959,6 +1030,11 @@ fn git_status_enter_on_branch_row_checks_it_out() {
     expand_git_section(&mut app, "Branches");
     move_cursor_to_buffer_line_containing(&mut app, "topic");
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        app.focus,
+        Focus::Minibuffer(MinibufferMode::ConfirmGitOperation)
+    );
+    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
 
     let branch = Command::new("git")
         .args(["branch", "--show-current"])
@@ -980,6 +1056,11 @@ fn git_status_branch_popup_p_checks_out_previous_branch() {
     app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
     app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE));
     app.handle_key(key(KeyCode::Char('p'), KeyModifiers::NONE));
+    assert_eq!(
+        app.focus,
+        Focus::Minibuffer(MinibufferMode::ConfirmGitOperation)
+    );
+    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
 
     let branch = Command::new("git")
         .args(["branch", "--show-current"])
@@ -1061,7 +1142,7 @@ fn git_status_branch_popup_k_deletes_selected_branch_after_confirmation() {
 
     assert_eq!(
         app.focus,
-        Focus::Minibuffer(MinibufferMode::ConfirmGitDiscard)
+        Focus::Minibuffer(MinibufferMode::ConfirmGitOperation)
     );
     app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
 
@@ -1443,7 +1524,7 @@ fn git_diff_k_discards_only_selected_hunk_after_confirmation() {
 
     assert_eq!(
         app.focus,
-        Focus::Minibuffer(MinibufferMode::ConfirmGitDiscard)
+        Focus::Minibuffer(MinibufferMode::ConfirmGitOperation)
     );
 
     app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));

@@ -826,6 +826,20 @@ pub(crate) fn pop_stash(repo_root: &Path, index: usize) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn stash_affected_paths(repo_root: &Path, index: usize) -> Result<Vec<PathBuf>> {
+    let repo = gix::open(repo_root)?;
+    let entry = stash_entry(&repo, index)?;
+    let diff = stash_diff(&repo, &entry)?;
+    let mut paths = diff
+        .lines()
+        .filter_map(|line| line.strip_prefix("diff --git a/"))
+        .filter_map(|line| line.split_once(" b/").map(|(_, path)| PathBuf::from(path)))
+        .collect::<Vec<_>>();
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+
 pub(crate) fn stage_hunk(repo_root: &Path, target: &GitTarget, diff_line: usize) -> Result<()> {
     let preview = diff_preview_for_target(repo_root, target)?;
     let GitTarget::File { path, staged, .. } = target else {
