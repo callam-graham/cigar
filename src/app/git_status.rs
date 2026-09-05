@@ -183,26 +183,24 @@ fn worktree_status_rows(
     let iter = repo
         .status(gix::progress::Discard)?
         .untracked_files(gix::status::UntrackedFiles::Files)
+        .index_worktree_rewrites(Some(Default::default()))
         .into_iter(Vec::<BString>::new())?;
 
     for item in iter {
         let item = item?;
-        let location = PathBuf::from(item.location().to_str_lossy().to_string());
         match item {
-            Item::TreeIndex(change) => staged.push(GitStatusRow::File {
-                path: location,
-                kind: classify_change(&format!("{change:?}")),
-                staged: true,
-            }),
+            Item::TreeIndex(change) => staged.push(tree_index_status_row(change)),
             Item::IndexWorktree(change) => {
-                let debug = format!("{change:?}");
-                let kind = classify_change(&debug);
-                let row = GitStatusRow::File {
-                    path: location,
-                    kind,
-                    staged: false,
+                let Some(row) = index_worktree_status_row(change) else {
+                    continue;
                 };
-                if matches!(kind, GitChangeKind::Added) {
+                if matches!(
+                    row,
+                    GitStatusRow::File {
+                        kind: GitChangeKind::Untracked,
+                        ..
+                    }
+                ) {
                     untracked.push(row);
                 } else {
                     unstaged.push(row);
@@ -261,9 +259,18 @@ pub(crate) fn render_rows(rows: &[GitStatusRow], collapsed_sections: &HashSet<St
                 };
                 format!("{marker} {title} ({count})")
             }
-            GitStatusRow::File { path, kind, staged } => {
+            GitStatusRow::File {
+                path,
+                source_path,
+                kind,
+                staged,
+            } => {
                 let prefix = if *staged { "  S" } else { "  W" };
-                format!("{prefix} {} {}", kind_label(*kind), path.display())
+                format!(
+                    "{prefix} {} {}",
+                    kind_label(*kind),
+                    display_change_path(path, source_path.as_deref())
+                )
             }
             GitStatusRow::Stash { index, name, .. } => format!("  stash@{{{index}}} {name}"),
             GitStatusRow::Commit { id, summary, .. } => format!("  {id} {summary}"),
@@ -407,8 +414,14 @@ pub(crate) fn target_for_row(row: &GitStatusRow) -> Option<GitTarget> {
         GitStatusRow::Section { title, .. } => Some(GitTarget::Section {
             title: title.clone(),
         }),
-        GitStatusRow::File { path, kind, staged } => Some(GitTarget::File {
+        GitStatusRow::File {
+            path,
+            source_path,
+            kind,
+            staged,
+        } => Some(GitTarget::File {
             path: path.clone(),
+            source_path: source_path.clone(),
             kind: *kind,
             staged: *staged,
         }),
@@ -750,10 +763,13 @@ pub(crate) fn stash_push_repo(
     let mut tracked_paths = HashSet::new();
     let mut unstaged_tracked_paths = Vec::new();
     for row in status_rows {
-        let GitStatusRow::File { path, kind, staged } = row else {
+        let GitStatusRow::File {
+            path, kind, staged, ..
+        } = row
+        else {
             continue;
         };
-        if !staged && matches!(kind, GitChangeKind::Added) {
+        if !staged && matches!(kind, GitChangeKind::Untracked) {
             continue;
         }
         tracked_paths.insert(path.clone());
@@ -931,13 +947,18 @@ impl DiffPreview {
 fn diff_preview_for_target(repo_root: &Path, target: &GitTarget) -> Result<DiffPreview> {
     let repo = gix::discover(repo_root)?;
     match target {
-        GitTarget::File { path, staged, kind } => {
+        GitTarget::File {
+            path,
+            source_path,
+            staged,
+            kind,
+        } => {
             let (old, new) = if *staged {
                 (
-                    head_blob_bytes(&repo, path)?,
+                    head_blob_bytes(&repo, source_path.as_deref().unwrap_or(path))?,
                     index_blob_bytes(&repo, path)?,
                 )
-            } else if matches!(kind, GitChangeKind::Added) {
+            } else if matches!(kind, GitChangeKind::Untracked) {
                 (None, worktree_blob_bytes(repo_root, path)?)
             } else {
                 (
@@ -2214,21 +2235,82 @@ fn set_executable_bit(path: &Path, kind: gix::object::tree::EntryKind) -> Result
     Ok(())
 }
 
-fn classify_change(debug: &str) -> GitChangeKind {
-    if debug.contains("Rename") {
-        GitChangeKind::Renamed
-    } else if debug.contains("TypeChange") {
-        GitChangeKind::TypeChange
-    } else if debug.contains("Conflict") {
-        GitChangeKind::Conflicted
-    } else if debug.contains("Removed") || debug.contains("Deletion") {
-        GitChangeKind::Deleted
-    } else if debug.contains("Added") || debug.contains("Addition") {
-        GitChangeKind::Added
-    } else if debug.contains("Modified") || debug.contains("Modification") {
-        GitChangeKind::Modified
-    } else {
-        GitChangeKind::Unknown
+fn path_from_bstr(path: &gix::bstr::BStr) -> PathBuf {
+    PathBuf::from(path.to_str_lossy().to_string())
+}
+
+fn tree_index_status_row(change: gix::diff::index::Change) -> GitStatusRow {
+    let (path, source_path, kind) = match change {
+        gix::diff::index::ChangeRef::Addition { location, .. } => {
+            (path_from_bstr(&location), None, GitChangeKind::Added)
+        }
+        gix::diff::index::ChangeRef::Deletion { location, .. } => {
+            (path_from_bstr(&location), None, GitChangeKind::Deleted)
+        }
+        gix::diff::index::ChangeRef::Modification {
+            location,
+            previous_entry_mode,
+            entry_mode,
+            ..
+        } => {
+            let kind = if previous_entry_mode != entry_mode {
+                GitChangeKind::Rewritten
+            } else {
+                GitChangeKind::Modified
+            };
+            (path_from_bstr(&location), None, kind)
+        }
+        gix::diff::index::ChangeRef::Rewrite {
+            source_location,
+            location,
+            copy,
+            ..
+        } => (
+            path_from_bstr(&location),
+            Some(path_from_bstr(&source_location)),
+            if copy {
+                GitChangeKind::Copied
+            } else {
+                GitChangeKind::Renamed
+            },
+        ),
+    };
+    GitStatusRow::File {
+        path,
+        source_path,
+        kind,
+        staged: true,
+    }
+}
+
+fn index_worktree_status_row(change: gix::status::index_worktree::Item) -> Option<GitStatusRow> {
+    use gix::status::index_worktree::{Item, iter::Summary};
+    let path = path_from_bstr(change.rela_path());
+    let source_path = match &change {
+        Item::Rewrite { source, .. } => Some(path_from_bstr(source.rela_path())),
+        _ => None,
+    };
+    let kind = match change.summary()? {
+        Summary::Removed => GitChangeKind::Deleted,
+        Summary::Added => GitChangeKind::Untracked,
+        Summary::Modified | Summary::IntentToAdd => GitChangeKind::Modified,
+        Summary::TypeChange => GitChangeKind::Rewritten,
+        Summary::Renamed => GitChangeKind::Renamed,
+        Summary::Copied => GitChangeKind::Copied,
+        Summary::Conflict => GitChangeKind::Conflicted,
+    };
+    Some(GitStatusRow::File {
+        path,
+        source_path,
+        kind,
+        staged: false,
+    })
+}
+
+fn display_change_path(path: &Path, source_path: Option<&Path>) -> String {
+    match source_path {
+        Some(source) => format!("{} -> {}", source.display(), path.display()),
+        None => path.display().to_string(),
     }
 }
 
@@ -2238,9 +2320,10 @@ fn kind_label(kind: GitChangeKind) -> &'static str {
         GitChangeKind::Modified => "M",
         GitChangeKind::Deleted => "D",
         GitChangeKind::Renamed => "R",
-        GitChangeKind::TypeChange => "T",
+        GitChangeKind::Copied => "C",
+        GitChangeKind::Rewritten => "T",
         GitChangeKind::Conflicted => "U",
-        GitChangeKind::Unknown => "?",
+        GitChangeKind::Untracked => "?",
     }
 }
 
@@ -2263,6 +2346,7 @@ mod tests {
                 },
                 GitStatusRow::File {
                     path: PathBuf::from("src/main.rs"),
+                    source_path: None,
                     kind: GitChangeKind::Modified,
                     staged: true,
                 },
@@ -2279,6 +2363,7 @@ mod tests {
     fn semantic_target_survives_rows_inserted_before_it() {
         let target = GitTarget::File {
             path: PathBuf::from("keep.rs"),
+            source_path: None,
             kind: GitChangeKind::Modified,
             staged: false,
         };
@@ -2290,11 +2375,13 @@ mod tests {
             },
             GitStatusRow::File {
                 path: PathBuf::from("new.rs"),
+                source_path: None,
                 kind: GitChangeKind::Added,
                 staged: false,
             },
             GitStatusRow::File {
                 path: PathBuf::from("keep.rs"),
+                source_path: None,
                 kind: GitChangeKind::Added,
                 staged: true,
             },

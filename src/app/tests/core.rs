@@ -261,6 +261,63 @@ fn init_committed_repo() -> PathBuf {
     dir
 }
 
+#[test]
+fn git_status_normalizes_staged_rename_and_preserves_its_source() {
+    let dir = init_committed_repo();
+    run_git(&dir, &["mv", "tracked.txt", "renamed.txt"]);
+
+    let snapshot = crate::app::git_status::status_snapshot(&dir).expect("status snapshot");
+    assert!(snapshot.rows.iter().any(|row| matches!(
+        row,
+        crate::editor::GitStatusRow::File {
+            path,
+            source_path: Some(source),
+            kind: crate::editor::GitChangeKind::Renamed,
+            staged: true,
+        } if path == Path::new("renamed.txt") && source == Path::new("tracked.txt")
+    )));
+    assert!(
+        crate::app::git_status::render_rows(&snapshot.rows, &Default::default())
+            .contains("S R tracked.txt -> renamed.txt")
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn git_status_distinguishes_rewritten_and_untracked_changes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = init_committed_repo();
+    let tracked = dir.join("tracked.txt");
+    let mut permissions = fs::metadata(&tracked).expect("metadata").permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&tracked, permissions).expect("make executable");
+    run_git(&dir, &["add", "tracked.txt"]);
+    fs::write(dir.join("new.txt"), "new\n").expect("write untracked");
+
+    let snapshot = crate::app::git_status::status_snapshot(&dir).expect("status snapshot");
+    assert!(snapshot.rows.iter().any(|row| matches!(
+        row,
+        crate::editor::GitStatusRow::File {
+            path,
+            kind: crate::editor::GitChangeKind::Rewritten,
+            staged: true,
+            ..
+        } if path == Path::new("tracked.txt")
+    )));
+    assert!(snapshot.rows.iter().any(|row| matches!(
+        row,
+        crate::editor::GitStatusRow::File {
+            path,
+            kind: crate::editor::GitChangeKind::Untracked,
+            staged: false,
+            ..
+        } if path == Path::new("new.txt")
+    )));
+    let _ = fs::remove_dir_all(dir);
+}
+
 fn init_two_commit_repo() -> PathBuf {
     let dir = init_committed_repo();
     fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
@@ -381,7 +438,7 @@ fn git_status_s_on_unstaged_header_confirms_and_stages_all_unstaged_paths() {
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
     app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
-    move_cursor_to_buffer_line_containing(&mut app, "Unstaged (2)");
+    move_cursor_to_buffer_line_containing(&mut app, "Unstaged (1)");
     app.handle_key(key(KeyCode::Char('s'), KeyModifiers::NONE));
 
     assert_eq!(

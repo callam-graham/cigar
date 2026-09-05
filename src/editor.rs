@@ -73,13 +73,14 @@ pub struct TerminalState {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GitChangeKind {
-    Added,
     Modified,
+    Added,
     Deleted,
     Renamed,
-    TypeChange,
+    Copied,
+    Rewritten,
     Conflicted,
-    Unknown,
+    Untracked,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,6 +90,7 @@ pub enum GitTarget {
     },
     File {
         path: PathBuf,
+        source_path: Option<PathBuf>,
         kind: GitChangeKind,
         staged: bool,
     },
@@ -115,6 +117,7 @@ pub enum GitStatusRow {
     },
     File {
         path: PathBuf,
+        source_path: Option<PathBuf>,
         kind: GitChangeKind,
         staged: bool,
     },

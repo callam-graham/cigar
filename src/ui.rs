@@ -869,7 +869,12 @@ fn git_status_text(
                     ))
                     .style(row_style)
                 }
-                GitStatusRow::File { path, kind, staged } => {
+                GitStatusRow::File {
+                    path,
+                    source_path,
+                    kind,
+                    staged,
+                } => {
                     let area = if *staged { "S" } else { "W" };
                     let spans = vec![
                         Span::styled(
@@ -885,7 +890,12 @@ fn git_status_text(
                                 .patch(row_style),
                         ),
                         Span::styled(
-                            path.display().to_string(),
+                            match source_path {
+                                Some(source) => {
+                                    format!("{} -> {}", source.display(), path.display())
+                                }
+                                None => path.display().to_string(),
+                            },
                             Style::default().patch(row_style),
                         ),
                     ];
