@@ -39,6 +39,9 @@ pub(super) fn classify(key: KeyEvent, viewport_rows: usize) -> Option<EditorActi
         (KeyCode::Char('P'), KeyModifiers::SHIFT) => EditorAction::OpenGitRemotePopup,
         (KeyCode::Char('z'), KeyModifiers::NONE) => EditorAction::GitStatusStash,
         (KeyCode::Char('d'), KeyModifiers::NONE) => EditorAction::GitStatusDiff,
+        (KeyCode::Char('/'), KeyModifiers::NONE) => EditorAction::GitStatusSearchLog,
+        (KeyCode::Char('x'), KeyModifiers::NONE) => EditorAction::GitStatusDropStash,
+        (KeyCode::Char('B'), KeyModifiers::SHIFT) => EditorAction::GitStatusBranchFromStash,
         _ => return None,
     };
     Some(action)

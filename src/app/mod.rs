@@ -143,6 +143,13 @@ pub(crate) enum AppEvent {
         result: std::result::Result<Vec<crate::editor::GitStatusRow>, String>,
     },
     #[cfg_attr(test, allow(dead_code))]
+    GitLogReady {
+        generation: u64,
+        buffer_id: usize,
+        query: String,
+        result: std::result::Result<Vec<crate::editor::GitStatusRow>, String>,
+    },
+    #[cfg_attr(test, allow(dead_code))]
     GitHunkReady {
         generation: u64,
         buffer_id: usize,
@@ -282,6 +289,8 @@ pub enum MinibufferMode {
     GitStashMessage,
     GitBranchName,
     GitBranchCheckout,
+    GitLogSearch,
+    GitStashBranchName,
     GitHttpUsername,
     GitHttpPassword,
 }
@@ -313,6 +322,12 @@ struct PendingGitHttpAuth {
     repo_root: PathBuf,
     operation: GitRemoteOperation,
     username: String,
+}
+
+#[derive(Clone, Debug)]
+struct PendingGitStashBranch {
+    repo_root: PathBuf,
+    index: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -618,6 +633,8 @@ enum GitDestructiveAction {
     StashPush { message: String },
     ApplyStash(usize),
     PopStash(usize),
+    DropStash(usize),
+    BranchFromStash { index: usize, name: String },
     Amend { message: String },
 }
 
@@ -890,6 +907,7 @@ pub struct App {
     pending_git_commit: Option<PendingGitCommit>,
     pending_git_stash: Option<PendingGitStash>,
     pending_git_branch_create: Option<PendingGitBranchCreate>,
+    pending_git_stash_branch: Option<PendingGitStashBranch>,
     pending_git_http_auth: Option<PendingGitHttpAuth>,
     pub calendar_popup: Option<CalendarPopupState>,
     dired_filter_query: Option<String>,
@@ -919,6 +937,7 @@ pub struct App {
     queued_git_status_request: Option<GitStatusRefreshRequest>,
     git_preview_generation: u64,
     git_section_generation: u64,
+    git_log_generation: u64,
     git_hunk_generation: u64,
     git_remote_generation: u64,
     git_operation_generation: u64,
@@ -997,6 +1016,7 @@ impl App {
             pending_git_commit: None,
             pending_git_stash: None,
             pending_git_branch_create: None,
+            pending_git_stash_branch: None,
             pending_git_http_auth: None,
             calendar_popup: None,
             dired_filter_query: None,
@@ -1026,6 +1046,7 @@ impl App {
             queued_git_status_request: None,
             git_preview_generation: 0,
             git_section_generation: 0,
+            git_log_generation: 0,
             git_hunk_generation: 0,
             git_remote_generation: 0,
             git_operation_generation: 0,
@@ -1151,6 +1172,12 @@ impl App {
                 title,
                 result,
             } => self.apply_git_section_result(generation, buffer_id, title, result),
+            AppEvent::GitLogReady {
+                generation,
+                buffer_id,
+                query,
+                result,
+            } => self.apply_git_log_result(generation, buffer_id, query, result),
             AppEvent::GitHunkReady {
                 generation,
                 buffer_id,
@@ -1465,6 +1492,7 @@ impl App {
                 "g / n / p    refresh / next section / prev section",
                 "s / u / k    stage|stage all / unstage|apply / discard",
                 "c / A / z    commit / amend HEAD / stash|pop",
+                "x / B / /    drop stash / stash branch / search log",
                 "C / b / P    commit / branch / remote popup",
                 "branch popup  checkout list / create / merge / previous / delete",
                 "d            preview diff",
@@ -1927,6 +1955,20 @@ impl App {
         self.status = "Type an optional stash message and press Enter".to_string();
     }
 
+    fn open_git_log_search_prompt(&mut self) {
+        if self.current_git_status_repo_root().is_none() {
+            self.status = "Not in a git status buffer".to_string();
+            return;
+        }
+        self.focus = Focus::Minibuffer(MinibufferMode::GitLogSearch);
+        self.minibuffer.prompt = "git-log search ".to_string();
+        self.minibuffer.input.clear();
+        self.minibuffer.candidates.clear();
+        self.minibuffer.selected = 0;
+        self.status =
+            "Search commit messages across all refs; empty shows recent history".to_string();
+    }
+
     fn open_git_branch_prompt(&mut self, repo_root: PathBuf) {
         self.pending_git_branch_create = Some(PendingGitBranchCreate { repo_root });
         self.focus = Focus::Minibuffer(MinibufferMode::GitBranchName);
@@ -2001,6 +2043,7 @@ impl App {
         self.pending_git_commit = None;
         self.pending_git_stash = None;
         self.pending_git_branch_create = None;
+        self.pending_git_stash_branch = None;
         self.pending_git_http_auth = None;
         self.dired_filter_preview_origin = None;
         self.quit_unsaved_queue.clear();
@@ -2171,6 +2214,10 @@ impl App {
             GitDestructiveAction::StashPush { .. } => "Stash tracked changes".to_string(),
             GitDestructiveAction::ApplyStash(index) => format!("Apply stash@{{{index}}}"),
             GitDestructiveAction::PopStash(index) => format!("Pop stash@{{{index}}}"),
+            GitDestructiveAction::DropStash(index) => format!("Drop stash@{{{index}}}"),
+            GitDestructiveAction::BranchFromStash { index, name } => {
+                format!("Create branch {name} from stash@{{{index}}}")
+            }
             GitDestructiveAction::Amend { .. } => "Amend HEAD commit".to_string(),
         };
         let mut lines = vec![
@@ -3293,6 +3340,43 @@ impl App {
         true
     }
 
+    fn apply_git_log_result(
+        &mut self,
+        generation: u64,
+        buffer_id: usize,
+        query: String,
+        result: std::result::Result<Vec<crate::editor::GitStatusRow>, String>,
+    ) -> bool {
+        if generation != self.git_log_generation || self.editor.current().id != buffer_id {
+            return false;
+        }
+        let failed = result.as_ref().err().cloned();
+        let rows = result.unwrap_or_else(|err| vec![crate::editor::GitStatusRow::Error(err)]);
+        let MajorMode::GitStatus(state) = &mut self.editor.current_mut().major_mode else {
+            return false;
+        };
+        self::git_status::upsert_log_search_rows(&mut state.rows, rows);
+        state.collapsed_sections.remove("Log Search");
+        state.visible_row_indices =
+            self::git_status::visible_row_indices(&state.rows, &state.collapsed_sections);
+        let text = render_git_status_rows(&state.rows, &state.collapsed_sections);
+        self.editor.current_mut().replace_text(&text, false);
+        if let Some(line) = text.lines().position(|line| line.contains("Log Search")) {
+            self.editor.current_mut().set_cursor_line_col(line, 0);
+        }
+        self.ensure_cursor_visible();
+        self.status = failed
+            .map(|err| format!("Git log search failed: {err}"))
+            .unwrap_or_else(|| {
+                if query.is_empty() {
+                    "Loaded Git log".to_string()
+                } else {
+                    format!("Git log results for {query}")
+                }
+            });
+        true
+    }
+
     fn open_git_diff_buffer(
         &mut self,
         repo_root: PathBuf,
@@ -3685,6 +3769,42 @@ impl App {
         self.open_git_stash_prompt(repo_root);
     }
 
+    fn drop_git_status_stash(&mut self) {
+        let Some(repo_root) = self.current_git_status_repo_root() else {
+            self.status = "No active repository".to_string();
+            return;
+        };
+        let Some(GitTarget::Stash { index, .. }) = self.current_git_status_target() else {
+            self.status = "Select a stash to drop".to_string();
+            return;
+        };
+        let files = self::git_status::stash_affected_paths(&repo_root, index).unwrap_or_default();
+        self.request_git_destructive_action(
+            repo_root,
+            files,
+            "drop permanently removes the selected stash without applying it",
+            GitDestructiveAction::DropStash(index),
+        );
+    }
+
+    fn branch_from_git_status_stash(&mut self) {
+        let Some(repo_root) = self.current_git_status_repo_root() else {
+            self.status = "No active repository".to_string();
+            return;
+        };
+        let Some(GitTarget::Stash { index, .. }) = self.current_git_status_target() else {
+            self.status = "Select a stash to create a branch".to_string();
+            return;
+        };
+        self.pending_git_stash_branch = Some(PendingGitStashBranch { repo_root, index });
+        self.focus = Focus::Minibuffer(MinibufferMode::GitStashBranchName);
+        self.minibuffer.prompt = format!("branch from stash@{{{index}}} ");
+        self.minibuffer.input.clear();
+        self.minibuffer.candidates.clear();
+        self.minibuffer.selected = 0;
+        self.status = "Type the new branch name".to_string();
+    }
+
     fn resolve_git_commit_submit(&mut self) {
         let message = self.minibuffer.input.trim().to_string();
         if message.is_empty() {
@@ -3744,6 +3864,69 @@ impl App {
             files,
             "stash saves tracked changes then resets those files to HEAD",
             GitDestructiveAction::StashPush { message },
+        );
+    }
+
+    fn resolve_git_log_search_submit(&mut self) {
+        let query = self.minibuffer.input.trim().to_string();
+        self.focus = Focus::Editor;
+        self.minibuffer.input.clear();
+        let Some(repo_root) = self.current_git_status_repo_root() else {
+            self.status = "Git status buffer was closed".to_string();
+            return;
+        };
+        let buffer_id = self.editor.current().id;
+        self.git_log_generation = self.git_log_generation.wrapping_add(1);
+        let generation = self.git_log_generation;
+        self.status = if query.is_empty() {
+            "Loading Git log…".to_string()
+        } else {
+            format!("Searching Git log for {query}…")
+        };
+        #[cfg(test)]
+        {
+            let result =
+                self::git_status::search_log(&repo_root, &query).map_err(|err| err.to_string());
+            self.apply_git_log_result(generation, buffer_id, query, result);
+            return;
+        }
+        #[cfg(not(test))]
+        {
+            let tx = self.app_event_tx.clone();
+            std::thread::spawn(move || {
+                let result =
+                    self::git_status::search_log(&repo_root, &query).map_err(|err| err.to_string());
+                let _ = tx.send(AppEvent::GitLogReady {
+                    generation,
+                    buffer_id,
+                    query,
+                    result,
+                });
+            });
+        }
+    }
+
+    fn resolve_git_stash_branch_submit(&mut self) {
+        let name = self.minibuffer.input.trim().to_string();
+        if name.is_empty() {
+            self.status = "Expected branch name".to_string();
+            return;
+        }
+        let Some(pending) = self.pending_git_stash_branch.take() else {
+            self.status = "No pending stash branch".to_string();
+            self.focus = Focus::Editor;
+            return;
+        };
+        let files = self::git_status::stash_affected_paths(&pending.repo_root, pending.index)
+            .unwrap_or_default();
+        self.request_git_destructive_action(
+            pending.repo_root,
+            files,
+            "branch-from-stash checks out the stash base, applies it, and drops the stash on success",
+            GitDestructiveAction::BranchFromStash {
+                index: pending.index,
+                name,
+            },
         );
     }
 
@@ -3866,6 +4049,22 @@ impl App {
                     self::git_status::pop_stash(&worker_root, index)
                         .map(|()| format!("Popped stash@{{{index}}}"))
                         .map_err(|err| format!("Pop stash failed: {err}"))
+                });
+            }
+            GitDestructiveAction::DropStash(index) => {
+                let worker_root = repo_root.clone();
+                self.launch_git_operation(repo_root, "Dropping stash", move || {
+                    self::git_status::drop_stash(&worker_root, index)
+                        .map(|()| format!("Dropped stash@{{{index}}}"))
+                        .map_err(|err| format!("Drop stash failed: {err}"))
+                });
+            }
+            GitDestructiveAction::BranchFromStash { index, name } => {
+                let worker_root = repo_root.clone();
+                self.launch_git_operation(repo_root, "Creating branch from stash", move || {
+                    self::git_status::branch_from_stash(&worker_root, index, &name)
+                        .map(|()| format!("Created {name} from stash@{{{index}}}"))
+                        .map_err(|err| format!("Branch from stash failed: {err}"))
                 });
             }
             GitDestructiveAction::Amend { message } => {

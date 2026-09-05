@@ -51,6 +51,8 @@ const DEFERRED_SECTIONS: [&str; 5] = [
     "Branches",
 ];
 
+const LOG_SEARCH_LIMIT: usize = 100;
+
 pub(crate) fn status_snapshot(path: &Path) -> Result<GitStatusSnapshot> {
     status_snapshot_with_sections(path, &HashSet::new())
 }
@@ -157,6 +159,63 @@ pub(crate) fn deferred_section_rows(repo_root: &Path, title: &str) -> Result<Vec
     Ok(rows)
 }
 
+pub(crate) fn search_log(repo_root: &Path, query: &str) -> Result<Vec<GitStatusRow>> {
+    let mut command = Command::new("git");
+    command
+        .args([
+            "log",
+            "--all",
+            "--regexp-ignore-case",
+            "--fixed-strings",
+            &format!("--max-count={LOG_SEARCH_LIMIT}"),
+            "--format=%H%x00%h%x00%s",
+        ])
+        .current_dir(repo_root);
+    if !query.is_empty() {
+        command.arg(format!("--grep={query}"));
+    }
+    let output = command.output()?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "{}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let mut rows = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let mut fields = line.splitn(3, '\0');
+        let (Some(object_id), Some(id), Some(summary)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        rows.push(GitStatusRow::Commit {
+            id: id.to_string(),
+            object_id: object_id.to_string(),
+            summary: summary.to_string(),
+        });
+    }
+    Ok(rows)
+}
+
+pub(crate) fn drop_stash(repo_root: &Path, index: usize) -> Result<()> {
+    run_git_cli(
+        repo_root,
+        &["stash", "drop", &format!("stash@{{{index}}}")],
+        format!("Dropped stash@{{{index}}}"),
+    )?;
+    Ok(())
+}
+
+pub(crate) fn branch_from_stash(repo_root: &Path, index: usize, name: &str) -> Result<()> {
+    run_git_cli(
+        repo_root,
+        &["stash", "branch", name, &format!("stash@{{{index}}}")],
+        format!("Created {name} from stash@{{{index}}}"),
+    )?;
+    Ok(())
+}
+
 pub(crate) fn is_deferred_placeholder(rows: &[GitStatusRow], title: &str) -> bool {
     rows.windows(2).any(|pair| {
         matches!(
@@ -186,6 +245,21 @@ pub(crate) fn replace_section_rows(
     let mut replacement = Vec::new();
     append_section(&mut replacement, title, section_rows);
     rows.splice(start..start, replacement);
+}
+
+pub(crate) fn upsert_log_search_rows(
+    rows: &mut Vec<GitStatusRow>,
+    section_rows: Vec<GitStatusRow>,
+) {
+    const TITLE: &str = "Log Search";
+    if rows
+        .iter()
+        .any(|row| matches!(row, GitStatusRow::Section { title, .. } if title == TITLE))
+    {
+        replace_section_rows(rows, TITLE, section_rows);
+    } else {
+        append_section(rows, TITLE, section_rows);
+    }
 }
 
 fn worktree_status_rows(

@@ -192,10 +192,13 @@ status line shows `SCROLLBACK`.
   - `p`: Push the current branch using the configured upstream; HTTP(S) remotes prompt for a username and masked password
   - `l`: Pull the current branch from upstream using `git pull --ff-only`; HTTP(S) remotes prompt for a username and masked password
 - `z`: Start a confirmed stash flow on file rows, or confirm popping `stash@{0}` on the selected top stash row
+- `x` on a stash: Confirm permanently dropping the selected stash
+- `Shift+B` on a stash: Name and confirm a new branch created from the stash base; the stash is applied and dropped only on success
+- `/`: Search commit messages case-insensitively across all refs; results appear in a reusable `Log Search` section (up to 100 commits)
 - `d`: Preview a diff for the current change, stash row, or commit-like row
 - Recent branches are shown from `HEAD` reflog history and can be checked out like normal branch rows
 - Commit-like rows are shown in both `Recent Commits` and `HEAD Reflog` sections
-- Current limitations: stash apply/pop require a clean repository and the current `HEAD` to match the stash base; only `stash@{0}` pop is supported right now
+- Current limitation: stash apply/pop require a clean repository and the current `HEAD` to match the stash base; branch-from-stash uses Git's native checkout/apply flow
 - Destructive Git confirmations show the repository, current branch, affected files, and the specific loss/overwrite risk before accepting `y`
 
 ## Git Diff Mode

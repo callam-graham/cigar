@@ -822,6 +822,91 @@ fn git_status_z_on_stash_row_pops_top_stash() {
 }
 
 #[test]
+fn git_status_slash_searches_log_across_refs_and_opens_results() {
+    let dir = init_committed_repo();
+    fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
+    run_git(&dir, &["add", "tracked.txt"]);
+    run_git(&dir, &["commit", "-m", "needle feature"]);
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE));
+    assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::GitLogSearch));
+    app.minibuffer.input = "needle".to_string();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    let text = app.editor.current().text.to_string();
+    assert!(text.contains("[-] Log Search (1)"));
+    assert!(text.contains("needle feature"));
+    assert!(!text.contains("  initial"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_status_x_drops_selected_stash_after_confirmation() {
+    let dir = init_committed_repo();
+    fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
+    run_git(&dir, &["stash", "push", "-m", "drop me"]);
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    expand_git_section(&mut app, "Stashes");
+    move_cursor_to_buffer_line_containing(&mut app, "stash@{0}");
+    app.handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE));
+    assert_eq!(
+        app.focus,
+        Focus::Minibuffer(MinibufferMode::ConfirmGitOperation)
+    );
+    assert!(
+        app.git_destructive_confirmation_lines()
+            .expect("confirmation")
+            .iter()
+            .any(|line| line.contains("Drop stash@{0}"))
+    );
+    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+
+    assert!(!app.editor.current().text.to_string().contains("stash@{0}"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_status_shift_b_creates_branch_from_stash_after_confirmation() {
+    let dir = init_committed_repo();
+    fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
+    run_git(&dir, &["stash", "push", "-m", "branch me"]);
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    expand_git_section(&mut app, "Stashes");
+    move_cursor_to_buffer_line_containing(&mut app, "stash@{0}");
+    app.handle_key(key(KeyCode::Char('B'), KeyModifiers::SHIFT));
+    assert_eq!(
+        app.focus,
+        Focus::Minibuffer(MinibufferMode::GitStashBranchName)
+    );
+    app.minibuffer.input = "from-stash".to_string();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        app.focus,
+        Focus::Minibuffer(MinibufferMode::ConfirmGitOperation)
+    );
+    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+
+    assert_eq!(
+        fs::read_to_string(dir.join("tracked.txt")).expect("stash content"),
+        "two\n"
+    );
+    let branch = Command::new("git")
+        .args(["branch", "--show-current"])
+        .current_dir(&dir)
+        .output()
+        .expect("git branch");
+    assert_eq!(String::from_utf8_lossy(&branch.stdout).trim(), "from-stash");
+    assert!(!app.editor.current().text.to_string().contains("stash@{0}"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn git_status_tab_collapses_section_and_refresh_preserves_it() {
     let dir = init_committed_repo();
     fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");

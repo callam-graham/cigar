@@ -105,6 +105,9 @@ enum EditorAction {
     GitStatusCycleVisibility,
     GitStatusNextSection,
     GitStatusPrevSection,
+    GitStatusSearchLog,
+    GitStatusDropStash,
+    GitStatusBranchFromStash,
     OpenModeHelp,
     OpenFileAtPoint,
     OpenGitCommitPopup,
@@ -556,6 +559,9 @@ impl App {
             EditorAction::GitStatusCycleVisibility => self.cycle_git_status_visibility(),
             EditorAction::GitStatusNextSection => self.jump_git_status_section(true),
             EditorAction::GitStatusPrevSection => self.jump_git_status_section(false),
+            EditorAction::GitStatusSearchLog => self.open_git_log_search_prompt(),
+            EditorAction::GitStatusDropStash => self.drop_git_status_stash(),
+            EditorAction::GitStatusBranchFromStash => self.branch_from_git_status_stash(),
             EditorAction::OpenModeHelp => {
                 self.pending_input = PendingInput::LeaderHelp;
                 self.status = "Leader help".to_string();

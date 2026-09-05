@@ -277,13 +277,16 @@ pub(super) const SECTIONS: &[KeybindingSection] = &[
             ("c / Shift+C", "Start a commit / open the commit popup"),
             ("Shift+A", "Amend HEAD from the selected latest commit row"),
             ("z", "Confirm stash, or confirm popping the top stash"),
+            ("x", "Drop the selected stash, with confirmation"),
+            ("Shift+B", "Create a branch from the selected stash"),
+            ("/", "Search commit messages across all refs"),
             ("b / Shift+P", "Branch popup / remote popup"),
             ("d", "Preview a diff for the row under the cursor"),
             ("?", "Git status mode help popup"),
         ],
         &[
             "The header shows the current branch plus upstream tracking when configured.",
-            "Destructive Git confirmation shows repository, branch, affected files, and risk. Stash apply/pop needs a clean matching repository.",
+            "Destructive Git confirmation shows repository, branch, affected files, and risk. Stash apply/pop needs a clean matching repository; log searches return at most 100 commits.",
         ],
     ),
     section(
