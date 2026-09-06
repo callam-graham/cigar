@@ -286,7 +286,7 @@ pub(super) const SECTIONS: &[KeybindingSection] = &[
         ],
         &[
             "The header shows the current branch plus upstream tracking when configured.",
-            "Destructive Git confirmation shows repository, branch, affected files, and risk. Stash apply/pop needs a clean matching repository; log searches return at most 100 commits.",
+            "Destructive Git confirmation shows repository, branch or detached HEAD, affected files, and risk; stash prompts also name the stash id, message, and base commit. Stash apply/pop needs a clean matching repository; log searches return at most 100 commits.",
         ],
     ),
     section(
@@ -342,7 +342,10 @@ pub(super) const SECTIONS: &[KeybindingSection] = &[
             ("q", "Close blame and return to the source buffer"),
             ("?", "Git blame mode help popup"),
         ],
-        &["Opened from a saved, unmodified file with M-x git-blame."],
+        &[
+            "Opened from a saved, unmodified file with M-x git-blame.",
+            "Commit, author, and summary are fixed-width columns measured in terminal cells, so non-ASCII author names stay aligned.",
+        ],
     ),
     section(
         "Terminal Mode",

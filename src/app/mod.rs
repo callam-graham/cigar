@@ -649,10 +649,37 @@ enum PendingConfirm {
 #[derive(Clone, Debug)]
 struct GitDestructiveConfirmation {
     repo_root: PathBuf,
+    /// Branch name, or an explicit detached/unborn description of `HEAD`.
     branch: String,
-    affected_files: Vec<PathBuf>,
+    affected: GitAffectedPaths,
+    /// Identity of the stash a stash operation names, when it could be read.
+    stash: Option<GitStashIdentity>,
     risk: String,
     action: GitDestructiveAction,
+}
+
+/// Paths an operation would touch. Failing to read them is reported instead of
+/// being flattened into an empty list, which would read as "nothing at risk".
+#[derive(Clone, Debug)]
+enum GitAffectedPaths {
+    Known(Vec<PathBuf>),
+    Unavailable(String),
+}
+
+impl From<Vec<PathBuf>> for GitAffectedPaths {
+    fn from(paths: Vec<PathBuf>) -> Self {
+        Self::Known(paths)
+    }
+}
+
+/// A stash named by its reflog index alone is ambiguous: the index shifts when
+/// any stash is pushed or dropped. The object id and message pin it down.
+#[derive(Clone, Debug)]
+struct GitStashIdentity {
+    index: usize,
+    name: String,
+    object_id: String,
+    base_commit: String,
 }
 
 #[derive(Clone, Debug)]
@@ -2245,6 +2272,31 @@ impl App {
         true
     }
 
+    /// Prompts for a stash operation. The stash identity and the paths it
+    /// carries are read here, from the stash itself, so the prompt names the
+    /// exact stash the operation will run against.
+    fn request_git_destructive_stash_action(
+        &mut self,
+        repo_root: PathBuf,
+        index: usize,
+        risk: impl Into<String>,
+        action: GitDestructiveAction,
+    ) {
+        let (stash, affected) = match self::git_status::stash_summary(&repo_root, index) {
+            Ok(summary) => (
+                Some(GitStashIdentity {
+                    index: summary.index,
+                    name: summary.name,
+                    object_id: summary.object_id,
+                    base_commit: summary.base_commit,
+                }),
+                GitAffectedPaths::Known(summary.affected_paths),
+            ),
+            Err(err) => (None, GitAffectedPaths::Unavailable(err.to_string())),
+        };
+        self.request_git_destructive_confirmation(repo_root, affected, stash, risk, action);
+    }
+
     fn request_git_destructive_action(
         &mut self,
         repo_root: PathBuf,
@@ -2252,12 +2304,29 @@ impl App {
         risk: impl Into<String>,
         action: GitDestructiveAction,
     ) {
-        let branch = self::helpers::detect_git_branch(&repo_root)
-            .unwrap_or_else(|| "(detached HEAD)".to_string());
+        self.request_git_destructive_confirmation(
+            repo_root,
+            affected_files.into(),
+            None,
+            risk,
+            action,
+        );
+    }
+
+    fn request_git_destructive_confirmation(
+        &mut self,
+        repo_root: PathBuf,
+        affected: GitAffectedPaths,
+        stash: Option<GitStashIdentity>,
+        risk: impl Into<String>,
+        action: GitDestructiveAction,
+    ) {
+        let branch = self::helpers::describe_git_head(&repo_root);
         self.pending_confirm = Some(PendingConfirm::GitDestructive(GitDestructiveConfirmation {
             repo_root,
             branch,
-            affected_files,
+            affected,
+            stash,
             risk: risk.into(),
             action,
         }));
@@ -2290,6 +2359,13 @@ impl App {
         let Some(PendingConfirm::GitDestructive(pending)) = &self.pending_confirm else {
             return None;
         };
+        let stash_index = match &pending.action {
+            GitDestructiveAction::ApplyStash(index)
+            | GitDestructiveAction::PopStash(index)
+            | GitDestructiveAction::DropStash(index)
+            | GitDestructiveAction::BranchFromStash { index, .. } => Some(*index),
+            _ => None,
+        };
         let operation = match &pending.action {
             GitDestructiveAction::DiscardPath(_) => "Discard file changes".to_string(),
             GitDestructiveAction::DiscardHunk { .. } => "Discard diff hunk".to_string(),
@@ -2313,23 +2389,46 @@ impl App {
             format!("Operation: {operation}"),
             format!("Repository: {}", pending.repo_root.display()),
             format!("Branch: {}", pending.branch),
-            "Affected files:".to_string(),
         ];
-        if pending.affected_files.is_empty() {
-            lines.push("  (none; operation requires a clean worktree)".to_string());
+        if let Some(index) = stash_index {
+            lines.push(match &pending.stash {
+                Some(stash) => format!(
+                    "Stash: stash@{{{}}} {} \"{}\" (base {})",
+                    stash.index,
+                    self::helpers::short_git_id(&stash.object_id),
+                    stash.name,
+                    self::helpers::short_git_id(&stash.base_commit)
+                ),
+                None => format!("Stash: stash@{{{index}}} (could not be read)"),
+            });
+        }
+        // Dropping a stash never writes to the worktree; the paths listed are the
+        // content that disappears with it.
+        let heading = if matches!(pending.action, GitDestructiveAction::DropStash(_)) {
+            "Stash contents that will be lost:"
         } else {
-            lines.extend(
-                pending
-                    .affected_files
-                    .iter()
-                    .take(8)
-                    .map(|path| format!("  {}", path.display())),
-            );
-            if pending.affected_files.len() > 8 {
-                lines.push(format!(
-                    "  … and {} more file(s)",
-                    pending.affected_files.len() - 8
-                ));
+            "Affected files:"
+        };
+        lines.push(heading.to_string());
+        match &pending.affected {
+            GitAffectedPaths::Unavailable(err) => {
+                lines.push(format!("  (could not be determined: {err})"));
+            }
+            GitAffectedPaths::Known(paths) if paths.is_empty() => {
+                let empty = if stash_index.is_some() {
+                    "  (this stash records no file changes)"
+                } else {
+                    "  (none; operation requires a clean worktree)"
+                };
+                lines.push(empty.to_string());
+            }
+            GitAffectedPaths::Known(paths) => {
+                for path in paths.iter().take(8) {
+                    lines.push(format!("  {}", path.display()));
+                }
+                if paths.len() > 8 {
+                    lines.push(format!("  … and {} more file(s)", paths.len() - 8));
+                }
             }
         }
         lines.push(format!("Risk: {}", pending.risk));
@@ -4246,12 +4345,10 @@ impl App {
             return;
         };
         if let GitTarget::Stash { index, .. } = target.clone() {
-            let files =
-                self::git_status::stash_affected_paths(&repo_root, index).unwrap_or_default();
-            self.request_git_destructive_action(
+            self.request_git_destructive_stash_action(
                 repo_root,
-                files,
-                "stash apply overwrites index and worktree paths with stashed content",
+                index,
+                "stash apply resets the index and overwrites the listed worktree paths with stashed content",
                 GitDestructiveAction::ApplyStash(index),
             );
             return;
@@ -4338,12 +4435,10 @@ impl App {
             return;
         };
         if let Some(GitTarget::Stash { index, .. }) = self.current_git_status_target() {
-            let files =
-                self::git_status::stash_affected_paths(&repo_root, index).unwrap_or_default();
-            self.request_git_destructive_action(
+            self.request_git_destructive_stash_action(
                 repo_root,
-                files,
-                "stash pop overwrites files and permanently removes the stash if apply succeeds",
+                index,
+                "stash pop overwrites the listed files and permanently removes the stash if apply succeeds",
                 GitDestructiveAction::PopStash(index),
             );
             return;
@@ -4360,10 +4455,9 @@ impl App {
             self.status = "Select a stash to drop".to_string();
             return;
         };
-        let files = self::git_status::stash_affected_paths(&repo_root, index).unwrap_or_default();
-        self.request_git_destructive_action(
+        self.request_git_destructive_stash_action(
             repo_root,
-            files,
+            index,
             "drop permanently removes the selected stash without applying it",
             GitDestructiveAction::DropStash(index),
         );
@@ -4499,11 +4593,9 @@ impl App {
             self.focus = Focus::Editor;
             return;
         };
-        let files = self::git_status::stash_affected_paths(&pending.repo_root, pending.index)
-            .unwrap_or_default();
-        self.request_git_destructive_action(
+        self.request_git_destructive_stash_action(
             pending.repo_root,
-            files,
+            pending.index,
             "branch-from-stash checks out the stash base, applies it, and drops the stash on success",
             GitDestructiveAction::BranchFromStash {
                 index: pending.index,

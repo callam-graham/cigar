@@ -32,6 +32,41 @@ pub(super) fn detect_git_branch(root: &Path) -> Option<String> {
     }
 }
 
+/// Describes what `HEAD` points at for confirmation prompts. `git rev-parse
+/// --abbrev-ref HEAD` prints the literal `HEAD` when detached, which would
+/// otherwise be shown as if it were a branch named "HEAD".
+pub(super) fn describe_git_head(root: &Path) -> String {
+    match detect_git_branch(root) {
+        Some(branch) if branch != "HEAD" => branch,
+        _ => match short_head_commit(root) {
+            Some(id) => format!("(detached HEAD at {id})"),
+            None => "(unborn HEAD)".to_string(),
+        },
+    }
+}
+
+/// Abbreviates a full object id for display. Object ids are hex, so slicing on
+/// bytes is safe here.
+pub(super) fn short_git_id(id: &str) -> &str {
+    &id[..id.len().min(8)]
+}
+
+fn short_head_commit(root: &Path) -> Option<String> {
+    let output = ProcessCommand::new("git")
+        .arg("-C")
+        .arg(root)
+        .arg("rev-parse")
+        .arg("--short")
+        .arg("HEAD")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!id.is_empty()).then_some(id)
+}
+
 pub(super) fn fuzzy_match_score(candidate: &str, input: &str) -> Option<usize> {
     let needle: Vec<char> = input.chars().flat_map(|c| c.to_lowercase()).collect();
     if needle.is_empty() {

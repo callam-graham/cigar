@@ -10,11 +10,14 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::GutterMark;
 use crate::app::dired::{self, DiredStyleKey};
+use crate::app::git_workflow::BLAME_SEPARATOR;
 use crate::app::keybindings::{
     entry_columns as keybindings_entry_columns, row_text as keybindings_row_text,
 };
 use crate::app::{App, Focus, LineNumberMode, MinibufferMode, SplitOrientation};
-use crate::editor::{AgendaRow, Buffer, DiredEntry, GitStatusRow, KeybindingsRow, MajorMode};
+use crate::editor::{
+    AgendaRow, Buffer, DiredEntry, GitBlameState, GitStatusRow, KeybindingsRow, MajorMode,
+};
 use crate::text_metrics::char_col_to_screen_col;
 const EDITOR_HORIZONTAL_PADDING: u16 = 1;
 
@@ -224,9 +227,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                     viewport_top,
                     content_area.height as usize,
                 ),
-                MajorMode::GitBlame(_) => git_diff_lines(
+                MajorMode::GitBlame(state) => git_blame_lines(
                     app,
-                    buffer,
+                    state,
                     cursor_line,
                     viewport_top,
                     content_area.height as usize,
@@ -1060,6 +1063,76 @@ fn git_diff_lines(
         .collect()
 }
 
+/// Renders blame rows directly from `GitBlameState`, one row per buffer line and
+/// only for the visible window. Blame has its own columns, so it cannot reuse the
+/// diff renderer: a blamed line starting with `-` or `@@` is ordinary source, not
+/// a diff marker.
+fn git_blame_lines(
+    app: &App,
+    state: &GitBlameState,
+    cursor_line: usize,
+    top: usize,
+    height: usize,
+) -> Vec<Line<'static>> {
+    let end = top.saturating_add(height).min(state.rows.len());
+    let cursor_commit = state.rows.get(cursor_line).map(|row| row.commit.as_str());
+    (top..end)
+        .map(|idx| {
+            let row = &state.rows[idx];
+            let row_style = if idx == cursor_line {
+                Style::default().bg(app.theme.ui.selection_bg)
+            } else {
+                Style::default()
+            };
+            let columns = row.columns();
+            // The cursor row's commit is highlighted on every line it owns, so
+            // `n`/`p` commit navigation shows the extent of the jump target.
+            let same_commit = cursor_commit == Some(row.commit.as_str());
+            let commit_style = if row.is_uncommitted() {
+                Style::default()
+                    .fg(app.theme.ui.git_modified)
+                    .add_modifier(Modifier::ITALIC)
+            } else if same_commit {
+                Style::default()
+                    .fg(app.theme.ui.gutter_current)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(app.theme.syntax.constant)
+            };
+            let spans = vec![
+                Span::styled(columns.commit, commit_style.patch(row_style)),
+                Span::styled(" ", row_style),
+                Span::styled(
+                    columns.author,
+                    Style::default()
+                        .fg(app.theme.syntax.function)
+                        .patch(row_style),
+                ),
+                Span::styled(" ", row_style),
+                Span::styled(
+                    columns.summary,
+                    Style::default()
+                        .fg(app.theme.syntax.comment)
+                        .patch(row_style),
+                ),
+                Span::styled(
+                    BLAME_SEPARATOR,
+                    Style::default()
+                        .fg(app.theme.syntax.punctuation_special)
+                        .patch(row_style),
+                ),
+                Span::styled(
+                    columns.text,
+                    Style::default()
+                        .fg(app.theme.syntax.variable)
+                        .patch(row_style),
+                ),
+            ];
+            Line::from(spans).style(row_style)
+        })
+        .collect()
+}
+
 fn keybindings_text(app: &App, rows: &[KeybindingsRow], cursor_line: usize) -> Text<'static> {
     let lines = rows
         .iter()
@@ -1841,12 +1914,14 @@ fn status_left_text(
 #[cfg(test)]
 mod tests {
     use super::{
-        agenda_text, dired_text, draw, git_diff_lines, keybindings_text, status_left_text,
+        agenda_text, dired_text, draw, git_blame_lines, git_diff_lines, keybindings_text,
+        status_left_text,
     };
     use crate::app::App;
+    use crate::app::git_workflow::BlameLine;
     use crate::editor::{
-        AgendaPriority, AgendaRow, AgendaTask, Buffer, DiredEntry, GitTarget, KeybindingsRow,
-        MajorMode,
+        AgendaPriority, AgendaRow, AgendaTask, Buffer, DiredEntry, GitBlameState, GitTarget,
+        KeybindingsRow, MajorMode,
     };
     use crate::text_metrics::char_col_to_screen_col;
     use ratatui::{Terminal, backend::TestBackend};
@@ -1894,6 +1969,104 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0].spans[0].content.as_ref(), "+line 5000");
         assert_eq!(lines[2].spans[0].content.as_ref(), "+line 5002");
+    }
+
+    fn blame_rows() -> Vec<BlameLine> {
+        vec![
+            BlameLine {
+                commit: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                author: "Ada Lovelace".to_string(),
+                summary: "Explain the engine".to_string(),
+                source_line: 0,
+                text: "-- not a diff marker".to_string(),
+            },
+            BlameLine {
+                commit: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                author: "中文作者名".to_string(),
+                summary: "宽字符摘要".to_string(),
+                source_line: 1,
+                text: "@@ also not a diff marker".to_string(),
+            },
+            BlameLine {
+                commit: "0".repeat(40),
+                author: "Not Committed Yet".to_string(),
+                summary: "Version in the worktree".to_string(),
+                source_line: 2,
+                text: "draft".to_string(),
+            },
+        ]
+    }
+
+    fn blame_state(rows: Vec<BlameLine>) -> GitBlameState {
+        GitBlameState {
+            repo_root: PathBuf::from("/tmp/repo"),
+            source_path: PathBuf::from("/tmp/repo/tracked.txt"),
+            rows,
+            origin_buffer_id: None,
+        }
+    }
+
+    fn metadata_width(line: &ratatui::text::Line<'_>) -> usize {
+        line.spans[..5]
+            .iter()
+            .map(|span| unicode_width::UnicodeWidthStr::width(span.content.as_ref()))
+            .sum()
+    }
+
+    #[test]
+    fn blame_rendering_is_windowed_and_styles_its_own_columns() {
+        let app = App::new().expect("app");
+        let rows = blame_rows();
+        let state = blame_state(rows.clone());
+
+        let lines = git_blame_lines(&app, &state, 0, 1, 2);
+        assert_eq!(lines.len(), 2, "only the window is rendered");
+
+        // Blame columns are their own spans; the code column is not styled as a
+        // diff even though it starts with `@@` or `--`.
+        let wide_row = &lines[0];
+        assert_eq!(wide_row.spans.len(), 7);
+        let code: &str = wide_row.spans[6].content.as_ref();
+        assert_eq!(code, "@@ also not a diff marker");
+        let commit_fg = wide_row.spans[0].style.fg;
+        let code_fg = wide_row.spans[6].style.fg;
+        assert_ne!(commit_fg, code_fg);
+
+        // The uncommitted row gets its own commit styling.
+        let uncommitted_fg = lines[1].spans[0].style.fg;
+        assert_ne!(uncommitted_fg, commit_fg);
+
+        // Metadata columns align by display width across scripts.
+        assert_eq!(metadata_width(&lines[0]), metadata_width(&lines[1]));
+
+        // Rendered spans reproduce the buffer text exactly, so the cursor column
+        // keeps matching what is on screen.
+        let source = PathBuf::from("/tmp/repo/tracked.txt");
+        let root = PathBuf::from("/tmp/repo");
+        let buffer = Buffer::git_blame(7, root, source, rows, None);
+        for (idx, line) in lines.iter().enumerate() {
+            let rendered = line
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>();
+            let text = buffer.text.line(idx + 1).to_string();
+            assert_eq!(rendered, text.trim_end());
+        }
+    }
+
+    #[test]
+    fn blame_rendering_highlights_the_cursor_commit() {
+        let app = App::new().expect("app");
+        let state = blame_state(blame_rows());
+
+        // Rows 0 and 1 share the cursor row's commit; row 2 does not.
+        let lines = git_blame_lines(&app, &state, 0, 0, 3);
+        let cursor_fg = lines[0].spans[0].style.fg;
+        assert_eq!(cursor_fg, lines[1].spans[0].style.fg);
+        assert_ne!(cursor_fg, lines[2].spans[0].style.fg);
+        assert_eq!(lines[0].style.bg, Some(app.theme.ui.selection_bg));
+        assert_eq!(lines[1].style.bg, None);
     }
 
     fn status_text_with_flags(macro_recording: bool, terminal_scrollback: bool) -> String {

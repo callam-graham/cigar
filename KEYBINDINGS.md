@@ -206,7 +206,8 @@ status line shows `SCROLLBACK`.
 - Recent branches are shown from `HEAD` reflog history and can be checked out like normal branch rows
 - Commit-like rows are shown in both `Recent Commits` and `HEAD Reflog` sections
 - Current limitation: stash apply/pop require a clean repository and the current `HEAD` to match the stash base; branch-from-stash uses Git's native checkout/apply flow
-- Destructive Git confirmations show the repository, current branch, affected files, and the specific loss/overwrite risk before accepting `y`
+- Destructive Git confirmations show the repository, the current branch (or the detached/unborn `HEAD` it is on), affected files, and the specific loss/overwrite risk before accepting `y`
+- Stash confirmations additionally name the stash being acted on — index, object id, message, and base commit — and list only the paths that stash carries; if the stash cannot be read, the prompt says so instead of showing an empty file list
 
 ## Git Diff Mode
 - Opened from git status via `d`, or `Enter` on a stash or commit-like row
@@ -225,7 +226,8 @@ status line shows `SCROLLBACK`.
 - `n` / `p`: Jump to the next / previous distinct commit
 - `Enter`: Open the commit diff at point
 - `q`: Close blame and return to the source buffer
-- Full interactive UIs for submodules/worktrees, interactive rebase, and three-way merge are deferred; step 7 provides validated argv-only command plans but does not execute them
+- Rows render through a dedicated blame renderer: commit, author, and summary are separate columns padded to fixed terminal display widths (so non-ASCII author names stay aligned), the cursor row's commit is highlighted on every line it owns, and uncommitted lines are marked
+- Full interactive UIs for submodules/worktrees, interactive rebase, and three-way merge are deferred; step 7 provides validated argv-only command plans but does not execute them (for example `git rebase --interactive <upstream>`, whose upstream is rejected if it is empty, starts with `-`, or contains whitespace/control characters)
 
 ## Keybindings Mode
 - `F1` or `M-x keybindings`: Open the keybinding manual in a read-only `*keybindings*` buffer

@@ -906,6 +906,214 @@ fn git_status_shift_b_creates_branch_from_stash_after_confirmation() {
     let _ = fs::remove_dir_all(dir);
 }
 
+/// Opens git status on a repo holding one stash, with the cursor on the stash
+/// row, so stash confirmation metadata can be inspected key by key.
+fn repo_with_stash_and_untouched_file() -> PathBuf {
+    let dir = init_committed_repo();
+    fs::write(dir.join("untouched.txt"), "keep\n").expect("write untouched");
+    run_git(&dir, &["add", "untouched.txt"]);
+    run_git(&dir, &["commit", "-m", "second file"]);
+    fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
+    run_git(&dir, &["stash", "push", "-m", "shelve tracked"]);
+    dir
+}
+
+fn stash_confirmation_lines(
+    app: &mut App,
+    dir: &Path,
+    key_press: crossterm::event::KeyEvent,
+) -> Vec<String> {
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    expand_git_section(app, "Stashes");
+    move_cursor_to_buffer_line_containing(app, "stash@{0}");
+    app.handle_key(key_press);
+    assert_eq!(
+        app.focus,
+        Focus::Minibuffer(MinibufferMode::ConfirmGitOperation),
+        "expected a destructive confirmation in {}",
+        dir.display()
+    );
+    app.git_destructive_confirmation_lines()
+        .expect("confirmation")
+}
+
+fn assert_line(lines: &[String], expected: &str) {
+    let found = lines.iter().any(|line| line == expected);
+    assert!(found, "missing {expected:?} in {lines:?}");
+}
+
+fn assert_contains(lines: &[String], needle: &str) {
+    let found = lines.iter().any(|line| line.contains(needle));
+    assert!(found, "missing {needle:?} in {lines:?}");
+}
+
+fn assert_lacks(lines: &[String], needle: &str) {
+    let found = lines.iter().any(|line| line.contains(needle));
+    assert!(!found, "unexpected {needle:?} in {lines:?}");
+}
+
+fn stash_object_id(dir: &Path) -> String {
+    let output = Command::new("git")
+        .args(["rev-parse", "refs/stash"])
+        .current_dir(dir)
+        .output()
+        .expect("git rev-parse");
+    let bytes = output.stdout;
+    String::from_utf8_lossy(&bytes).trim().to_string()
+}
+
+#[test]
+fn stash_confirmation_names_repository_branch_stash_identity_and_paths() {
+    let dir = repo_with_stash_and_untouched_file();
+    let stash_id = stash_object_id(&dir);
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+
+    // `u` on a stash row applies it.
+    let press = key(KeyCode::Char('u'), KeyModifiers::NONE);
+    let lines = stash_confirmation_lines(&mut app, &dir, press);
+
+    assert_line(&lines, "Operation: Apply stash@{0}");
+    assert_line(&lines, &format!("Repository: {}", dir.display()));
+    assert_line(&lines, "Branch: master");
+    assert_line(&lines, "Affected files:");
+    assert_contains(&lines, "Risk:");
+
+    let stash_line = lines
+        .iter()
+        .find(|line| line.starts_with("Stash: "))
+        .unwrap_or_else(|| panic!("missing stash identity in {lines:?}"));
+    assert!(stash_line.contains("stash@{0}"), "{stash_line}");
+    assert!(stash_line.contains(&stash_id[..8]), "{stash_line}");
+    assert!(stash_line.contains("shelve tracked"), "{stash_line}");
+
+    // The stash records exactly the file it shelved: not every tracked path,
+    // and not an empty list.
+    assert_line(&lines, "  tracked.txt");
+    assert_lacks(&lines, "untouched.txt");
+    assert_lacks(&lines, "requires a clean worktree");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn stash_pop_and_drop_confirmations_carry_stash_metadata() {
+    let cases = [
+        ("Pop stash@{0}", 'z', "Affected files:"),
+        ("Drop stash@{0}", 'x', "Stash contents that will be lost:"),
+    ];
+    for (label, shortcut, heading) in cases {
+        let dir = repo_with_stash_and_untouched_file();
+        let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+        let press = key(KeyCode::Char(shortcut), KeyModifiers::NONE);
+        let lines = stash_confirmation_lines(&mut app, &dir, press);
+
+        assert_line(&lines, &format!("Operation: {label}"));
+        assert_contains(&lines, "shelve tracked");
+        assert_line(&lines, "  tracked.txt");
+        // Dropping a stash writes nothing to the worktree, so its paths are
+        // described as content that disappears instead of files being written.
+        assert_line(&lines, heading);
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn branch_from_stash_confirmation_carries_stash_metadata() {
+    let dir = repo_with_stash_and_untouched_file();
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    expand_git_section(&mut app, "Stashes");
+    move_cursor_to_buffer_line_containing(&mut app, "stash@{0}");
+    app.handle_key(key(KeyCode::Char('B'), KeyModifiers::SHIFT));
+    app.minibuffer.input = "from-stash".to_string();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    let lines = app
+        .git_destructive_confirmation_lines()
+        .expect("confirmation");
+    let operation = "Operation: Create branch from-stash from stash@{0}";
+    assert_line(&lines, operation);
+    assert_contains(&lines, "shelve tracked");
+    assert_line(&lines, "  tracked.txt");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn stash_confirmation_describes_detached_head() {
+    let dir = repo_with_stash_and_untouched_file();
+    run_git(&dir, &["checkout", "--detach", "--quiet"]);
+
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    let press = key(KeyCode::Char('x'), KeyModifiers::NONE);
+    let lines = stash_confirmation_lines(&mut app, &dir, press);
+
+    assert_contains(&lines, "Branch: (detached HEAD at ");
+    assert_lacks(&lines, "Branch: HEAD");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn unreadable_stash_confirmation_reports_missing_metadata() {
+    // A stash that cannot be read must say so instead of claiming that no
+    // files are at risk.
+    let dir = init_committed_repo();
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    let risk = "drop permanently removes the selected stash without applying it";
+    let action = GitDestructiveAction::DropStash(7);
+    app.request_git_destructive_stash_action(dir.clone(), 7, risk, action);
+
+    let lines = app
+        .git_destructive_confirmation_lines()
+        .expect("confirmation");
+    assert_line(&lines, "Stash: stash@{7} (could not be read)");
+    assert_contains(&lines, "could not be determined");
+    assert_lacks(&lines, "requires a clean worktree");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn stash_summary_reports_identity_and_only_changed_paths() {
+    let dir = repo_with_stash_and_untouched_file();
+    let summary = crate::app::git_status::stash_summary(&dir, 0).expect("summary");
+
+    assert_eq!(summary.index, 0);
+    // Git's own reflog message for `git stash push -m` is "On <branch>: <message>".
+    assert!(
+        summary.name.contains("shelve tracked"),
+        "unexpected stash name {:?}",
+        summary.name
+    );
+    assert_eq!(summary.affected_paths, vec![PathBuf::from("tracked.txt")]);
+    assert_eq!(summary.object_id.len(), 40);
+    assert_eq!(summary.base_commit.len(), 40);
+    assert!(crate::app::git_status::stash_summary(&dir, 9).is_err());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn stash_summary_includes_untracked_content() {
+    let dir = init_committed_repo();
+    fs::write(dir.join("untracked.txt"), "shelved\n").expect("write untracked");
+    run_git(
+        &dir,
+        &[
+            "stash",
+            "push",
+            "--include-untracked",
+            "-m",
+            "with untracked",
+        ],
+    );
+
+    let summary = crate::app::git_status::stash_summary(&dir, 0).expect("summary");
+    assert_eq!(
+        summary.affected_paths,
+        vec![PathBuf::from("untracked.txt")],
+        "the stash's third parent carries included untracked paths"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
 #[test]
 fn git_status_tab_collapses_section_and_refresh_preserves_it() {
     let dir = init_committed_repo();
@@ -3676,6 +3884,44 @@ fn git_conflict_accept_ours_is_an_undoable_edit() {
     assert!(app.editor.current().dirty);
     assert!(app.editor.current_mut().undo());
     assert_eq!(app.editor.current().text.to_string(), conflicted);
+}
+
+fn blame_metadata_width(line: &str) -> usize {
+    let separator = crate::app::git_workflow::BLAME_SEPARATOR;
+    let (metadata, _) = line.split_once(separator).expect("separator");
+    unicode_width::UnicodeWidthStr::width(metadata)
+}
+
+#[test]
+fn git_blame_rows_align_by_display_width_and_keep_commit_navigation() {
+    let dir = init_committed_repo();
+    // A second commit from an author whose name is wider than its char count.
+    fs::write(dir.join("tracked.txt"), "one\ntwo\n").expect("rewrite tracked");
+    run_git(&dir, &["add", "tracked.txt"]);
+    run_git(&dir, &["config", "user.name", "中文作者名"]);
+    run_git(&dir, &["commit", "-m", "add second line"]);
+
+    let path = dir.join("tracked.txt");
+    let mut app = App::new_with_initial_path(Some(path)).expect("app");
+    app.open_git_blame();
+    assert!(app.editor.current().is_git_blame_mode());
+
+    let text = app.editor.current().text.to_string();
+    let lines = text.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 2, "one row per source line: {text}");
+    let first = blame_metadata_width(lines[0]);
+    let second = blame_metadata_width(lines[1]);
+    assert_eq!(first, second, "columns must align by width: {text}");
+    assert!(lines[0].ends_with("one"), "{text}");
+    assert!(lines[1].ends_with("two"), "{text}");
+
+    // Commit navigation still maps buffer lines to blame rows.
+    app.editor.current_mut().set_cursor_line_col(0, 0);
+    app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
+    assert_eq!(app.editor.current().line_col().0, 1);
+    app.handle_key(key(KeyCode::Char('p'), KeyModifiers::NONE));
+    assert_eq!(app.editor.current().line_col().0, 0);
+    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]

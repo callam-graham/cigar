@@ -3,7 +3,7 @@ use gix::bstr::{BString, ByteSlice};
 use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog};
 use gix::refs::{FullName, Target};
 use gix::status::Item;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -937,18 +937,119 @@ pub(crate) fn pop_stash(repo_root: &Path, index: usize) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn stash_affected_paths(repo_root: &Path, index: usize) -> Result<Vec<PathBuf>> {
-    let repo = gix::open(repo_root)?;
+/// Identity and blast radius of one stash entry, used to describe a stash
+/// operation before it is confirmed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StashSummary {
+    pub index: usize,
+    pub name: String,
+    pub object_id: String,
+    pub base_commit: String,
+    pub affected_paths: Vec<PathBuf>,
+}
+
+pub(crate) fn stash_summary(repo_root: &Path, index: usize) -> Result<StashSummary> {
+    let repo = gix::discover(repo_root)?;
     let entry = stash_entry(&repo, index)?;
-    let diff = stash_diff(&repo, &entry)?;
-    let mut paths = diff
-        .lines()
-        .filter_map(|line| line.strip_prefix("diff --git a/"))
-        .filter_map(|line| line.split_once(" b/").map(|(_, path)| PathBuf::from(path)))
-        .collect::<Vec<_>>();
-    paths.sort();
-    paths.dedup();
-    Ok(paths)
+    let stash_commit = repo.find_object(entry.stash_oid)?.into_commit();
+    let base_commit_id = stash_commit
+        .parent_ids()
+        .next()
+        .ok_or_else(|| anyhow!("Malformed stash: missing base parent"))?
+        .detach();
+    Ok(StashSummary {
+        index: entry.index,
+        name: entry.name.clone(),
+        object_id: entry.stash_oid.to_string(),
+        base_commit: base_commit_id.to_string(),
+        affected_paths: stash_changed_paths(&repo, &entry)?,
+    })
+}
+
+/// Paths whose index or worktree content the stash carries, compared tree to
+/// tree. The rendered stash diff cannot answer this: it has no `diff --git`
+/// headers and it walks every tracked path, including unchanged ones.
+fn stash_changed_paths(repo: &gix::Repository, entry: &StashEntry) -> Result<Vec<PathBuf>> {
+    let stash_commit = repo.find_object(entry.stash_oid)?.into_commit();
+    let mut parents = stash_commit.parent_ids();
+    let base_commit_id = parents
+        .next()
+        .ok_or_else(|| anyhow!("Malformed stash: missing base parent"))?
+        .detach();
+    let index_commit_id = parents.next().map(|id| id.detach());
+    let untracked_commit_id = parents.next().map(|id| id.detach());
+    let base_tree_id = repo
+        .find_object(base_commit_id)?
+        .into_commit()
+        .tree_id()?
+        .detach();
+    let worktree_tree_id = stash_commit.tree_id()?.detach();
+
+    let mut paths = changed_paths_between_trees(repo, base_tree_id, worktree_tree_id)?;
+    // Applying a stash also resets the index to the stash's index commit, so
+    // paths that differ only there are affected too.
+    if let Some(index_commit_id) = index_commit_id {
+        let index_tree_id = repo
+            .find_object(index_commit_id)?
+            .into_commit()
+            .tree_id()?
+            .detach();
+        paths.extend(changed_paths_between_trees(
+            repo,
+            base_tree_id,
+            index_tree_id,
+        )?);
+    }
+    // `git stash --include-untracked` stores untracked content in a third
+    // parent whose tree contains only those paths. They are part of the stash's
+    // blast radius too, even though they do not appear in either tracked tree.
+    if let Some(untracked_commit_id) = untracked_commit_id {
+        let untracked_tree_id = repo
+            .find_object(untracked_commit_id)?
+            .into_commit()
+            .tree_id()?
+            .detach();
+        paths.extend(tree_blob_entries(repo, untracked_tree_id)?.into_keys());
+    }
+    Ok(paths.into_iter().collect())
+}
+
+fn changed_paths_between_trees(
+    repo: &gix::Repository,
+    old_tree_id: gix::hash::ObjectId,
+    new_tree_id: gix::hash::ObjectId,
+) -> Result<BTreeSet<PathBuf>> {
+    let old = tree_blob_entries(repo, old_tree_id)?;
+    let new = tree_blob_entries(repo, new_tree_id)?;
+    let mut changed = BTreeSet::new();
+    for (path, entry) in &new {
+        if old.get(path) != Some(entry) {
+            changed.insert(path.clone());
+        }
+    }
+    for path in old.keys() {
+        if !new.contains_key(path) {
+            changed.insert(path.clone());
+        }
+    }
+    Ok(changed)
+}
+
+fn tree_blob_entries(
+    repo: &gix::Repository,
+    tree_id: gix::hash::ObjectId,
+) -> Result<BTreeMap<PathBuf, (gix::hash::ObjectId, u32)>> {
+    let index = repo.index_from_tree(&tree_id)?;
+    Ok(index
+        .entries()
+        .iter()
+        .map(|entry| {
+            (
+                PathBuf::from(entry.path(&index).to_str_lossy().to_string()),
+                (entry.id, entry.mode.bits()),
+            )
+        })
+        .collect())
 }
 
 pub(crate) fn stage_hunk(repo_root: &Path, target: &GitTarget, diff_line: usize) -> Result<()> {

@@ -508,17 +508,12 @@ impl Buffer {
         rows: Vec<crate::app::git_workflow::BlameLine>,
         origin_buffer_id: Option<usize>,
     ) -> Self {
+        // Rendered through the same column formatter the blame renderer uses, so
+        // buffer text and screen spans cannot drift and metadata columns line up
+        // by terminal display width.
         let text = rows
             .iter()
-            .map(|row| {
-                format!(
-                    "{} {:<18} {} | {}",
-                    &row.commit[..row.commit.len().min(8)],
-                    row.author,
-                    row.summary,
-                    row.text
-                )
-            })
+            .map(crate::app::git_workflow::blame_row_line)
             .collect::<Vec<_>>()
             .join("\n");
         Self {
