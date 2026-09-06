@@ -3661,6 +3661,43 @@ fn git_operation_rejects_stale_worker_results() {
 }
 
 #[test]
+fn git_conflict_accept_ours_is_an_undoable_edit() {
+    let mut app = App::new().expect("app");
+    let conflicted = "before\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> topic\nafter\n";
+    app.editor.current_mut().replace_text(conflicted, false);
+    app.editor.current_mut().set_cursor_line_col(2, 0);
+
+    app.git_conflict_accept_ours();
+
+    assert_eq!(
+        app.editor.current().text.to_string(),
+        "before\nours\nafter\n"
+    );
+    assert!(app.editor.current().dirty);
+    assert!(app.editor.current_mut().undo());
+    assert_eq!(app.editor.current().text.to_string(), conflicted);
+}
+
+#[test]
+fn git_blame_opens_and_enter_visits_the_commit() {
+    let dir = init_committed_repo();
+    let path = dir.join("tracked.txt");
+    let mut app = App::new_with_initial_path(Some(path.clone())).expect("app");
+
+    app.open_git_blame();
+    assert!(app.editor.current().is_git_blame_mode());
+    assert!(app.editor.current().text.to_string().contains("Cigar Test"));
+
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.editor.current().is_git_diff_mode());
+    app.handle_key(key(KeyCode::Char('q'), KeyModifiers::NONE));
+    assert!(app.editor.current().is_git_blame_mode());
+    app.handle_key(key(KeyCode::Char('q'), KeyModifiers::NONE));
+    assert_eq!(app.editor.current().path.as_deref(), Some(path.as_path()));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn terminal_budget_is_global_and_fair_per_poll() {
     let allowances = fair_terminal_allowances(&[usize::MAX; 5], 64 * 1024, 16 * 1024);
     assert_eq!(

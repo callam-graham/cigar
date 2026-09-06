@@ -120,6 +120,10 @@ enum EditorAction {
     GitDiffStageHunk,
     GitDiffUnstageHunk,
     GitDiffDiscardHunk,
+    GitBlameNextCommit,
+    GitBlamePrevCommit,
+    GitBlameVisitCommit,
+    GitBlameQuit,
     OpenKeybindings,
     KeybindingsNextSection,
     KeybindingsPrevSection,
@@ -255,6 +259,8 @@ impl App {
             self.classify_agenda_action(key, self.viewport_rows)
         } else if self.editor.current().is_git_diff_mode() {
             self.classify_git_diff_action(key, self.viewport_rows)
+        } else if self.editor.current().is_git_blame_mode() {
+            self.classify_git_blame_action(key, self.viewport_rows)
         } else if self.editor.current().is_keybindings_mode() {
             self.classify_keybindings_action(key, self.viewport_rows)
         } else if self.editor.current().is_git_status_mode() {
@@ -323,6 +329,38 @@ impl App {
         viewport_rows: usize,
     ) -> Option<EditorAction> {
         git_diff_mode::classify(key, viewport_rows)
+    }
+
+    fn classify_git_blame_action(
+        &self,
+        key: KeyEvent,
+        viewport_rows: usize,
+    ) -> Option<EditorAction> {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        match (key.code, key.modifiers) {
+            (KeyCode::Up, _) => Some(EditorAction::MoveVertical {
+                direction: -1,
+                selecting: false,
+            }),
+            (KeyCode::Down, _) => Some(EditorAction::MoveVertical {
+                direction: 1,
+                selecting: false,
+            }),
+            (KeyCode::PageUp, _) => Some(EditorAction::MoveVertical {
+                direction: -((viewport_rows / 2).max(1) as isize),
+                selecting: false,
+            }),
+            (KeyCode::PageDown, _) => Some(EditorAction::MoveVertical {
+                direction: (viewport_rows / 2).max(1) as isize,
+                selecting: false,
+            }),
+            (KeyCode::Char('n'), KeyModifiers::NONE) => Some(EditorAction::GitBlameNextCommit),
+            (KeyCode::Char('p'), KeyModifiers::NONE) => Some(EditorAction::GitBlamePrevCommit),
+            (KeyCode::Enter, KeyModifiers::NONE) => Some(EditorAction::GitBlameVisitCommit),
+            (KeyCode::Char('q'), KeyModifiers::NONE) => Some(EditorAction::GitBlameQuit),
+            (KeyCode::Char('?'), _) => Some(EditorAction::OpenModeHelp),
+            _ => None,
+        }
     }
 
     fn classify_keybindings_action(
@@ -577,6 +615,10 @@ impl App {
             EditorAction::GitDiffStageHunk => self.stage_git_diff_current_hunk(),
             EditorAction::GitDiffUnstageHunk => self.unstage_git_diff_current_hunk(),
             EditorAction::GitDiffDiscardHunk => self.discard_git_diff_current_hunk(),
+            EditorAction::GitBlameNextCommit => self.git_blame_next_commit(),
+            EditorAction::GitBlamePrevCommit => self.git_blame_previous_commit(),
+            EditorAction::GitBlameVisitCommit => self.git_blame_visit_commit(),
+            EditorAction::GitBlameQuit => self.close_git_blame(),
             EditorAction::OpenKeybindings => self.open_keybindings_command(),
             EditorAction::KeybindingsNextSection => self.jump_keybindings_section(true),
             EditorAction::KeybindingsPrevSection => self.jump_keybindings_section(false),

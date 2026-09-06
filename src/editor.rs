@@ -158,6 +158,14 @@ pub struct GitDiffState {
     pub hunk_lines: Vec<usize>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitBlameState {
+    pub repo_root: PathBuf,
+    pub source_path: PathBuf,
+    pub rows: Vec<crate::app::git_workflow::BlameLine>,
+    pub origin_buffer_id: Option<usize>,
+}
+
 /// One rendered line of the keybinding manual. Rows map 1:1 to buffer lines, so
 /// the cursor line indexes straight into `KeybindingsState::rows`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -191,6 +199,7 @@ pub enum MajorMode {
     Agenda(AgendaState),
     GitStatus(GitStatusState),
     GitDiff(GitDiffState),
+    GitBlame(GitBlameState),
     Terminal(TerminalState),
     Keybindings(KeybindingsState),
 }
@@ -220,12 +229,16 @@ impl MajorMode {
         matches!(self, Self::GitDiff(_))
     }
 
+    pub fn is_git_blame(&self) -> bool {
+        matches!(self, Self::GitBlame(_))
+    }
+
     pub fn is_keybindings(&self) -> bool {
         matches!(self, Self::Keybindings(_))
     }
 
     pub fn shows_editor_cursor(&self) -> bool {
-        self.is_text() || self.is_git_diff()
+        self.is_text() || self.is_git_diff() || self.is_git_blame()
     }
 
     pub fn shows_line_numbers(&self) -> bool {
@@ -488,6 +501,51 @@ impl Buffer {
         }
     }
 
+    pub fn git_blame(
+        id: usize,
+        repo_root: PathBuf,
+        source_path: PathBuf,
+        rows: Vec<crate::app::git_workflow::BlameLine>,
+        origin_buffer_id: Option<usize>,
+    ) -> Self {
+        let text = rows
+            .iter()
+            .map(|row| {
+                format!(
+                    "{} {:<18} {} | {}",
+                    &row.commit[..row.commit.len().min(8)],
+                    row.author,
+                    row.summary,
+                    row.text
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        Self {
+            id,
+            name: format!("*git-blame:{}*", source_path.display()),
+            path: None,
+            major_mode: MajorMode::GitBlame(GitBlameState {
+                repo_root,
+                source_path,
+                rows,
+                origin_buffer_id,
+            }),
+            text: Rope::from_str(&text),
+            cursor: 0,
+            secondary_cursors: Vec::new(),
+            selection_anchor: None,
+            secondary_selection_anchors: Vec::new(),
+            mark_ring: Vec::new(),
+            dirty: false,
+            lsp_version: 1,
+            text_revision: 0,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            goal_col: None,
+        }
+    }
+
     pub fn keybindings(
         id: usize,
         text: String,
@@ -564,6 +622,10 @@ impl Buffer {
         self.major_mode.is_git_diff()
     }
 
+    pub fn is_git_blame_mode(&self) -> bool {
+        self.major_mode.is_git_blame()
+    }
+
     pub fn shows_editor_cursor(&self) -> bool {
         self.major_mode.shows_editor_cursor()
     }
@@ -584,6 +646,17 @@ impl Buffer {
         self.dirty = dirty;
         self.text_revision = self.text_revision.saturating_add(1);
         self.undo_stack.clear();
+        self.redo_stack.clear();
+    }
+
+    pub(crate) fn replace_text_as_edit(&mut self, text: &str) {
+        self.record_undo_snapshot();
+        self.text = Rope::from_str(text);
+        self.cursor = self.cursor.min(self.text.len_chars());
+        self.clear_selection();
+        self.clear_secondary_cursors();
+        self.dirty = true;
+        self.text_revision = self.text_revision.saturating_add(1);
         self.redo_stack.clear();
     }
 

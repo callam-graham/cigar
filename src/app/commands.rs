@@ -400,6 +400,126 @@ pub(super) const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         spec: CommandSpec {
+            id: CommandId::GitGutterNextHunk,
+            name: "git-gutter-next-hunk",
+            annotation: "Jump to the next changed hunk",
+        },
+        handler: App::git_gutter_next_hunk,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::GitGutterPrevHunk,
+            name: "git-gutter-previous-hunk",
+            annotation: "Jump to the previous changed hunk",
+        },
+        handler: App::git_gutter_previous_hunk,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::GitGutterStageHunk,
+            name: "git-gutter-stage-hunk",
+            annotation: "Stage the worktree hunk at point",
+        },
+        handler: App::git_gutter_stage_hunk,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::GitGutterUnstageHunk,
+            name: "git-gutter-unstage-hunk",
+            annotation: "Unstage the index hunk at point",
+        },
+        handler: App::git_gutter_unstage_hunk,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::GitGutterRevertHunk,
+            name: "git-gutter-revert-hunk",
+            annotation: "Revert the worktree hunk at point",
+        },
+        handler: App::git_gutter_revert_hunk,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::GitConflictNext,
+            name: "git-conflict-next",
+            annotation: "Jump to the next conflict region",
+        },
+        handler: App::git_conflict_next,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::GitConflictAcceptOurs,
+            name: "git-conflict-accept-ours",
+            annotation: "Accept ours in the conflict at point",
+        },
+        handler: App::git_conflict_accept_ours,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::GitConflictAcceptTheirs,
+            name: "git-conflict-accept-theirs",
+            annotation: "Accept theirs in the conflict at point",
+        },
+        handler: App::git_conflict_accept_theirs,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::GitConflictAcceptCurrent,
+            name: "git-conflict-accept-current",
+            annotation: "Keep current conflict contents and remove markers",
+        },
+        handler: App::git_conflict_accept_current,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::GitConflictMarkResolved,
+            name: "git-conflict-mark-resolved",
+            annotation: "Save and stage a conflict-free file",
+        },
+        handler: App::git_conflict_mark_resolved,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::GitBlame,
+            name: "git-blame",
+            annotation: "Open line blame for the current file",
+        },
+        handler: App::open_git_blame,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::GitBlameNextCommit,
+            name: "git-blame-next-commit",
+            annotation: "Jump to the next blamed commit",
+        },
+        handler: App::git_blame_next_commit,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::GitBlamePrevCommit,
+            name: "git-blame-previous-commit",
+            annotation: "Jump to the previous blamed commit",
+        },
+        handler: App::git_blame_previous_commit,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::GitBlameVisitCommit,
+            name: "git-blame-visit-commit",
+            annotation: "Show the commit at point",
+        },
+        handler: App::git_blame_visit_commit,
+    },
+    CommandEntry {
+        spec: CommandSpec {
+            id: CommandId::GitBlameQuit,
+            name: "git-blame-quit",
+            annotation: "Close blame and return to its source",
+        },
+        handler: App::close_git_blame,
+    },
+    CommandEntry {
+        spec: CommandSpec {
             id: CommandId::TerminalScrollback,
             name: "terminal-scrollback",
             annotation: "Enter terminal scrollback navigation mode",

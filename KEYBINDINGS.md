@@ -48,6 +48,13 @@ span (or the cursor line when there is no selection), and are a single undo step
 - Markers are computed on a background worker against the in-memory buffer text, so
   they update as you type without blocking the UI
 - `M-x git-gutter`: Toggle the gutter on/off for all text buffers
+- `M-x git-gutter-next-hunk` / `git-gutter-previous-hunk`: Jump between changed hunks
+- `M-x git-gutter-stage-hunk` / `git-gutter-unstage-hunk`: Update the index for the saved hunk at point
+- `M-x git-gutter-revert-hunk`: Confirm and restore the saved worktree hunk at point
+- Conflict commands: `git-conflict-next`, `git-conflict-accept-ours`,
+  `git-conflict-accept-theirs`, `git-conflict-accept-current`, and
+  `git-conflict-mark-resolved`; accepting is undoable, while marking resolved saves and stages only after all markers are gone
+- `M-x git-blame`: Open blame for the current saved file
 - No gutter is shown in terminal, dired, agenda, git status, or git diff buffers
 
 ## Major Modes
@@ -211,6 +218,14 @@ status line shows `SCROLLBACK`.
 - `k`: Discard the current hunk from an unstaged file diff, with confirmation
 - `g`: Refresh the current diff preview
 - `q`: Close the diff and return to the originating git status buffer
+
+## Git Blame Mode
+- Opened with `M-x git-blame` from a saved, unmodified file
+- `Up` / `Down` / `PageUp` / `PageDown`: Move through blamed lines
+- `n` / `p`: Jump to the next / previous distinct commit
+- `Enter`: Open the commit diff at point
+- `q`: Close blame and return to the source buffer
+- Full interactive UIs for submodules/worktrees, interactive rebase, and three-way merge are deferred; step 7 provides validated argv-only command plans but does not execute them
 
 ## Keybindings Mode
 - `F1` or `M-x keybindings`: Open the keybinding manual in a read-only `*keybindings*` buffer

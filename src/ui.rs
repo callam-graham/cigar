@@ -224,6 +224,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                     viewport_top,
                     content_area.height as usize,
                 ),
+                MajorMode::GitBlame(_) => git_diff_lines(
+                    app,
+                    buffer,
+                    cursor_line,
+                    viewport_top,
+                    content_area.height as usize,
+                ),
                 _ => {
                     let highlighted = match &buffer.major_mode {
                         MajorMode::Dired(state) => dired_text(app, &state.entries, cursor_line),
@@ -234,7 +241,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                         MajorMode::Text
                         | MajorMode::Terminal(_)
                         | MajorMode::GitStatus(_)
-                        | MajorMode::GitDiff(_) => unreachable!(),
+                        | MajorMode::GitDiff(_)
+                        | MajorMode::GitBlame(_) => unreachable!(),
                     };
                     let mut text_lines = Vec::new();
                     for visual_row in 0..(content_area.height as usize) {

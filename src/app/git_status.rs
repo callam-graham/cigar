@@ -1014,6 +1014,83 @@ pub(crate) fn discard_hunk(repo_root: &Path, target: &GitTarget, diff_line: usiz
     Ok(())
 }
 
+fn worktree_target_for_path(repo_root: &Path, path: &Path) -> Result<GitTarget> {
+    let rel = path
+        .strip_prefix(repo_root)
+        .map_err(|_| anyhow!("File is outside repository"))?;
+    Ok(GitTarget::File {
+        path: rel.to_path_buf(),
+        source_path: None,
+        kind: GitChangeKind::Modified,
+        staged: false,
+    })
+}
+
+pub(crate) fn worktree_hunk_display_line(
+    repo_root: &Path,
+    path: &Path,
+    line: usize,
+) -> Result<usize> {
+    let target = worktree_target_for_path(repo_root, path)?;
+    let preview = diff_preview_for_target(repo_root, &target)?;
+    preview
+        .hunks
+        .iter()
+        .find(|hunk| {
+            if hunk.new_len == 0 {
+                line == hunk.new_start.saturating_sub(1)
+            } else {
+                line >= hunk.new_start && line < hunk.new_start + hunk.new_len
+            }
+        })
+        .map(|hunk| hunk.display_start_line)
+        .ok_or_else(|| anyhow!("No Git hunk at the cursor"))
+}
+
+pub(crate) fn stage_worktree_hunk(repo_root: &Path, path: &Path, line: usize) -> Result<()> {
+    let target = worktree_target_for_path(repo_root, path)?;
+    stage_hunk(
+        repo_root,
+        &target,
+        worktree_hunk_display_line(repo_root, path, line)?,
+    )
+}
+
+pub(crate) fn revert_worktree_hunk(repo_root: &Path, path: &Path, line: usize) -> Result<()> {
+    let target = worktree_target_for_path(repo_root, path)?;
+    discard_hunk(
+        repo_root,
+        &target,
+        worktree_hunk_display_line(repo_root, path, line)?,
+    )
+}
+
+pub(crate) fn unstage_index_hunk(repo_root: &Path, path: &Path, line: usize) -> Result<()> {
+    let rel = path
+        .strip_prefix(repo_root)
+        .map_err(|_| anyhow!("File is outside repository"))?;
+    let target = GitTarget::File {
+        path: rel.to_path_buf(),
+        source_path: None,
+        kind: GitChangeKind::Modified,
+        staged: true,
+    };
+    let preview = diff_preview_for_target(repo_root, &target)?;
+    let display = preview
+        .hunks
+        .iter()
+        .find(|hunk| {
+            if hunk.new_len == 0 {
+                line == hunk.new_start.saturating_sub(1)
+            } else {
+                line >= hunk.new_start && line < hunk.new_start + hunk.new_len
+            }
+        })
+        .map(|hunk| hunk.display_start_line)
+        .ok_or_else(|| anyhow!("No staged Git hunk at the cursor"))?;
+    unstage_hunk(repo_root, &target, display)
+}
+
 pub(crate) fn diff_for_target(repo_root: &Path, target: &GitTarget) -> Result<(String, String)> {
     let preview = diff_preview_for_target(repo_root, target)?;
     Ok((preview.name, preview.text))

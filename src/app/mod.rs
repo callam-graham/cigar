@@ -33,6 +33,7 @@ pub(crate) mod dired;
 mod editor_input;
 pub(crate) mod git_gutter;
 pub(crate) mod git_status;
+pub(crate) mod git_workflow;
 mod helpers;
 pub(crate) mod keybindings;
 mod minibuffer;
@@ -155,6 +156,23 @@ pub(crate) enum AppEvent {
         buffer_id: usize,
         success_status: String,
         result: std::result::Result<(String, String), String>,
+    },
+    #[cfg_attr(test, allow(dead_code))]
+    GitFileWorkflowReady {
+        generation: u64,
+        buffer_id: usize,
+        revision: u64,
+        repo_root: PathBuf,
+        replacement: Option<String>,
+        result: std::result::Result<String, String>,
+    },
+    #[cfg_attr(test, allow(dead_code))]
+    GitBlameReady {
+        generation: u64,
+        origin_buffer_id: usize,
+        repo_root: PathBuf,
+        source_path: PathBuf,
+        result: std::result::Result<Vec<git_workflow::BlameLine>, String>,
     },
     #[cfg_attr(test, allow(dead_code))]
     GitOperationReady {
@@ -388,6 +406,21 @@ pub enum CommandId {
     DedentRegion,
     CommentRegion,
     GitGutter,
+    GitGutterNextHunk,
+    GitGutterPrevHunk,
+    GitGutterStageHunk,
+    GitGutterUnstageHunk,
+    GitGutterRevertHunk,
+    GitConflictNext,
+    GitConflictAcceptOurs,
+    GitConflictAcceptTheirs,
+    GitConflictAcceptCurrent,
+    GitConflictMarkResolved,
+    GitBlame,
+    GitBlameNextCommit,
+    GitBlamePrevCommit,
+    GitBlameVisitCommit,
+    GitBlameQuit,
     TerminalScrollback,
     TerminalCopyScreen,
     ShowKeybinds,
@@ -625,17 +658,33 @@ struct GitDestructiveConfirmation {
 #[derive(Clone, Debug)]
 enum GitDestructiveAction {
     DiscardPath(PathBuf),
-    DiscardHunk { target: GitTarget, line: usize },
+    DiscardHunk {
+        target: GitTarget,
+        line: usize,
+    },
+    RevertFileHunk {
+        buffer_id: usize,
+        revision: u64,
+        path: PathBuf,
+        line: usize,
+    },
     DeleteBranch(String),
     CheckoutBranch(String),
     CheckoutPrevious,
     CreateBranchAndCheckout(String),
-    StashPush { message: String },
+    StashPush {
+        message: String,
+    },
     ApplyStash(usize),
     PopStash(usize),
     DropStash(usize),
-    BranchFromStash { index: usize, name: String },
-    Amend { message: String },
+    BranchFromStash {
+        index: usize,
+        name: String,
+    },
+    Amend {
+        message: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -939,6 +988,8 @@ pub struct App {
     git_section_generation: u64,
     git_log_generation: u64,
     git_hunk_generation: u64,
+    git_file_workflow_generation: u64,
+    git_blame_generation: u64,
     git_remote_generation: u64,
     git_operation_generation: u64,
     git_branches_generation: u64,
@@ -1048,6 +1099,8 @@ impl App {
             git_section_generation: 0,
             git_log_generation: 0,
             git_hunk_generation: 0,
+            git_file_workflow_generation: 0,
+            git_blame_generation: 0,
             git_remote_generation: 0,
             git_operation_generation: 0,
             git_branches_generation: 0,
@@ -1184,6 +1237,34 @@ impl App {
                 success_status,
                 result,
             } => self.apply_git_hunk_result(generation, buffer_id, success_status, result),
+            AppEvent::GitFileWorkflowReady {
+                generation,
+                buffer_id,
+                revision,
+                repo_root,
+                replacement,
+                result,
+            } => self.apply_git_file_workflow_result(
+                generation,
+                buffer_id,
+                revision,
+                repo_root,
+                replacement,
+                result,
+            ),
+            AppEvent::GitBlameReady {
+                generation,
+                origin_buffer_id,
+                repo_root,
+                source_path,
+                result,
+            } => self.apply_git_blame_result(
+                generation,
+                origin_buffer_id,
+                repo_root,
+                source_path,
+                result,
+            ),
             AppEvent::GitOperationReady {
                 generation,
                 repo_root,
@@ -1374,6 +1455,7 @@ impl App {
                     MajorMode::Terminal(_) => "Terminal Keybinds",
                     MajorMode::GitStatus(_) => "Git Status Keybinds",
                     MajorMode::GitDiff(_) => "Git Diff Keybinds",
+                    MajorMode::GitBlame(_) => "Git Blame Keybinds",
                     MajorMode::Keybindings(_) => "Keybindings Manual",
                 }
             }
@@ -1504,6 +1586,12 @@ impl App {
                 "s / u / k    stage / unstage / discard hunk",
                 "g            refresh diff",
                 "q            return to status",
+            ]);
+        } else if self.editor.current().is_git_blame_mode() {
+            entries.extend([
+                "n / p        next / previous commit",
+                "Enter        show commit",
+                "q            return to source",
             ]);
         } else if self.editor.current().is_keybindings_mode() {
             entries.extend([
@@ -2205,6 +2293,7 @@ impl App {
         let operation = match &pending.action {
             GitDestructiveAction::DiscardPath(_) => "Discard file changes".to_string(),
             GitDestructiveAction::DiscardHunk { .. } => "Discard diff hunk".to_string(),
+            GitDestructiveAction::RevertFileHunk { .. } => "Revert file hunk".to_string(),
             GitDestructiveAction::DeleteBranch(name) => format!("Delete branch {name}"),
             GitDestructiveAction::CheckoutBranch(name) => format!("Checkout branch {name}"),
             GitDestructiveAction::CheckoutPrevious => "Checkout previous branch".to_string(),
@@ -2711,6 +2800,499 @@ impl App {
         } else {
             self.status = "Git gutter disabled".to_string();
         }
+    }
+
+    fn current_file_git_context(&self) -> Option<(usize, u64, PathBuf, PathBuf, usize)> {
+        let buffer = self.editor.current();
+        if !buffer.is_text_mode() || buffer.dirty {
+            return None;
+        }
+        let path = buffer.path.clone()?;
+        let repo_root = git_gutter::discover_repo_root(&path)?;
+        Some((
+            buffer.id,
+            buffer.text_revision,
+            repo_root,
+            path,
+            buffer.line_col().0,
+        ))
+    }
+
+    pub(crate) fn git_gutter_next_hunk(&mut self) {
+        self.jump_git_gutter_hunk(true);
+    }
+
+    pub(crate) fn git_gutter_previous_hunk(&mut self) {
+        self.jump_git_gutter_hunk(false);
+    }
+
+    fn jump_git_gutter_hunk(&mut self, forward: bool) {
+        let Some(marks) = self.git_gutter_marks(self.editor.current().id) else {
+            self.status = "Git gutter is not ready for this buffer".to_string();
+            return;
+        };
+        let current = self.editor.current().line_col().0;
+        let mut lines = marks.keys().copied().collect::<Vec<_>>();
+        lines.sort_unstable();
+        // Unified diffs use three context lines. Changes separated by at most
+        // six unchanged rows therefore belong to the same displayed hunk.
+        lines.dedup_by(|next, previous| *next <= *previous + 7);
+        let target = if forward {
+            lines
+                .iter()
+                .copied()
+                .find(|line| *line > current)
+                .or_else(|| lines.first().copied())
+        } else {
+            lines
+                .iter()
+                .rev()
+                .copied()
+                .find(|line| *line < current)
+                .or_else(|| lines.last().copied())
+        };
+        if let Some(line) = target {
+            self.editor.current_mut().set_cursor_line_col(line, 0);
+            self.ensure_cursor_visible();
+            self.status = format!("Git hunk at line {}", line + 1);
+        } else {
+            self.status = "No changed Git hunks".to_string();
+        }
+    }
+
+    pub(crate) fn git_gutter_stage_hunk(&mut self) {
+        self.launch_git_file_hunk(false, false);
+    }
+
+    pub(crate) fn git_gutter_unstage_hunk(&mut self) {
+        self.launch_git_file_hunk(true, false);
+    }
+
+    pub(crate) fn git_gutter_revert_hunk(&mut self) {
+        let Some((buffer_id, revision, repo_root, path, line)) = self.current_file_git_context()
+        else {
+            self.status = "Git hunk actions require a saved file inside a repository".to_string();
+            return;
+        };
+        let affected = path
+            .strip_prefix(&repo_root)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|_| path.clone());
+        self.request_git_destructive_action(
+            repo_root,
+            vec![affected],
+            "revert permanently overwrites the selected worktree hunk",
+            GitDestructiveAction::RevertFileHunk {
+                buffer_id,
+                revision,
+                path,
+                line,
+            },
+        );
+    }
+
+    fn launch_git_file_hunk(&mut self, unstage: bool, revert: bool) {
+        let Some((buffer_id, revision, repo_root, path, line)) = self.current_file_git_context()
+        else {
+            self.status = "Git hunk actions require a saved file inside a repository".to_string();
+            return;
+        };
+        self.launch_git_file_hunk_at(buffer_id, revision, repo_root, path, line, unstage, revert);
+    }
+
+    fn launch_git_file_hunk_at(
+        &mut self,
+        buffer_id: usize,
+        revision: u64,
+        repo_root: PathBuf,
+        path: PathBuf,
+        line: usize,
+        unstage: bool,
+        revert: bool,
+    ) {
+        self.git_file_workflow_generation = self.git_file_workflow_generation.wrapping_add(1);
+        let generation = self.git_file_workflow_generation;
+        let worker_root = repo_root.clone();
+        let worker_path = path.clone();
+        let run = move || -> (Option<String>, std::result::Result<String, String>) {
+            let result = if revert {
+                git_status::revert_worktree_hunk(&worker_root, &worker_path, line)
+            } else if unstage {
+                git_status::unstage_index_hunk(&worker_root, &worker_path, line)
+            } else {
+                git_status::stage_worktree_hunk(&worker_root, &worker_path, line)
+            };
+            match result {
+                Ok(()) => {
+                    let replacement = revert.then(|| fs::read_to_string(&worker_path)).transpose();
+                    match replacement {
+                        Ok(text) => (
+                            text,
+                            Ok(if revert {
+                                "Reverted Git hunk"
+                            } else if unstage {
+                                "Unstaged Git hunk"
+                            } else {
+                                "Staged Git hunk"
+                            }
+                            .to_string()),
+                        ),
+                        Err(err) => (None, Err(err.to_string())),
+                    }
+                }
+                Err(err) => (None, Err(err.to_string())),
+            }
+        };
+        self.status = "Applying Git hunk operation…".to_string();
+        #[cfg(test)]
+        {
+            let (replacement, result) = run();
+            self.apply_git_file_workflow_result(
+                generation,
+                buffer_id,
+                revision,
+                repo_root,
+                replacement,
+                result,
+            );
+        }
+        #[cfg(not(test))]
+        {
+            let tx = self.app_event_tx.clone();
+            std::thread::spawn(move || {
+                let (replacement, result) = run();
+                let _ = tx.send(AppEvent::GitFileWorkflowReady {
+                    generation,
+                    buffer_id,
+                    revision,
+                    repo_root,
+                    replacement,
+                    result,
+                });
+            });
+        }
+    }
+
+    fn apply_git_file_workflow_result(
+        &mut self,
+        generation: u64,
+        buffer_id: usize,
+        revision: u64,
+        repo_root: PathBuf,
+        replacement: Option<String>,
+        result: std::result::Result<String, String>,
+    ) -> bool {
+        if generation != self.git_file_workflow_generation {
+            return false;
+        }
+        match result {
+            Ok(status) => {
+                if let Some(text) = replacement
+                    && let Some(idx) = self.editor.find_buffer_index_by_id(buffer_id)
+                    && self.editor.buffers[idx].text_revision == revision
+                {
+                    self.editor.buffers[idx].replace_text(&text, false);
+                }
+                self.invalidate_git_gutter_cache();
+                self.start_git_status_refresh_with_status(repo_root, false, Some(status));
+            }
+            Err(err) => self.status = format!("Git hunk operation failed: {err}"),
+        }
+        true
+    }
+
+    pub(crate) fn git_conflict_next(&mut self) {
+        if !self.editor.current().is_text_mode() {
+            self.status = "Conflict navigation requires a text buffer".to_string();
+            return;
+        }
+        match git_workflow::conflict_regions(&self.editor.current().text.to_string()) {
+            Ok(regions) => {
+                let line = self.editor.current().line_col().0;
+                let target = regions
+                    .iter()
+                    .find(|region| region.start_line > line)
+                    .or_else(|| regions.first());
+                if let Some(region) = target {
+                    self.editor
+                        .current_mut()
+                        .set_cursor_line_col(region.start_line, 0);
+                    self.ensure_cursor_visible();
+                    self.status = format!("Conflict at line {}", region.start_line + 1);
+                } else {
+                    self.status = "No conflict markers found".to_string();
+                }
+            }
+            Err(err) => self.status = format!("Malformed conflict: {err}"),
+        }
+    }
+
+    pub(crate) fn git_conflict_accept_ours(&mut self) {
+        self.resolve_git_conflict(git_workflow::ConflictChoice::Ours);
+    }
+    pub(crate) fn git_conflict_accept_theirs(&mut self) {
+        self.resolve_git_conflict(git_workflow::ConflictChoice::Theirs);
+    }
+    pub(crate) fn git_conflict_accept_current(&mut self) {
+        self.resolve_git_conflict(git_workflow::ConflictChoice::Current);
+    }
+
+    fn resolve_git_conflict(&mut self, choice: git_workflow::ConflictChoice) {
+        if !self.editor.current().is_text_mode() {
+            self.status = "Conflict resolution requires a text buffer".to_string();
+            return;
+        }
+        let text = self.editor.current().text.to_string();
+        let line = self.editor.current().line_col().0;
+        match git_workflow::resolve_conflict_at_line(&text, line, choice) {
+            Ok((resolved, target_line)) => {
+                self.editor.current_mut().replace_text_as_edit(&resolved);
+                self.editor
+                    .current_mut()
+                    .set_cursor_line_col(target_line, 0);
+                self.ensure_cursor_visible();
+                self.status =
+                    "Resolved conflict region; save or mark resolved when ready".to_string();
+            }
+            Err(err) => self.status = format!("Conflict resolution failed: {err}"),
+        }
+    }
+
+    pub(crate) fn git_conflict_mark_resolved(&mut self) {
+        if !self.editor.current().is_text_mode() {
+            self.status = "Mark resolved requires a file buffer".to_string();
+            return;
+        }
+        let text = self.editor.current().text.to_string();
+        match git_workflow::conflict_regions(&text) {
+            Ok(regions) if !regions.is_empty() || git_workflow::has_conflict_markers(&text) => {
+                self.status = "Conflict markers remain; resolve every region first".to_string();
+                return;
+            }
+            Err(err) => {
+                self.status = format!("Malformed conflict: {err}");
+                return;
+            }
+            Ok(_) => {}
+        }
+        if let Err(err) = self.save_current_buffer() {
+            self.status = format!("Failed to save resolved file: {err}");
+            return;
+        }
+        let Some(path) = self.editor.current().path.clone() else {
+            return;
+        };
+        let Some(repo_root) = git_gutter::discover_repo_root(&path) else {
+            self.status = "File is not inside a Git repository".to_string();
+            return;
+        };
+        let rel = match path.strip_prefix(&repo_root) {
+            Ok(path) => path.to_path_buf(),
+            Err(_) => {
+                self.status = "File is outside repository".to_string();
+                return;
+            }
+        };
+        let worker_root = repo_root.clone();
+        self.launch_git_operation(repo_root, "Marking conflict resolved", move || {
+            git_status::stage_path(&worker_root, &rel)
+                .map(|_| "Marked conflict resolved".to_string())
+                .map_err(|err| format!("Mark resolved failed: {err}"))
+        });
+    }
+
+    pub(crate) fn open_git_blame(&mut self) {
+        let buffer = self.editor.current();
+        if !buffer.is_text_mode() || buffer.dirty {
+            self.status = "Git blame requires a saved, unmodified file buffer".to_string();
+            return;
+        }
+        let Some(source_path) = buffer.path.clone() else {
+            self.status = "Current buffer has no file path".to_string();
+            return;
+        };
+        let Some(repo_root) = git_gutter::discover_repo_root(&source_path) else {
+            self.status = "File is not inside a Git repository".to_string();
+            return;
+        };
+        let origin_buffer_id = buffer.id;
+        self.git_blame_generation = self.git_blame_generation.wrapping_add(1);
+        let generation = self.git_blame_generation;
+        self.status = "Loading Git blame…".to_string();
+        #[cfg(test)]
+        {
+            let result =
+                git_workflow::blame_file(&repo_root, &source_path).map_err(|err| err.to_string());
+            self.apply_git_blame_result(
+                generation,
+                origin_buffer_id,
+                repo_root,
+                source_path,
+                result,
+            );
+        }
+        #[cfg(not(test))]
+        {
+            let tx = self.app_event_tx.clone();
+            let worker_root = repo_root.clone();
+            let worker_path = source_path.clone();
+            std::thread::spawn(move || {
+                let result = git_workflow::blame_file(&worker_root, &worker_path)
+                    .map_err(|err| err.to_string());
+                let _ = tx.send(AppEvent::GitBlameReady {
+                    generation,
+                    origin_buffer_id,
+                    repo_root,
+                    source_path,
+                    result,
+                });
+            });
+        }
+    }
+
+    fn apply_git_blame_result(
+        &mut self,
+        generation: u64,
+        origin_buffer_id: usize,
+        repo_root: PathBuf,
+        source_path: PathBuf,
+        result: std::result::Result<Vec<git_workflow::BlameLine>, String>,
+    ) -> bool {
+        if generation != self.git_blame_generation || self.editor.current().id != origin_buffer_id {
+            return false;
+        }
+        match result {
+            Ok(rows) => {
+                let id = self.editor.alloc_id();
+                let idx = self.editor.add_buffer(Buffer::git_blame(
+                    id,
+                    repo_root,
+                    source_path,
+                    rows,
+                    Some(origin_buffer_id),
+                ));
+                self.switch_current_buffer(idx, false);
+                self.set_active_viewport_top(0);
+                self.status = "Git blame loaded".to_string();
+            }
+            Err(err) => self.status = format!("Git blame failed: {err}"),
+        }
+        true
+    }
+
+    pub(crate) fn git_blame_next_commit(&mut self) {
+        self.jump_git_blame_commit(true);
+    }
+    pub(crate) fn git_blame_previous_commit(&mut self) {
+        self.jump_git_blame_commit(false);
+    }
+
+    fn jump_git_blame_commit(&mut self, forward: bool) {
+        let target = {
+            let MajorMode::GitBlame(state) = &self.editor.current().major_mode else {
+                self.status = "Not in a Git blame buffer".to_string();
+                return;
+            };
+            let current = self
+                .editor
+                .current()
+                .line_col()
+                .0
+                .min(state.rows.len().saturating_sub(1));
+            let commit = state.rows.get(current).map(|row| row.commit.as_str());
+            let line = if forward {
+                (current + 1..state.rows.len())
+                    .find(|idx| Some(state.rows[*idx].commit.as_str()) != commit)
+            } else {
+                (0..current)
+                    .rev()
+                    .find(|idx| Some(state.rows[*idx].commit.as_str()) != commit)
+            };
+            line.map(|line| {
+                let hash = &state.rows[line].commit;
+                (line, hash[..8.min(hash.len())].to_string())
+            })
+        };
+        if let Some((line, short_id)) = target {
+            self.editor.current_mut().set_cursor_line_col(line, 0);
+            self.ensure_cursor_visible();
+            self.status = format!("Blame commit {short_id}");
+        } else {
+            self.status = "No further blame commit".to_string();
+        }
+    }
+
+    pub(crate) fn git_blame_visit_commit(&mut self) {
+        let (repo_root, commit) = match &self.editor.current().major_mode {
+            MajorMode::GitBlame(state) => {
+                let line = self.editor.current().line_col().0;
+                let Some(row) = state.rows.get(line) else {
+                    self.status = "No blame row at cursor".to_string();
+                    return;
+                };
+                if row.commit.chars().all(|ch| ch == '0') {
+                    self.status =
+                        "This line has uncommitted contents and no commit to visit".to_string();
+                    return;
+                }
+                (state.repo_root.clone(), row.commit.clone())
+            }
+            _ => {
+                self.status = "Not in a Git blame buffer".to_string();
+                return;
+            }
+        };
+        let target = GitTarget::Commit {
+            id: commit[..8.min(commit.len())].to_string(),
+            object_id: commit,
+        };
+        let origin_buffer_id = self.editor.current().id;
+        self.git_preview_generation = self.git_preview_generation.wrapping_add(1);
+        let generation = self.git_preview_generation;
+        self.status = "Loading blamed commit…".to_string();
+        #[cfg(test)]
+        {
+            let result = git_diff_for_target(&repo_root, &target).map_err(|err| err.to_string());
+            self.apply_git_preview_result(generation, origin_buffer_id, repo_root, target, result);
+        }
+        #[cfg(not(test))]
+        {
+            let tx = self.app_event_tx.clone();
+            let worker_root = repo_root.clone();
+            let worker_target = target.clone();
+            std::thread::spawn(move || {
+                let result = git_diff_for_target(&worker_root, &worker_target)
+                    .map_err(|err| err.to_string());
+                let _ = tx.send(AppEvent::GitPreviewReady {
+                    generation,
+                    origin_buffer_id,
+                    repo_root,
+                    target,
+                    result,
+                });
+            });
+        }
+    }
+
+    pub(crate) fn close_git_blame(&mut self) {
+        let state = match &self.editor.current().major_mode {
+            MajorMode::GitBlame(state) => state.clone(),
+            _ => {
+                self.status = "Not in a Git blame buffer".to_string();
+                return;
+            }
+        };
+        let id = self.editor.current().id;
+        if let Some(origin) = state
+            .origin_buffer_id
+            .and_then(|id| self.editor.find_buffer_index_by_id(id))
+        {
+            self.switch_current_buffer(origin, false);
+        }
+        if self.remove_buffer_with_cleanup(id).is_some() {
+            self.normalize_panes_after_buffer_change();
+        }
+        self.status = "Closed Git blame".to_string();
     }
 
     pub(crate) fn has_git_gutter(&self, buffer_id: usize) -> bool {
@@ -3994,6 +4576,24 @@ impl App {
                 state.repo_root = repo_root;
                 state.source_target = target;
                 self.launch_git_hunk_operation(state, line, GitHunkOperation::Discard);
+            }
+            GitDestructiveAction::RevertFileHunk {
+                buffer_id,
+                revision,
+                path,
+                line,
+            } => {
+                let still_current = self.editor.current().id == buffer_id
+                    && self.editor.current().text_revision == revision
+                    && !self.editor.current().dirty;
+                if !still_current {
+                    self.status = "File changed while confirmation was open; hunk revert cancelled"
+                        .to_string();
+                    return;
+                }
+                self.launch_git_file_hunk_at(
+                    buffer_id, revision, repo_root, path, line, false, true,
+                );
             }
             GitDestructiveAction::DeleteBranch(name) => {
                 let worker_root = repo_root.clone();

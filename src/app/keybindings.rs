@@ -334,6 +334,17 @@ pub(super) const SECTIONS: &[KeybindingSection] = &[
         &["Opened from git status with d, or Enter on a stash or commit row."],
     ),
     section(
+        "Git Blame Mode",
+        &[
+            ("Up/Down/PgUp/PgDn", "Move through blamed lines"),
+            ("n / p", "Jump to the next / previous distinct commit"),
+            ("Enter", "Open the commit diff at point"),
+            ("q", "Close blame and return to the source buffer"),
+            ("?", "Git blame mode help popup"),
+        ],
+        &["Opened from a saved, unmodified file with M-x git-blame."],
+    ),
+    section(
         "Terminal Mode",
         &[
             (
@@ -649,6 +660,7 @@ mod tests {
             "Agenda Mode",
             "Git Status Mode",
             "Git Diff Mode",
+            "Git Blame Mode",
             "Terminal Mode",
             "Minibuffer",
             "Commands (Alt+X or F4)",
