@@ -1,5 +1,7 @@
 use super::*;
 use crate::editor::MajorMode;
+use crossterm::event::{Event, KeyEventKind};
+use ratatui::{Terminal, backend::TestBackend, widgets::Paragraph};
 use std::cell::RefCell;
 use std::io;
 use std::path::Path;
@@ -200,6 +202,75 @@ fn queued_events_are_applied_before_the_next_draw() {
 fn terminal_wake_alone_does_not_force_a_redraw() {
     let mut app = App::new().expect("app");
     assert!(!app.apply_app_event(AppEvent::TerminalWake));
+}
+
+#[test]
+fn terminal_events_map_resize_and_preserve_key_event_kinds() {
+    let press =
+        KeyEvent::new_with_kind(KeyCode::Char('a'), KeyModifiers::NONE, KeyEventKind::Press);
+    let repeat =
+        KeyEvent::new_with_kind(KeyCode::Char('a'), KeyModifiers::NONE, KeyEventKind::Repeat);
+    let release = KeyEvent::new_with_kind(
+        KeyCode::Char('a'),
+        KeyModifiers::NONE,
+        KeyEventKind::Release,
+    );
+
+    assert!(
+        matches!(map_terminal_event(Event::Key(press)), Some(AppEvent::Input(key)) if key.kind == KeyEventKind::Press)
+    );
+    assert!(
+        matches!(map_terminal_event(Event::Key(repeat)), Some(AppEvent::Input(key)) if key.kind == KeyEventKind::Repeat)
+    );
+    assert!(map_terminal_event(Event::Key(release)).is_none());
+    assert!(matches!(
+        map_terminal_event(Event::Resize(120, 40)),
+        Some(AppEvent::Resize(120, 40))
+    ));
+    assert!(map_terminal_event(Event::Resize(0, 40)).is_none());
+    assert!(map_terminal_event(Event::Resize(120, 0)).is_none());
+}
+
+#[test]
+fn resize_bursts_coalesce_to_the_final_usable_size() {
+    let mut app = App::new().expect("app");
+    app.update_pane_viewport_size(0, 20, 80);
+
+    assert!(app.apply_app_event(AppEvent::Resize(90, 25)));
+    assert!(app.apply_app_event(AppEvent::Resize(100, 30)));
+    assert!(!app.apply_app_event(AppEvent::Resize(0, 30)));
+    assert_eq!(app.pending_resize, Some((100, 30)));
+    assert_eq!(app.active_viewport_size(), (0, 0));
+}
+
+#[test]
+fn forced_resize_clears_stale_backend_cells() {
+    let backend = TestBackend::new(12, 2);
+    let mut terminal = Terminal::new(backend).expect("terminal");
+    terminal
+        .draw(|frame| frame.render_widget(Paragraph::new("STALE-CELLS"), frame.area()))
+        .expect("initial draw");
+    assert!(
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .any(|cell| cell.symbol() != " ")
+    );
+
+    terminal.backend_mut().resize(8, 2);
+    force_terminal_resize(&mut terminal, 8, 2).expect("forced resize");
+
+    assert_eq!(terminal.size().expect("size").width, 8);
+    assert!(
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .all(|cell| cell.symbol() == " ")
+    );
 }
 
 #[test]

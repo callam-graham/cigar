@@ -18,12 +18,15 @@ use crossterm::event::{
 };
 use crossterm::execute;
 use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
-    supports_keyboard_enhancement,
+    DisableLineWrap, EnableLineWrap, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
+    enable_raw_mode, supports_keyboard_enhancement,
 };
 use ignore::WalkBuilder;
-use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
+use ratatui::layout::Rect;
+use ratatui::{
+    Terminal,
+    backend::{Backend, CrosstermBackend},
+};
 use regex::RegexBuilder;
 use ropey::Rope;
 
@@ -109,6 +112,7 @@ fn fair_terminal_allowances(pending: &[usize], total: usize, quantum: usize) -> 
 #[derive(Debug)]
 pub(crate) enum AppEvent {
     Input(KeyEvent),
+    Resize(u16, u16),
     TerminalWake,
     #[cfg_attr(test, allow(dead_code))]
     GitStatusReady {
@@ -1028,6 +1032,7 @@ pub struct App {
     git_gutter_last_request: Option<Instant>,
     app_event_tx: Sender<AppEvent>,
     app_event_rx: Receiver<AppEvent>,
+    pending_resize: Option<(u16, u16)>,
     fs: Box<dyn FileSystem>,
     external_launcher: Box<dyn ExternalLauncher>,
     system_clipboard: Box<dyn SystemClipboard>,
@@ -1139,6 +1144,7 @@ impl App {
             git_gutter_last_request: None,
             app_event_tx,
             app_event_rx,
+            pending_resize: None,
             fs: Box::new(RealFileSystem),
             external_launcher: Box::new(ProcessExternalLauncher),
             system_clipboard: Box::new(ProcessSystemClipboard),
@@ -1160,6 +1166,10 @@ impl App {
     fn run_loop(&mut self, terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
         let mut needs_redraw = true;
         while self.running {
+            if let Some((width, height)) = self.pending_resize.take() {
+                force_terminal_resize(terminal, width, height)?;
+                needs_redraw = true;
+            }
             let terminal_changed = self.poll_terminal_sessions();
             self.flush_pending_lsp_changes(false);
             let lsp_changed = self.lsp.poll();
@@ -1213,6 +1223,15 @@ impl App {
         match event {
             AppEvent::Input(key) => {
                 self.handle_key(key);
+                true
+            }
+            AppEvent::Resize(width, height) => {
+                if width == 0 || height == 0 {
+                    return false;
+                }
+                // Only the final dimensions in a queued resize burst survive.
+                self.pending_resize = Some((width, height));
+                self.invalidate_pane_geometry();
                 true
             }
             AppEvent::GitStatusReady { generation, result } => {
@@ -7133,6 +7152,7 @@ fn expand_home_path(input: &str) -> PathBuf {
 struct TerminalSetupState {
     raw_mode_enabled: bool,
     alternate_screen_entered: bool,
+    line_wrap_disabled: bool,
     keyboard_enhancement_pushed: bool,
 }
 
@@ -7141,19 +7161,51 @@ struct UiTerminalSession {
     state: TerminalSetupState,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TerminalCleanupAction {
+    PopKeyboardEnhancement,
+    EnableLineWrap,
+    LeaveAlternateScreen,
+    DisableRawMode,
+}
+
+fn terminal_cleanup_actions(state: &TerminalSetupState) -> Vec<TerminalCleanupAction> {
+    let mut actions = Vec::new();
+    if state.keyboard_enhancement_pushed {
+        actions.push(TerminalCleanupAction::PopKeyboardEnhancement);
+    }
+    if state.line_wrap_disabled {
+        actions.push(TerminalCleanupAction::EnableLineWrap);
+    }
+    if state.alternate_screen_entered {
+        actions.push(TerminalCleanupAction::LeaveAlternateScreen);
+    }
+    if state.raw_mode_enabled {
+        actions.push(TerminalCleanupAction::DisableRawMode);
+    }
+    actions
+}
+
 fn should_push_keyboard_enhancement(supported: bool) -> bool {
     supported
 }
 
 fn unwind_terminal_setup(stdout: &mut Stdout, state: &TerminalSetupState) {
-    if state.keyboard_enhancement_pushed {
-        let _ = execute!(stdout, PopKeyboardEnhancementFlags);
-    }
-    if state.alternate_screen_entered {
-        let _ = execute!(stdout, LeaveAlternateScreen);
-    }
-    if state.raw_mode_enabled {
-        let _ = disable_raw_mode();
+    for action in terminal_cleanup_actions(state) {
+        match action {
+            TerminalCleanupAction::PopKeyboardEnhancement => {
+                let _ = execute!(stdout, PopKeyboardEnhancementFlags);
+            }
+            TerminalCleanupAction::EnableLineWrap => {
+                let _ = execute!(stdout, EnableLineWrap);
+            }
+            TerminalCleanupAction::LeaveAlternateScreen => {
+                let _ = execute!(stdout, LeaveAlternateScreen);
+            }
+            TerminalCleanupAction::DisableRawMode => {
+                let _ = disable_raw_mode();
+            }
+        }
     }
 }
 
@@ -7163,11 +7215,19 @@ fn setup_terminal() -> Result<UiTerminalSession> {
     state.raw_mode_enabled = true;
 
     let mut stdout = io::stdout();
+    // Mark transactional terminal states before emitting their command. A
+    // failed write can be partial, so cleanup must conservatively undo it.
+    state.alternate_screen_entered = true;
     if let Err(error) = execute!(stdout, EnterAlternateScreen) {
         unwind_terminal_setup(&mut stdout, &state);
         return Err(error.into());
     }
-    state.alternate_screen_entered = true;
+
+    state.line_wrap_disabled = true;
+    if let Err(error) = execute!(stdout, DisableLineWrap) {
+        unwind_terminal_setup(&mut stdout, &state);
+        return Err(error.into());
+    }
 
     let keyboard_enhancement_supported = match supports_keyboard_enhancement() {
         Ok(supported) => supported,
@@ -7177,6 +7237,7 @@ fn setup_terminal() -> Result<UiTerminalSession> {
         }
     };
     if should_push_keyboard_enhancement(keyboard_enhancement_supported) {
+        state.keyboard_enhancement_pushed = true;
         if let Err(error) = execute!(
             stdout,
             PushKeyboardEnhancementFlags(
@@ -7187,7 +7248,6 @@ fn setup_terminal() -> Result<UiTerminalSession> {
             unwind_terminal_setup(&mut stdout, &state);
             return Err(error.into());
         }
-        state.keyboard_enhancement_pushed = true;
     }
 
     let backend = CrosstermBackend::new(stdout);
@@ -7201,22 +7261,49 @@ fn setup_terminal() -> Result<UiTerminalSession> {
     }
 }
 
+fn map_terminal_event(event: Event) -> Option<AppEvent> {
+    match event {
+        Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+            Some(AppEvent::Input(key))
+        }
+        Event::Resize(width, height) if width > 0 && height > 0 => {
+            Some(AppEvent::Resize(width, height))
+        }
+        Event::Key(_)
+        | Event::Resize(_, _)
+        | Event::Mouse(_)
+        | Event::FocusGained
+        | Event::FocusLost
+        | Event::Paste(_) => None,
+    }
+}
+
 fn spawn_input_reader(tx: Sender<AppEvent>) {
     std::thread::spawn(move || {
         loop {
             match event::read() {
-                Ok(Event::Key(key))
-                    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
-                {
-                    if tx.send(AppEvent::Input(key)).is_err() {
+                Ok(event) => {
+                    if let Some(event) = map_terminal_event(event)
+                        && tx.send(event).is_err()
+                    {
                         break;
                     }
                 }
-                Ok(_) => {}
                 Err(_) => break,
             }
         }
     });
+}
+
+fn force_terminal_resize<B: Backend>(
+    terminal: &mut Terminal<B>,
+    width: u16,
+    height: u16,
+) -> io::Result<()> {
+    terminal.resize(Rect::new(0, 0, width, height))?;
+    // `resize` invalidates Ratatui's buffers; the explicit clear also removes
+    // stale cells from terminals whose resize handling preserves old content.
+    terminal.clear()
 }
 
 fn is_in_git_dir(path: &Path) -> bool {
@@ -7443,10 +7530,16 @@ fn find_literal_matches(buffer: &Buffer, needle: &str) -> Vec<(usize, usize)> {
 }
 
 fn restore_terminal(mut session: UiTerminalSession) -> Result<()> {
-    let mut first_error = disable_raw_mode().err();
+    let mut first_error = None;
 
     if session.state.keyboard_enhancement_pushed
         && let Err(error) = execute!(session.terminal.backend_mut(), PopKeyboardEnhancementFlags)
+        && first_error.is_none()
+    {
+        first_error = Some(error);
+    }
+    if session.state.line_wrap_disabled
+        && let Err(error) = execute!(session.terminal.backend_mut(), EnableLineWrap)
         && first_error.is_none()
     {
         first_error = Some(error);
@@ -7458,6 +7551,12 @@ fn restore_terminal(mut session: UiTerminalSession) -> Result<()> {
         first_error = Some(error);
     }
     if let Err(error) = session.terminal.show_cursor()
+        && first_error.is_none()
+    {
+        first_error = Some(error);
+    }
+    if session.state.raw_mode_enabled
+        && let Err(error) = disable_raw_mode()
         && first_error.is_none()
     {
         first_error = Some(error);

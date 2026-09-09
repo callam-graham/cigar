@@ -69,6 +69,51 @@ fn keyboard_enhancement_push_follows_terminal_capability() {
     assert!(!should_push_keyboard_enhancement(false));
 }
 
+#[test]
+fn terminal_cleanup_tracks_partial_setup_and_restores_in_reverse_order() {
+    let alternate_only = TerminalSetupState {
+        raw_mode_enabled: true,
+        alternate_screen_entered: true,
+        ..TerminalSetupState::default()
+    };
+    assert_eq!(
+        terminal_cleanup_actions(&alternate_only),
+        vec![
+            TerminalCleanupAction::LeaveAlternateScreen,
+            TerminalCleanupAction::DisableRawMode,
+        ]
+    );
+
+    let fully_configured = TerminalSetupState {
+        raw_mode_enabled: true,
+        alternate_screen_entered: true,
+        line_wrap_disabled: true,
+        keyboard_enhancement_pushed: true,
+    };
+    assert_eq!(
+        terminal_cleanup_actions(&fully_configured),
+        vec![
+            TerminalCleanupAction::PopKeyboardEnhancement,
+            TerminalCleanupAction::EnableLineWrap,
+            TerminalCleanupAction::LeaveAlternateScreen,
+            TerminalCleanupAction::DisableRawMode,
+        ]
+    );
+}
+
+#[test]
+fn lockfile_resolves_one_crossterm_version() {
+    let lockfile = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.lock"))
+        .expect("read Cargo.lock");
+    assert_eq!(
+        lockfile
+            .lines()
+            .filter(|line| *line == "name = \"crossterm\"")
+            .count(),
+        1
+    );
+}
+
 mod agenda;
 mod core;
 mod dired;

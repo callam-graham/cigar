@@ -16,6 +16,16 @@ pub(super) struct PaneState {
 }
 
 impl App {
+    pub(super) fn invalidate_pane_geometry(&mut self) {
+        self.viewport_rows = 1;
+        self.primary_pane.viewport_rows = 0;
+        self.primary_pane.viewport_cols = 0;
+        if let Some(pane) = &mut self.secondary_pane {
+            pane.viewport_rows = 0;
+            pane.viewport_cols = 0;
+        }
+    }
+
     pub fn split_orientation(&self) -> Option<SplitOrientation> {
         self.split_orientation
     }
