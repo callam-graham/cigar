@@ -1,12 +1,5 @@
-mod app;
-mod editor;
-mod lsp;
-mod syntax;
-mod text_metrics;
-mod theme;
-mod ui;
-
 use anyhow::Result;
+use cigar_core::{App, lsp};
 use std::path::PathBuf;
 
 fn main() -> Result<()> {
@@ -26,9 +19,9 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let mut app = if let Some(path) = args.first() {
-        app::App::new_with_initial_path(Some(PathBuf::from(path)))?
+        App::new_with_initial_path(Some(PathBuf::from(path)))?
     } else {
-        app::App::new()?
+        App::new()?
     };
     app.run()
 }

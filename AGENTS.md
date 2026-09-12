@@ -1,7 +1,9 @@
 # Project Structure Summary
 
 ## Overview
-`cigar` is a terminal text editor implemented in Rust. The architecture is split into:
+`cigar` is an editor implemented in Rust with a shared `cigar_core` library and
+an existing terminal frontend. The architecture is split into:
+- frontend-neutral editor/domain state and an in-process frontend command/event boundary
 - app orchestration and command/minibuffer flows
 - editor core state and editing semantics (including multi-cursor)
 - buffer major modes (text, dired, agenda, terminal, keybindings manual)
@@ -11,7 +13,19 @@
 
 ## Entry Point
 - `src/main.rs`
-- Wires modules and starts `app::App::new()?.run()`.
+- Preserves the terminal CLI (`--health`, `--git-askpass`, and initial path) and
+  starts `cigar_core::App` from the library.
+
+## Crate and frontend boundary
+- `src/lib.rs` is the real `cigar_core` library target. It exposes editor state,
+  command identifiers, LSP/domain APIs, and the current terminal application.
+- `src/frontend.rs` defines frontend-neutral in-process commands, events, and a
+  controller trait for a future GUI frontend.
+- The terminal frontend remains the only implemented frontend. No GUI toolkit is
+  selected yet; do not add a GUI release job until a real Linux and Windows GUI
+  target is implemented and verified.
+- Cigar deliberately has no daemon/client or client/server mode. Frontends share
+  Rust library state and commands in-process.
 
 ## Core Modules
 

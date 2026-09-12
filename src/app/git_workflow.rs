@@ -97,7 +97,7 @@ pub(crate) fn resolve_conflict_at_line(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct BlameLine {
+pub struct BlameLine {
     pub commit: String,
     pub author: String,
     pub summary: String,
@@ -108,16 +108,16 @@ pub(crate) struct BlameLine {
 /// Display width of each blame metadata column. Widths are terminal cells, not
 /// bytes or `char`s, so a CJK author name occupies the same column as an ASCII
 /// one.
-pub(crate) const BLAME_COMMIT_WIDTH: usize = 8;
-pub(crate) const BLAME_AUTHOR_WIDTH: usize = 18;
-pub(crate) const BLAME_SUMMARY_WIDTH: usize = 24;
-pub(crate) const BLAME_SEPARATOR: &str = " | ";
+pub const BLAME_COMMIT_WIDTH: usize = 8;
+pub const BLAME_AUTHOR_WIDTH: usize = 18;
+pub const BLAME_SUMMARY_WIDTH: usize = 24;
+pub const BLAME_SEPARATOR: &str = " | ";
 
 /// One blame row split into padded columns. Both the buffer text and the
 /// rendered spans are built from this, so they cannot drift apart and the
 /// cursor column keeps matching what is on screen.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct BlameColumns {
+pub struct BlameColumns {
     pub commit: String,
     pub author: String,
     pub summary: String,
@@ -126,11 +126,11 @@ pub(crate) struct BlameColumns {
 
 impl BlameLine {
     /// True for Git's all-zero "not committed yet" blame hash.
-    pub(crate) fn is_uncommitted(&self) -> bool {
+    pub fn is_uncommitted(&self) -> bool {
         !self.commit.is_empty() && self.commit.chars().all(|ch| ch == '0')
     }
 
-    pub(crate) fn short_commit(&self) -> &str {
+    pub fn short_commit(&self) -> &str {
         let end = self
             .commit
             .char_indices()
@@ -140,7 +140,7 @@ impl BlameLine {
         &self.commit[..end]
     }
 
-    pub(crate) fn columns(&self) -> BlameColumns {
+    pub fn columns(&self) -> BlameColumns {
         BlameColumns {
             commit: fit_display_width(self.short_commit(), BLAME_COMMIT_WIDTH),
             author: fit_display_width(&self.author, BLAME_AUTHOR_WIDTH),
@@ -151,13 +151,13 @@ impl BlameLine {
 }
 
 impl BlameColumns {
-    pub(crate) fn to_line(&self) -> String {
+    pub fn to_line(&self) -> String {
         let metadata = format!("{} {} {}", self.commit, self.author, self.summary);
         format!("{}{}{}", metadata, BLAME_SEPARATOR, self.text)
     }
 }
 
-pub(crate) fn blame_row_line(row: &BlameLine) -> String {
+pub fn blame_row_line(row: &BlameLine) -> String {
     row.columns().to_line()
 }
 

@@ -3,6 +3,14 @@ name = "cigar"
 version = "1.3.1"
 edition = "2024"
 
+[lib]
+name = "cigar_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cigar"
+path = "src/main.rs"
+
 [dependencies]
 anyhow = "1.0.97"
 crossterm = "0.28.1"

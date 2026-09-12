@@ -27,9 +27,10 @@ jobs:
       - name: Test and build
         run: |
           . "$HOME/.cargo/env"
+          cargo check --locked --all-targets
           cargo test --locked
-          cargo build --locked --release
-          cargo build --locked --release --target x86_64-pc-windows-gnu
+          cargo build --locked --release --bin cigar
+          cargo build --locked --release --bin cigar --target x86_64-pc-windows-gnu
           mkdir -p dist/windows
           cp target/x86_64-pc-windows-gnu/release/cigar.exe dist/windows/cigar.exe
       - name: Build Debian package for validation

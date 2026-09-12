@@ -36,7 +36,7 @@ pub(crate) mod dired;
 mod editor_input;
 pub(crate) mod git_gutter;
 pub(crate) mod git_status;
-pub(crate) mod git_workflow;
+pub mod git_workflow;
 mod helpers;
 pub(crate) mod keybindings;
 mod minibuffer;
@@ -989,7 +989,7 @@ pub struct App {
     pending_git_branch_create: Option<PendingGitBranchCreate>,
     pending_git_stash_branch: Option<PendingGitStashBranch>,
     pending_git_http_auth: Option<PendingGitHttpAuth>,
-    pub calendar_popup: Option<CalendarPopupState>,
+    pub(crate) calendar_popup: Option<CalendarPopupState>,
     dired_filter_query: Option<String>,
     dired_filter_preview_origin: Option<Option<String>>,
     previous_buffer_id: Option<usize>,
@@ -2530,7 +2530,7 @@ impl App {
         }
     }
 
-    fn run_command(&mut self, id: CommandId) {
+    pub(crate) fn run_command(&mut self, id: CommandId) {
         run_command(self, id);
     }
 
@@ -2579,7 +2579,7 @@ impl App {
         }
     }
 
-    fn open_path(&mut self, path: impl AsRef<Path>) -> Result<()> {
+    pub(crate) fn open_path(&mut self, path: impl AsRef<Path>) -> Result<()> {
         self.open_path_internal(path, true)
     }
 
@@ -5190,7 +5190,7 @@ impl App {
         }
     }
 
-    fn save_current_buffer(&mut self) -> Result<()> {
+    pub(crate) fn save_current_buffer(&mut self) -> Result<()> {
         if !self.editor.current().is_text_mode() {
             self.status = "Current buffer is not a file buffer".to_string();
             return Ok(());
