@@ -72,7 +72,7 @@ fn ctrl_alt_shift_d_opens_dired_mode() {
     let mut app = App::new().expect("app");
     app.root_dir = tmp.clone();
     app.handle_key(key(
-        KeyCode::Char('D'),
+        Key::Char('D'),
         KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT,
     ));
 
@@ -95,7 +95,7 @@ fn ctrl_alt_shift_d_from_file_opens_parent_directory() {
     assert!(matches!(app.editor.current().major_mode, MajorMode::Text));
 
     app.handle_key(key(
-        KeyCode::Char('D'),
+        Key::Char('D'),
         KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT,
     ));
 
@@ -113,7 +113,7 @@ fn dired_question_opens_mode_help_popup() {
     fs::write(tmp.join("a.txt"), "x\n").expect("write");
 
     let mut app = App::new_with_initial_path(Some(tmp.clone())).expect("app");
-    app.handle_key(key(KeyCode::Char('?'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('?'), KeyModifiers::NONE));
 
     assert!(app.is_leader_popup_visible());
     assert!(
@@ -165,7 +165,7 @@ fn dired_dotfiles_toggle_controls_visibility() {
     assert!(initial.contains("shown"));
     assert!(!initial.contains(".hidden"));
 
-    app.handle_key(key(KeyCode::Char('.'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('.'), KeyModifiers::NONE));
     let toggled = app.editor.current().text.to_string();
     assert!(toggled.contains(".hidden"));
 
@@ -190,7 +190,7 @@ fn dired_sort_toggle_keeps_directories_first_and_reorders_files() {
     assert!(dir_pos < newer_file_pos);
     assert!(newer_file_pos < older_file_pos);
 
-    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('s'), KeyModifiers::NONE));
 
     let sorted = app.editor.current().text.to_string();
     let dir_pos = sorted.find("aaa/").expect("dir row");
@@ -212,7 +212,7 @@ fn dired_details_toggle_changes_rendered_line() {
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
     let before = app.editor.current().text.to_string();
-    app.handle_key(key(KeyCode::Char('t'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('t'), KeyModifiers::NONE));
     let after = app.editor.current().text.to_string();
 
     assert_ne!(before, after);
@@ -231,10 +231,10 @@ fn dired_copy_name_and_path_to_clipboard() {
     fs::write(&file, "x\n").expect("write");
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::Char('c'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('c'), KeyModifiers::NONE));
     assert_eq!(app.clipboard.text.text, "file.txt");
 
-    app.handle_key(key(KeyCode::Char('C'), KeyModifiers::SHIFT));
+    app.handle_key(key(Key::Char('C'), KeyModifiers::SHIFT));
     assert_eq!(app.clipboard.text.text, file.display().to_string());
     let _ = fs::remove_dir_all(tmp);
 }
@@ -246,9 +246,9 @@ fn dired_goto_home_shortcut_navigates() {
     app.root_dir = home.clone();
     app.open_dired(home.clone(), true).expect("open dired");
 
-    app.handle_key(key(KeyCode::Char('g'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('g'), KeyModifiers::NONE));
     assert!(matches!(app.pending_input, PendingInput::DiredGoto));
-    app.handle_key(key(KeyCode::Char('h'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('h'), KeyModifiers::NONE));
 
     assert!(matches!(
         app.editor.current().major_mode,
@@ -267,7 +267,7 @@ fn dired_right_arrow_opens_selected_file() {
     fs::write(&file, "fn main() {}\n").expect("write");
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::Right, KeyModifiers::NONE));
+    app.handle_key(key(Key::Right, KeyModifiers::NONE));
 
     assert!(matches!(app.editor.current().major_mode, MajorMode::Text));
     assert_eq!(app.editor.current().path.as_deref(), Some(file.as_path()));
@@ -285,11 +285,11 @@ fn dired_copy_and_delete_file_ops_work() {
     fs::write(&source_file, "payload\n").expect("write source");
 
     let mut app = App::new_with_initial_path(Some(source_dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    app.handle_key(key(Key::Char('c'), KeyModifiers::CONTROL));
 
     app.open_dired(target_dir.clone(), true)
         .expect("open target");
-    app.handle_key(key(KeyCode::Char('v'), KeyModifiers::CONTROL));
+    app.handle_key(key(Key::Char('v'), KeyModifiers::CONTROL));
     assert_eq!(
         fs::read_to_string(target_dir.join("copy.txt")).expect("read pasted"),
         "payload\n"
@@ -299,12 +299,12 @@ fn dired_copy_and_delete_file_ops_work() {
 
     app.open_dired(source_dir.clone(), true)
         .expect("open source");
-    app.handle_key(key(KeyCode::Char('D'), KeyModifiers::SHIFT));
+    app.handle_key(key(Key::Char('D'), KeyModifiers::SHIFT));
     assert_eq!(
         app.focus,
         Focus::Minibuffer(MinibufferMode::ConfirmDiredDelete)
     );
-    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('y'), KeyModifiers::NONE));
     assert!(!source_file.exists());
 
     let _ = fs::remove_dir_all(tmp);
@@ -321,11 +321,11 @@ fn dired_rename_entry_via_minibuffer_prompt() {
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
     move_cursor_to_dired_path(&mut app, &old_path);
-    app.handle_key(key(KeyCode::Char('r'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('r'), KeyModifiers::NONE));
     assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::DiredRename));
 
     app.minibuffer.input = "new.txt".to_string();
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
 
     assert!(new_path.exists());
     assert!(!old_path.exists());
@@ -345,24 +345,24 @@ fn dired_rename_minibuffer_supports_visible_cursor_navigation() {
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
     move_cursor_to_dired_path(&mut app, &old_path);
-    app.handle_key(key(KeyCode::Char('r'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('r'), KeyModifiers::NONE));
     assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::DiredRename));
     assert_eq!(app.minibuffer.input, "old.txt");
     assert_eq!(app.minibuffer.cursor, "old.txt".chars().count());
 
     for _ in 0..4 {
-        app.handle_key(key(KeyCode::Left, KeyModifiers::NONE));
+        app.handle_key(key(Key::Left, KeyModifiers::NONE));
     }
     assert_eq!(app.minibuffer.cursor, 3);
 
-    app.handle_key(key(KeyCode::Right, KeyModifiers::NONE));
+    app.handle_key(key(Key::Right, KeyModifiers::NONE));
     assert_eq!(app.minibuffer.cursor, 4);
-    app.handle_key(key(KeyCode::Left, KeyModifiers::NONE));
+    app.handle_key(key(Key::Left, KeyModifiers::NONE));
     assert_eq!(app.minibuffer.cursor, 3);
 
-    app.handle_key(key(KeyCode::Char('-'), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('2'), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('-'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('2'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
 
     assert!(new_path.exists());
     assert!(!old_path.exists());
@@ -377,10 +377,10 @@ fn dired_add_file_and_directory_via_minibuffer_prompt() {
     fs::create_dir_all(&dir).expect("mkdir");
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::Char('a'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('a'), KeyModifiers::NONE));
     assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::DiredAdd));
     app.minibuffer.input = "created.txt".to_string();
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
     assert!(dir.join("created.txt").exists());
     assert_eq!(app.focus, Focus::Editor);
     assert_eq!(
@@ -390,10 +390,10 @@ fn dired_add_file_and_directory_via_minibuffer_prompt() {
         Some(dir.join("created.txt").as_path())
     );
 
-    app.handle_key(key(KeyCode::Char('a'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('a'), KeyModifiers::NONE));
     assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::DiredAdd));
     app.minibuffer.input = "new_dir/".to_string();
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
     assert!(dir.join("new_dir").is_dir());
     assert_eq!(app.focus, Focus::Editor);
     assert_eq!(
@@ -422,14 +422,14 @@ fn enter_on_zip_archive_prompts_and_extracts() {
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
     move_cursor_to_dired_path(&mut app, &archive_path);
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
     assert_eq!(
         app.focus,
         Focus::Minibuffer(MinibufferMode::ConfirmDiredExtract)
     );
     assert!(app.minibuffer.prompt.contains("bundle.zip"));
 
-    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('y'), KeyModifiers::NONE));
 
     let extracted = dir.join("bundle").join("nested").join("hello.txt");
     assert_eq!(
@@ -462,14 +462,14 @@ fn enter_on_tar_gz_archive_prompts_and_extracts() {
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
     move_cursor_to_dired_path(&mut app, &archive_path);
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
     assert_eq!(
         app.focus,
         Focus::Minibuffer(MinibufferMode::ConfirmDiredExtract)
     );
     assert!(app.minibuffer.prompt.contains("bundle.tar.gz"));
 
-    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('y'), KeyModifiers::NONE));
 
     let extracted = dir.join("bundle").join("nested").join("hello.txt");
     assert_eq!(
@@ -496,7 +496,7 @@ fn enter_on_image_launches_feh() {
     });
 
     move_cursor_to_dired_path(&mut app, &image);
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
 
     assert_eq!(
         launches.borrow().as_slice(),
@@ -527,7 +527,7 @@ fn enter_on_video_launches_mpv() {
     });
 
     move_cursor_to_dired_path(&mut app, &video);
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
 
     assert_eq!(
         launches.borrow().as_slice(),
@@ -558,7 +558,7 @@ fn enter_on_pdf_launches_evince() {
     });
 
     move_cursor_to_dired_path(&mut app, &pdf);
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
 
     assert_eq!(
         launches.borrow().as_slice(),
@@ -589,7 +589,7 @@ fn enter_on_image_reports_missing_feh() {
     });
 
     move_cursor_to_dired_path(&mut app, &image);
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
 
     assert_eq!(
         launches.borrow().as_slice(),
@@ -618,18 +618,18 @@ fn dired_mutations_invalidate_project_search_cache() {
     assert_eq!(initial, vec![original.clone()]);
     assert!(app.project_files_cache.is_some());
 
-    app.handle_key(key(KeyCode::Char('a'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('a'), KeyModifiers::NONE));
     app.minibuffer.input = "created.txt".to_string();
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
     assert!(app.project_files_cache.is_none());
     let created = dir.join("created.txt");
     let after_add = app.project_file_paths();
     assert!(after_add.contains(&created));
 
     move_cursor_to_dired_path(&mut app, &original);
-    app.handle_key(key(KeyCode::Char('r'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('r'), KeyModifiers::NONE));
     app.minibuffer.input = "renamed.txt".to_string();
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
     assert!(app.project_files_cache.is_none());
     let renamed = dir.join("renamed.txt");
     let after_rename = app.project_file_paths();
@@ -637,8 +637,8 @@ fn dired_mutations_invalidate_project_search_cache() {
     assert!(!after_rename.contains(&original));
 
     move_cursor_to_dired_path(&mut app, &created);
-    app.handle_key(key(KeyCode::Char('D'), KeyModifiers::SHIFT));
-    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('D'), KeyModifiers::SHIFT));
+    app.handle_key(key(Key::Char('y'), KeyModifiers::NONE));
     assert!(app.project_files_cache.is_none());
     let after_delete = app.project_file_paths();
     assert!(!after_delete.contains(&created));
@@ -660,17 +660,17 @@ fn dired_filter_updates_live_and_cancel_restores_entries() {
     assert!(app.editor.current().text.to_string().contains("alpha.txt"));
     assert!(app.editor.current().text.to_string().contains("beta.txt"));
 
-    app.handle_key(key(KeyCode::Char('f'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('f'), KeyModifiers::NONE));
     assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::DiredFilter));
-    app.handle_key(key(KeyCode::Char('^'), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('a'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('^'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('a'), KeyModifiers::NONE));
 
     let filtered = app.editor.current().text.to_string();
     assert!(filtered.contains("alpha.txt"));
     assert!(!filtered.contains("beta.txt"));
     assert_eq!(app.dired_filter_indicator(), Some("^a"));
 
-    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    app.handle_key(key(Key::Esc, KeyModifiers::NONE));
     let restored = app.editor.current().text.to_string();
     assert!(restored.contains("alpha.txt"));
     assert!(restored.contains("beta.txt"));
@@ -688,22 +688,22 @@ fn dired_archive_commands_prompt_for_confirmation() {
     fs::write(&file, "x\n").expect("write");
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('z'), KeyModifiers::NONE));
     assert_eq!(
         app.focus,
         Focus::Minibuffer(MinibufferMode::ConfirmDiredArchive)
     );
     assert!(app.minibuffer.prompt.contains(".zip"));
-    app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('n'), KeyModifiers::NONE));
     assert_eq!(app.focus, Focus::Editor);
 
-    app.handle_key(key(KeyCode::Char('Z'), KeyModifiers::SHIFT));
+    app.handle_key(key(Key::Char('Z'), KeyModifiers::SHIFT));
     assert_eq!(
         app.focus,
         Focus::Minibuffer(MinibufferMode::ConfirmDiredArchive)
     );
     assert!(app.minibuffer.prompt.contains(".tar.gz"));
-    app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('n'), KeyModifiers::NONE));
     assert_eq!(app.focus, Focus::Editor);
     let _ = fs::remove_dir_all(tmp);
 }
@@ -716,8 +716,8 @@ fn dired_zip_archive_creates_readable_archive() {
     fs::write(dir.join("a.txt"), "alpha\n").expect("write");
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('z'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('y'), KeyModifiers::NONE));
 
     let archive_path = dir.join("archive.zip");
     let file = fs::File::open(&archive_path).expect("open archive");
@@ -741,8 +741,8 @@ fn dired_tar_gz_archive_preserves_directory_tree() {
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
     move_cursor_to_dired_path(&mut app, &dir.join("tree"));
-    app.handle_key(key(KeyCode::Char('Z'), KeyModifiers::SHIFT));
-    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('Z'), KeyModifiers::SHIFT));
+    app.handle_key(key(Key::Char('y'), KeyModifiers::NONE));
 
     let archive_path = dir.join("archive.tar.gz");
     let file = fs::File::open(&archive_path).expect("open archive");
@@ -773,12 +773,12 @@ fn dired_delete_command_can_cancel_from_confirmation_prompt() {
     fs::write(&file, "x\n").expect("write");
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::Char('D'), KeyModifiers::SHIFT));
+    app.handle_key(key(Key::Char('D'), KeyModifiers::SHIFT));
     assert_eq!(
         app.focus,
         Focus::Minibuffer(MinibufferMode::ConfirmDiredDelete)
     );
-    app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('n'), KeyModifiers::NONE));
 
     assert!(file.exists());
     assert_eq!(app.focus, Focus::Editor);
@@ -797,8 +797,8 @@ fn dired_marks_persist_across_toggle_refreshes() {
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
     mark_dired_path(&mut app, &marked);
-    app.handle_key(key(KeyCode::Char('.'), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('t'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('.'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('t'), KeyModifiers::NONE));
 
     let state = app.current_dired_state().expect("dired");
     let entry = state
@@ -824,10 +824,10 @@ fn dired_multi_mark_copy_text_uses_stable_sorted_order() {
     mark_dired_path(&mut app, &b);
     mark_dired_path(&mut app, &a);
 
-    app.handle_key(key(KeyCode::Char('c'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('c'), KeyModifiers::NONE));
     assert_eq!(app.clipboard.text.text, "a.txt\nb.txt");
 
-    app.handle_key(key(KeyCode::Char('C'), KeyModifiers::SHIFT));
+    app.handle_key(key(Key::Char('C'), KeyModifiers::SHIFT));
     assert_eq!(
         app.clipboard.text.text,
         format!("{}\n{}", a.display(), b.display())
@@ -841,9 +841,9 @@ fn dired_goto_unknown_key_exits_pending_without_navigation() {
     let mut app = App::new_with_initial_path(Some(home.clone())).expect("app");
     let before = app.editor.current().path.clone();
 
-    app.handle_key(key(KeyCode::Char('g'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('g'), KeyModifiers::NONE));
     assert!(matches!(app.pending_input, PendingInput::DiredGoto));
-    app.handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('x'), KeyModifiers::NONE));
 
     assert!(matches!(app.pending_input, PendingInput::None));
     assert_eq!(app.editor.current().path, before);
@@ -859,27 +859,27 @@ fn dired_goto_missing_target_keeps_buffer_and_sets_error_status() {
 
     let missing = [
         (
-            key(KeyCode::Char('.'), KeyModifiers::NONE),
+            key(Key::Char('.'), KeyModifiers::NONE),
             home.join(".dotfiles"),
         ),
         (
-            key(KeyCode::Char('o'), KeyModifiers::NONE),
+            key(Key::Char('o'), KeyModifiers::NONE),
             home.join("Documents/Obsidian"),
         ),
         (
-            key(KeyCode::Char('D'), KeyModifiers::SHIFT),
+            key(Key::Char('D'), KeyModifiers::SHIFT),
             home.join("Downloads"),
         ),
         (
-            key(KeyCode::Char('t'), KeyModifiers::NONE),
+            key(Key::Char('t'), KeyModifiers::NONE),
             home.join("Projects/project"),
         ),
         (
-            key(KeyCode::Char('n'), KeyModifiers::NONE),
+            key(Key::Char('n'), KeyModifiers::NONE),
             PathBuf::from("/mnt/data1"),
         ),
         (
-            key(KeyCode::Char('s'), KeyModifiers::NONE),
+            key(Key::Char('s'), KeyModifiers::NONE),
             PathBuf::from("/mnt/ssd1"),
         ),
     ]
@@ -890,7 +890,7 @@ fn dired_goto_missing_target_keeps_buffer_and_sets_error_status() {
         return;
     };
 
-    app.handle_key(key(KeyCode::Char('g'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('g'), KeyModifiers::NONE));
     app.handle_key(goto_key);
     assert_eq!(app.editor.current().path, before);
     assert!(app.status.starts_with("Path does not exist:"));
@@ -905,7 +905,7 @@ fn dired_parent_navigation_at_root_is_stable() {
         .expect("root")
         .to_path_buf();
     let mut app = App::new_with_initial_path(Some(root.clone())).expect("app");
-    app.handle_key(key(KeyCode::Left, KeyModifiers::NONE));
+    app.handle_key(key(Key::Left, KeyModifiers::NONE));
 
     assert_eq!(app.editor.current().path.as_deref(), Some(root.as_path()));
     assert_eq!(app.status, "Already at filesystem root");
@@ -939,7 +939,7 @@ fn dired_orders_directories_first_and_applies_dotfile_filter() {
         .expect("file");
     assert!(folder_idx < file_idx);
 
-    app.handle_key(key(KeyCode::Char('.'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('.'), KeyModifiers::NONE));
     let state = app.current_dired_state().expect("dired");
     assert!(state.entries.iter().any(|entry| entry.name == ".hidden"));
     let _ = fs::remove_dir_all(tmp);
@@ -990,9 +990,9 @@ fn dired_paste_skips_existing_destination_entries() {
     fs::write(target.join("same.txt"), "old\n").expect("write target");
 
     let mut app = App::new_with_initial_path(Some(source.clone())).expect("app");
-    app.handle_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    app.handle_key(key(Key::Char('c'), KeyModifiers::CONTROL));
     app.open_dired(target.clone(), true).expect("open target");
-    app.handle_key(key(KeyCode::Char('v'), KeyModifiers::CONTROL));
+    app.handle_key(key(Key::Char('v'), KeyModifiers::CONTROL));
 
     assert_eq!(
         fs::read_to_string(target.join("same.txt")).expect("read"),
@@ -1011,8 +1011,8 @@ fn dired_copy_paste_in_same_directory_creates_numbered_file_duplicates() {
 
     let mut app = App::new_with_initial_path(Some(tmp.clone())).expect("app");
     move_cursor_to_dired_path(&mut app, &source);
-    app.handle_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
-    app.handle_key(key(KeyCode::Char('v'), KeyModifiers::CONTROL));
+    app.handle_key(key(Key::Char('c'), KeyModifiers::CONTROL));
+    app.handle_key(key(Key::Char('v'), KeyModifiers::CONTROL));
 
     assert_eq!(
         fs::read_to_string(tmp.join("report_copy_2.txt")).expect("read duplicate"),
@@ -1031,8 +1031,8 @@ fn dired_copy_paste_in_same_directory_uses_sensible_directory_name() {
 
     let mut app = App::new_with_initial_path(Some(tmp.clone())).expect("app");
     move_cursor_to_dired_path(&mut app, &source);
-    app.handle_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
-    app.handle_key(key(KeyCode::Char('v'), KeyModifiers::CONTROL));
+    app.handle_key(key(Key::Char('c'), KeyModifiers::CONTROL));
+    app.handle_key(key(Key::Char('v'), KeyModifiers::CONTROL));
 
     assert_eq!(
         fs::read_to_string(tmp.join("assets_copy/logo.txt")).expect("read duplicate"),
@@ -1048,7 +1048,7 @@ fn leader_popup_and_dired_help_reflect_their_distinct_contexts() {
     let mut app = App::new_with_initial_path(Some(tmp.clone())).expect("app");
 
     app.handle_key(key(
-        KeyCode::Char('c'),
+        Key::Char('c'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
     assert_eq!(app.leader_popup_title(), "Leader");
@@ -1063,7 +1063,7 @@ fn leader_popup_and_dired_help_reflect_their_distinct_contexts() {
             .any(|entry| entry.contains("dotfiles"))
     );
 
-    app.handle_key(key(KeyCode::Char('?'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('?'), KeyModifiers::NONE));
     assert_eq!(app.leader_popup_title(), "Dired Keybinds");
     assert!(
         app.leader_popup_entries()
@@ -1090,20 +1090,20 @@ fn dired_recursive_copy_and_delete_directory_tree() {
 
     let mut app = App::new_with_initial_path(Some(source.clone())).expect("app");
     mark_dired_path(&mut app, &source.join("tree"));
-    app.handle_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    app.handle_key(key(Key::Char('c'), KeyModifiers::CONTROL));
 
     app.open_dired(target.clone(), true).expect("open target");
-    app.handle_key(key(KeyCode::Char('v'), KeyModifiers::CONTROL));
+    app.handle_key(key(Key::Char('v'), KeyModifiers::CONTROL));
     assert!(target.join("tree/inner/data.txt").exists());
 
     app.open_dired(source.clone(), true).expect("open source");
     mark_dired_path(&mut app, &source.join("tree"));
-    app.handle_key(key(KeyCode::Char('D'), KeyModifiers::SHIFT));
+    app.handle_key(key(Key::Char('D'), KeyModifiers::SHIFT));
     assert_eq!(
         app.focus,
         Focus::Minibuffer(MinibufferMode::ConfirmDiredDelete)
     );
-    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('y'), KeyModifiers::NONE));
     assert!(!source.join("tree").exists());
     let _ = fs::remove_dir_all(tmp);
 }
@@ -1160,8 +1160,8 @@ fn dired_refresh_after_mutation_keeps_split_panes_on_shared_buffer() {
     );
 
     app.open_dired(dir.clone(), true).expect("back to dired");
-    app.handle_key(key(KeyCode::Char('D'), KeyModifiers::SHIFT));
-    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('D'), KeyModifiers::SHIFT));
+    app.handle_key(key(Key::Char('y'), KeyModifiers::NONE));
 
     assert!(!file.exists());
     for pane in 0..app.pane_count() {
@@ -1225,7 +1225,7 @@ fn dired_refresh_keeps_cursor_on_same_entry_path() {
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
     move_cursor_to_dired_path(&mut app, &target);
     let before = dired_entry_path_at_cursor(&app).expect("before path");
-    app.handle_key(key(KeyCode::Char('t'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('t'), KeyModifiers::NONE));
     let after = dired_entry_path_at_cursor(&app).expect("after path");
     assert_eq!(before, after);
     let _ = fs::remove_dir_all(tmp);
@@ -1243,7 +1243,7 @@ fn dired_mark_moves_cursor_to_next_entry_when_available() {
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
     move_cursor_to_dired_path(&mut app, &a);
-    app.handle_key(key(KeyCode::Char(' '), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char(' '), KeyModifiers::NONE));
 
     assert_eq!(
         dired_entry_path_at_cursor(&app).as_deref(),
@@ -1273,7 +1273,7 @@ fn dired_up_on_first_row_wraps_to_last_row() {
         .and_then(|state| state.entries.last().map(|entry| entry.path.clone()))
         .expect("last dired entry");
     app.editor.current_mut().set_cursor_line_col(0, 0);
-    app.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+    app.handle_key(key(Key::Up, KeyModifiers::NONE));
 
     assert_eq!(
         dired_entry_path_at_cursor(&app).as_deref(),
@@ -1305,7 +1305,7 @@ fn dired_down_on_last_row_wraps_to_first_row() {
         })
         .expect("dired state");
     app.editor.current_mut().set_cursor_line_col(last_idx, 0);
-    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_key(key(Key::Down, KeyModifiers::NONE));
 
     assert_eq!(
         dired_entry_path_at_cursor(&app).as_deref(),
@@ -1327,10 +1327,10 @@ fn backspace_returns_to_the_previous_directory() {
 
     let mut app = App::new_with_initial_path(Some(root.clone())).expect("app");
     move_cursor_to_dired_path(&mut app, &child);
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
     assert_eq!(dired_cwd(&app), child);
 
-    app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE));
+    app.handle_key(key(Key::Backspace, KeyModifiers::NONE));
 
     assert_eq!(dired_cwd(&app), root);
     let _ = fs::remove_dir_all(tmp);
@@ -1347,9 +1347,9 @@ fn backspace_restores_the_entry_that_was_selected() {
 
     let mut app = App::new_with_initial_path(Some(root.clone())).expect("app");
     move_cursor_to_dired_path(&mut app, &child);
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
 
-    app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE));
+    app.handle_key(key(Key::Backspace, KeyModifiers::NONE));
 
     assert_eq!(dired_cwd(&app), root);
     assert_eq!(dired_entry_path_at_cursor(&app), Some(child));
@@ -1372,10 +1372,10 @@ fn backspace_walks_back_through_unrelated_goto_directories() {
     app.open_dired(second.clone(), true).expect("open second");
     app.open_dired(third.clone(), true).expect("open third");
 
-    app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE));
+    app.handle_key(key(Key::Backspace, KeyModifiers::NONE));
     assert_eq!(dired_cwd(&app), second);
 
-    app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE));
+    app.handle_key(key(Key::Backspace, KeyModifiers::NONE));
     assert_eq!(dired_cwd(&app), first);
 
     let _ = fs::remove_dir_all(tmp);
@@ -1392,10 +1392,10 @@ fn stepping_back_does_not_record_a_new_crumb() {
     let mut app = App::new_with_initial_path(Some(first.clone())).expect("app");
     app.open_dired(second.clone(), true).expect("open second");
 
-    app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE));
+    app.handle_key(key(Key::Backspace, KeyModifiers::NONE));
     assert_eq!(dired_cwd(&app), first);
     // A second press must keep walking back, not bounce to `second` again.
-    app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE));
+    app.handle_key(key(Key::Backspace, KeyModifiers::NONE));
 
     assert_eq!(dired_cwd(&app), first);
     assert_eq!(app.status, "No earlier dired directory");
@@ -1410,7 +1410,7 @@ fn backspace_without_history_reports_and_stays_put() {
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
 
-    app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE));
+    app.handle_key(key(Key::Backspace, KeyModifiers::NONE));
 
     assert_eq!(dired_cwd(&app), dir);
     assert_eq!(app.status, "No earlier dired directory");
@@ -1425,10 +1425,10 @@ fn parent_navigation_is_part_of_the_trail() {
     fs::create_dir_all(&child).expect("mkdir child");
 
     let mut app = App::new_with_initial_path(Some(child.clone())).expect("app");
-    app.handle_key(key(KeyCode::Left, KeyModifiers::NONE));
+    app.handle_key(key(Key::Left, KeyModifiers::NONE));
     assert_eq!(dired_cwd(&app), root);
 
-    app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE));
+    app.handle_key(key(Key::Backspace, KeyModifiers::NONE));
 
     assert_eq!(dired_cwd(&app), child);
     let _ = fs::remove_dir_all(tmp);
@@ -1449,7 +1449,7 @@ fn backspace_skips_directories_that_no_longer_exist() {
     app.open_dired(last.clone(), true).expect("open last");
     fs::remove_dir_all(&removed).expect("remove");
 
-    app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE));
+    app.handle_key(key(Key::Backspace, KeyModifiers::NONE));
 
     assert_eq!(dired_cwd(&app), first);
     let _ = fs::remove_dir_all(tmp);
@@ -1464,7 +1464,7 @@ fn reopening_the_same_directory_adds_no_crumb() {
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
     app.open_dired(dir.clone(), true).expect("reopen");
 
-    app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE));
+    app.handle_key(key(Key::Backspace, KeyModifiers::NONE));
 
     assert_eq!(dired_cwd(&app), dir);
     assert_eq!(app.status, "No earlier dired directory");

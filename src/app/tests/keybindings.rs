@@ -4,7 +4,7 @@ use crate::editor::{KEYBINDINGS_BUFFER_NAME, KeybindingsRow};
 
 fn open_manual() -> App {
     let mut app = App::new().expect("app");
-    app.handle_key(key(KeyCode::F(1), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(1), KeyModifiers::NONE));
     app
 }
 
@@ -66,10 +66,10 @@ fn reopening_reuses_the_single_manual_buffer() {
     let first_id = app.editor.current().id;
     let buffer_count = app.editor.buffers.len();
 
-    app.handle_key(key(KeyCode::Char('q'), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::F(1), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('q'), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(1), KeyModifiers::NONE));
     // A second open while the manual is already showing must not stack buffers.
-    app.handle_key(key(KeyCode::F(1), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(1), KeyModifiers::NONE));
 
     assert!(app.editor.current().is_keybindings_mode());
     assert_eq!(app.editor.buffers.len(), buffer_count);
@@ -89,11 +89,11 @@ fn manual_is_read_only() {
     let mut app = open_manual();
     let before = app.editor.current().text.to_string();
 
-    app.handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Delete, KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('x'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Backspace, KeyModifiers::NONE));
+    app.handle_key(key(Key::Delete, KeyModifiers::NONE));
+    app.handle_key(key(Key::Tab, KeyModifiers::NONE));
 
     assert_eq!(app.editor.current().text.to_string(), before);
     assert!(!app.editor.current().dirty);
@@ -105,13 +105,13 @@ fn n_and_p_jump_between_sections() {
     let sections = section_lines(&app);
     assert!(sections.len() > 2);
 
-    app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('n'), KeyModifiers::NONE));
     assert_eq!(app.editor.current().line_col().0, sections[0]);
 
-    app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('n'), KeyModifiers::NONE));
     assert_eq!(app.editor.current().line_col().0, sections[1]);
 
-    app.handle_key(key(KeyCode::Char('p'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('p'), KeyModifiers::NONE));
     assert_eq!(app.editor.current().line_col().0, sections[0]);
 }
 
@@ -120,13 +120,13 @@ fn section_jump_wraps_at_both_ends() {
     let mut app = open_manual();
     let sections = section_lines(&app);
 
-    app.handle_key(key(KeyCode::Char('p'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('p'), KeyModifiers::NONE));
     assert_eq!(
         app.editor.current().line_col().0,
         *sections.last().expect("a section")
     );
 
-    app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('n'), KeyModifiers::NONE));
     assert_eq!(app.editor.current().line_col().0, sections[0]);
 }
 
@@ -134,11 +134,11 @@ fn section_jump_wraps_at_both_ends() {
 fn arrow_keys_move_through_the_manual() {
     let mut app = open_manual();
 
-    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_key(key(Key::Down, KeyModifiers::NONE));
+    app.handle_key(key(Key::Down, KeyModifiers::NONE));
     assert_eq!(app.editor.current().line_col().0, 2);
 
-    app.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+    app.handle_key(key(Key::Up, KeyModifiers::NONE));
     assert_eq!(app.editor.current().line_col().0, 1);
 }
 
@@ -146,9 +146,9 @@ fn arrow_keys_move_through_the_manual() {
 fn q_closes_the_manual_and_returns_to_the_previous_buffer() {
     let mut app = App::new().expect("app");
     let origin_id = app.editor.current().id;
-    app.handle_key(key(KeyCode::F(1), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(1), KeyModifiers::NONE));
 
-    app.handle_key(key(KeyCode::Char('q'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('q'), KeyModifiers::NONE));
 
     assert_eq!(app.editor.current().id, origin_id);
     assert!(
@@ -163,7 +163,7 @@ fn q_closes_the_manual_and_returns_to_the_previous_buffer() {
 fn question_mark_opens_the_mode_help_popup() {
     let mut app = open_manual();
 
-    app.handle_key(key(KeyCode::Char('?'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('?'), KeyModifiers::NONE));
 
     assert!(app.is_leader_popup_visible());
     assert_eq!(app.leader_popup_title(), "Keybindings Manual");
@@ -178,7 +178,7 @@ fn question_mark_opens_the_mode_help_popup() {
 fn universal_bindings_still_work_inside_the_manual() {
     let mut app = open_manual();
 
-    app.handle_key(key(KeyCode::F(4), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(4), KeyModifiers::NONE));
 
     assert!(matches!(
         app.focus,

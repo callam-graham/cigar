@@ -1,7 +1,7 @@
 use super::*;
 use crate::editor::DiredEntry;
 use crate::lsp::{CompletionEdit, CompletionItemData, DiagnosticItem, GotoLocation};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crate::keys::{Key, KeyModifiers, KeyPress};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -19,8 +19,8 @@ fn unique_tmp_dir() -> PathBuf {
     dir
 }
 
-fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
-    KeyEvent::new(code, modifiers)
+fn key(code: Key, modifiers: KeyModifiers) -> KeyPress {
+    KeyPress::new(code, modifiers)
 }
 
 fn dired_entry_path_at_cursor(app: &App) -> Option<PathBuf> {
@@ -42,7 +42,7 @@ fn move_cursor_to_dired_path(app: &mut App, target: &Path) {
 
 fn mark_dired_path(app: &mut App, target: &Path) {
     move_cursor_to_dired_path(app, target);
-    app.handle_key(key(KeyCode::Char(' '), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char(' '), KeyModifiers::NONE));
 }
 
 fn move_cursor_to_buffer_line_containing(app: &mut App, needle: &str) {
@@ -60,7 +60,7 @@ fn move_cursor_to_buffer_line_containing(app: &mut App, needle: &str) {
 fn expand_git_section(app: &mut App, title: &str) {
     let marker = format!("] {title} (");
     move_cursor_to_buffer_line_containing(app, &marker);
-    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+    app.handle_key(key(Key::Tab, KeyModifiers::NONE));
 }
 
 #[test]

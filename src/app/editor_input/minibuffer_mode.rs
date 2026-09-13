@@ -1,14 +1,14 @@
-use crossterm::event::{KeyCode, KeyEvent};
+use crate::keys::{Key, KeyPress};
 
 use super::{MinibufferAction, MinibufferMode};
 
 pub(super) fn classify(
-    key: KeyEvent,
+    key: KeyPress,
     mode: MinibufferMode,
     minibuffer_has_completions: bool,
 ) -> Option<MinibufferAction> {
     let action = match key.code {
-        KeyCode::Esc
+        Key::Esc
             if matches!(
                 mode,
                 MinibufferMode::ConfirmQuitSave | MinibufferMode::ConfirmQuitTerminal
@@ -16,7 +16,7 @@ pub(super) fn classify(
         {
             MinibufferAction::EscQuitCancel
         }
-        KeyCode::Esc
+        Key::Esc
             if matches!(
                 mode,
                 MinibufferMode::ConfirmKillBufferSave | MinibufferMode::ConfirmKillTerminal
@@ -24,24 +24,24 @@ pub(super) fn classify(
         {
             MinibufferAction::EscKillCancel
         }
-        KeyCode::Esc if matches!(mode, MinibufferMode::ConfirmForceCloseBuffers) => {
+        Key::Esc if matches!(mode, MinibufferMode::ConfirmForceCloseBuffers) => {
             MinibufferAction::EscForceCloseCancel
         }
-        KeyCode::Esc => MinibufferAction::Cancel,
-        KeyCode::Enter => MinibufferAction::Accept,
-        KeyCode::Backspace => MinibufferAction::Backspace,
-        KeyCode::Left => MinibufferAction::MoveLeft,
-        KeyCode::Right => MinibufferAction::MoveRight,
-        KeyCode::Up if minibuffer_has_completions => MinibufferAction::MoveUp,
-        KeyCode::Down if minibuffer_has_completions => MinibufferAction::MoveDown,
-        KeyCode::Tab if minibuffer_has_completions => MinibufferAction::TabComplete,
-        KeyCode::Char(' ') if matches!(mode, MinibufferMode::BufferClosePicker) => {
+        Key::Esc => MinibufferAction::Cancel,
+        Key::Enter => MinibufferAction::Accept,
+        Key::Backspace => MinibufferAction::Backspace,
+        Key::Left => MinibufferAction::MoveLeft,
+        Key::Right => MinibufferAction::MoveRight,
+        Key::Up if minibuffer_has_completions => MinibufferAction::MoveUp,
+        Key::Down if minibuffer_has_completions => MinibufferAction::MoveDown,
+        Key::Tab if minibuffer_has_completions => MinibufferAction::TabComplete,
+        Key::Char(' ') if matches!(mode, MinibufferMode::BufferClosePicker) => {
             MinibufferAction::ToggleBufferCloseTag
         }
-        KeyCode::Char('!') if matches!(mode, MinibufferMode::BufferClosePicker) => {
+        Key::Char('!') if matches!(mode, MinibufferMode::BufferClosePicker) => {
             MinibufferAction::RequestForceClose
         }
-        KeyCode::Char(ch) => MinibufferAction::Char(ch),
+        Key::Char(ch) => MinibufferAction::Char(ch),
         _ => return None,
     };
     Some(action)

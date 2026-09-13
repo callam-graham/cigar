@@ -7,6 +7,7 @@
 pub mod app;
 pub mod editor;
 pub mod frontend;
+pub mod keys;
 pub mod lsp;
 pub mod style;
 pub mod syntax;

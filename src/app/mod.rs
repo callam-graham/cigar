@@ -13,8 +13,8 @@ use crate::text_metrics::char_col_to_screen_col;
 use crate::theme::{THEMES, Theme, default_theme, find_theme};
 use anyhow::Result;
 use crossterm::event::{
-    self, Event, KeyEvent, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
+    self, Event, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -111,7 +111,7 @@ fn fair_terminal_allowances(pending: &[usize], total: usize, quantum: usize) -> 
 
 #[derive(Debug)]
 pub(crate) enum AppEvent {
-    Input(KeyEvent),
+    Input(crate::keys::KeyPress),
     Resize(u16, u16),
     TerminalWake,
     #[cfg_attr(test, allow(dead_code))]
@@ -975,7 +975,7 @@ pub struct App {
     active_pane: usize,
     macro_recording: bool,
     macro_replaying: bool,
-    recorded_macro: Vec<KeyEvent>,
+    recorded_macro: Vec<crate::keys::KeyPress>,
     preview_origin: Option<(usize, usize)>,
     theme_preview_origin: Option<&'static str>,
     find_preview_buffer_id: Option<usize>,
@@ -7261,10 +7261,101 @@ fn setup_terminal() -> Result<UiTerminalSession> {
     }
 }
 
+/// The one place a `crossterm` key event becomes the neutral [`crate::keys::KeyPress`]
+/// that the rest of the app (mode dispatch, macros) is built on.
+fn map_key_event(key: KeyEvent) -> crate::keys::KeyPress {
+    use crate::keys::{Key, KeyEventKind as NeutralKind, KeyModifiers as NeutralMods};
+
+    let code = match key.code {
+        crossterm::event::KeyCode::Char(ch) => Key::Char(ch),
+        crossterm::event::KeyCode::Enter => Key::Enter,
+        crossterm::event::KeyCode::Esc => Key::Esc,
+        crossterm::event::KeyCode::Backspace => Key::Backspace,
+        crossterm::event::KeyCode::Tab => Key::Tab,
+        crossterm::event::KeyCode::BackTab => Key::BackTab,
+        crossterm::event::KeyCode::Delete => Key::Delete,
+        crossterm::event::KeyCode::Insert => Key::Insert,
+        crossterm::event::KeyCode::Left => Key::Left,
+        crossterm::event::KeyCode::Right => Key::Right,
+        crossterm::event::KeyCode::Up => Key::Up,
+        crossterm::event::KeyCode::Down => Key::Down,
+        crossterm::event::KeyCode::Home => Key::Home,
+        crossterm::event::KeyCode::End => Key::End,
+        crossterm::event::KeyCode::PageUp => Key::PageUp,
+        crossterm::event::KeyCode::PageDown => Key::PageDown,
+        crossterm::event::KeyCode::F(n) => Key::F(n),
+        _ => Key::Other,
+    };
+    let modifiers = NeutralMods {
+        shift: key.modifiers.contains(KeyModifiers::SHIFT),
+        ctrl: key.modifiers.contains(KeyModifiers::CONTROL),
+        alt: key.modifiers.contains(KeyModifiers::ALT),
+        super_: key.modifiers.contains(KeyModifiers::SUPER),
+    };
+    let kind = match key.kind {
+        KeyEventKind::Press => NeutralKind::Press,
+        KeyEventKind::Repeat => NeutralKind::Repeat,
+        KeyEventKind::Release => NeutralKind::Release,
+    };
+    crate::keys::KeyPress {
+        code,
+        modifiers,
+        kind,
+    }
+}
+
+/// Reverse of [`map_key_event`]. Temporary: only `TerminalSession::send_key`
+/// still needs a `crossterm` key event, pending its own conversion to
+/// `KeyPress` (the terminal emulator's screen/PTY code has its own,
+/// larger migration away from `ratatui`/`crossterm` types).
+fn key_press_to_crossterm(key: crate::keys::KeyPress) -> KeyEvent {
+    use crate::keys::Key;
+
+    let code = match key.code {
+        Key::Char(ch) => crossterm::event::KeyCode::Char(ch),
+        Key::Enter => crossterm::event::KeyCode::Enter,
+        Key::Esc => crossterm::event::KeyCode::Esc,
+        Key::Backspace => crossterm::event::KeyCode::Backspace,
+        Key::Tab => crossterm::event::KeyCode::Tab,
+        Key::BackTab => crossterm::event::KeyCode::BackTab,
+        Key::Delete => crossterm::event::KeyCode::Delete,
+        Key::Insert => crossterm::event::KeyCode::Insert,
+        Key::Left => crossterm::event::KeyCode::Left,
+        Key::Right => crossterm::event::KeyCode::Right,
+        Key::Up => crossterm::event::KeyCode::Up,
+        Key::Down => crossterm::event::KeyCode::Down,
+        Key::Home => crossterm::event::KeyCode::Home,
+        Key::End => crossterm::event::KeyCode::End,
+        Key::PageUp => crossterm::event::KeyCode::PageUp,
+        Key::PageDown => crossterm::event::KeyCode::PageDown,
+        Key::F(n) => crossterm::event::KeyCode::F(n),
+        Key::Other => crossterm::event::KeyCode::Null,
+    };
+    let mut modifiers = KeyModifiers::NONE;
+    if key.modifiers.shift {
+        modifiers |= KeyModifiers::SHIFT;
+    }
+    if key.modifiers.ctrl {
+        modifiers |= KeyModifiers::CONTROL;
+    }
+    if key.modifiers.alt {
+        modifiers |= KeyModifiers::ALT;
+    }
+    if key.modifiers.super_ {
+        modifiers |= KeyModifiers::SUPER;
+    }
+    let kind = match key.kind {
+        crate::keys::KeyEventKind::Press => KeyEventKind::Press,
+        crate::keys::KeyEventKind::Repeat => KeyEventKind::Repeat,
+        crate::keys::KeyEventKind::Release => KeyEventKind::Release,
+    };
+    KeyEvent::new_with_kind(code, modifiers, kind)
+}
+
 fn map_terminal_event(event: Event) -> Option<AppEvent> {
     match event {
         Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
-            Some(AppEvent::Input(key))
+            Some(AppEvent::Input(map_key_event(key)))
         }
         Event::Resize(width, height) if width > 0 && height > 0 => {
             Some(AppEvent::Resize(width, height))

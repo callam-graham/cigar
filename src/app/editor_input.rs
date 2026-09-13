@@ -1,5 +1,5 @@
 use super::*;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crate::keys::{Key, KeyModifiers, KeyPress};
 
 mod agenda_mode;
 mod dired_mode;
@@ -153,7 +153,7 @@ enum MinibufferAction {
 }
 
 impl App {
-    pub(super) fn handle_key(&mut self, key: KeyEvent) {
+    pub(super) fn handle_key(&mut self, key: KeyPress) {
         if self.handle_macro_control_key(key) {
             return;
         }
@@ -167,7 +167,7 @@ impl App {
         }
     }
 
-    fn handle_editor_key(&mut self, key: KeyEvent) {
+    fn handle_editor_key(&mut self, key: KeyPress) {
         if self.handle_completion_popup_key(key) {
             return;
         }
@@ -183,7 +183,7 @@ impl App {
         }
         if matches!(self.pending_input, PendingInput::LeaderHelp) {
             self.pending_input = PendingInput::None;
-            if key.code == KeyCode::Esc {
+            if key.code == Key::Esc {
                 self.status = "Leader help closed".to_string();
                 return;
             }
@@ -205,7 +205,7 @@ impl App {
         }
         if matches!(self.pending_input, PendingInput::ShowKeybinds) {
             self.pending_input = PendingInput::None;
-            if key.code == KeyCode::Esc {
+            if key.code == Key::Esc {
                 self.status = "Keybindings closed".to_string();
                 return;
             }
@@ -216,7 +216,7 @@ impl App {
             return;
         }
 
-        if key.code == KeyCode::Char('c')
+        if key.code == Key::Char('c')
             && key.modifiers.contains(KeyModifiers::CONTROL)
             && key.modifiers.contains(KeyModifiers::ALT)
         {
@@ -227,7 +227,7 @@ impl App {
             return;
         }
 
-        if key.code == KeyCode::Esc {
+        if key.code == Key::Esc {
             if self.hover_overlay.take().is_some() {
                 self.status = "Hover closed".to_string();
                 return;
@@ -273,24 +273,24 @@ impl App {
         }
     }
 
-    fn handle_completion_popup_key(&mut self, key: KeyEvent) -> bool {
+    fn handle_completion_popup_key(&mut self, key: KeyPress) -> bool {
         if !self.completion_popup_is_visible() {
             return false;
         }
         match key.code {
-            KeyCode::Esc => {
+            Key::Esc => {
                 self.close_completion_popup();
                 true
             }
-            KeyCode::Up => {
+            Key::Up => {
                 self.completion_popup_select_prev();
                 true
             }
-            KeyCode::Down => {
+            Key::Down => {
                 self.completion_popup_select_next();
                 true
             }
-            KeyCode::Tab | KeyCode::Enter => {
+            Key::Tab | Key::Enter => {
                 self.accept_completion_popup();
                 true
             }
@@ -298,26 +298,26 @@ impl App {
         }
     }
 
-    fn classify_universal_editor_action(&self, key: KeyEvent) -> Option<EditorAction> {
+    fn classify_universal_editor_action(&self, key: KeyPress) -> Option<EditorAction> {
         universal_mode::classify(key)
     }
 
-    fn classify_editor_action(&self, key: KeyEvent, selecting: bool) -> Option<EditorAction> {
+    fn classify_editor_action(&self, key: KeyPress, selecting: bool) -> Option<EditorAction> {
         let has_selection = self.editor.current().primary_selection_range().is_some();
         text_mode::classify(key, selecting, self.viewport_rows, has_selection)
     }
 
-    fn classify_dired_action(&self, key: KeyEvent) -> Option<EditorAction> {
+    fn classify_dired_action(&self, key: KeyPress) -> Option<EditorAction> {
         dired_mode::classify(key, self.viewport_rows)
     }
 
-    fn classify_agenda_action(&self, key: KeyEvent, viewport_rows: usize) -> Option<EditorAction> {
+    fn classify_agenda_action(&self, key: KeyPress, viewport_rows: usize) -> Option<EditorAction> {
         agenda_mode::classify(key, viewport_rows)
     }
 
     fn classify_git_status_action(
         &self,
-        key: KeyEvent,
+        key: KeyPress,
         viewport_rows: usize,
     ) -> Option<EditorAction> {
         git_status_mode::classify(key, viewport_rows)
@@ -325,7 +325,7 @@ impl App {
 
     fn classify_git_diff_action(
         &self,
-        key: KeyEvent,
+        key: KeyPress,
         viewport_rows: usize,
     ) -> Option<EditorAction> {
         git_diff_mode::classify(key, viewport_rows)
@@ -333,39 +333,38 @@ impl App {
 
     fn classify_git_blame_action(
         &self,
-        key: KeyEvent,
+        key: KeyPress,
         viewport_rows: usize,
     ) -> Option<EditorAction> {
-        use crossterm::event::{KeyCode, KeyModifiers};
         match (key.code, key.modifiers) {
-            (KeyCode::Up, _) => Some(EditorAction::MoveVertical {
+            (Key::Up, _) => Some(EditorAction::MoveVertical {
                 direction: -1,
                 selecting: false,
             }),
-            (KeyCode::Down, _) => Some(EditorAction::MoveVertical {
+            (Key::Down, _) => Some(EditorAction::MoveVertical {
                 direction: 1,
                 selecting: false,
             }),
-            (KeyCode::PageUp, _) => Some(EditorAction::MoveVertical {
+            (Key::PageUp, _) => Some(EditorAction::MoveVertical {
                 direction: -((viewport_rows / 2).max(1) as isize),
                 selecting: false,
             }),
-            (KeyCode::PageDown, _) => Some(EditorAction::MoveVertical {
+            (Key::PageDown, _) => Some(EditorAction::MoveVertical {
                 direction: (viewport_rows / 2).max(1) as isize,
                 selecting: false,
             }),
-            (KeyCode::Char('n'), KeyModifiers::NONE) => Some(EditorAction::GitBlameNextCommit),
-            (KeyCode::Char('p'), KeyModifiers::NONE) => Some(EditorAction::GitBlamePrevCommit),
-            (KeyCode::Enter, KeyModifiers::NONE) => Some(EditorAction::GitBlameVisitCommit),
-            (KeyCode::Char('q'), KeyModifiers::NONE) => Some(EditorAction::GitBlameQuit),
-            (KeyCode::Char('?'), _) => Some(EditorAction::OpenModeHelp),
+            (Key::Char('n'), KeyModifiers::NONE) => Some(EditorAction::GitBlameNextCommit),
+            (Key::Char('p'), KeyModifiers::NONE) => Some(EditorAction::GitBlamePrevCommit),
+            (Key::Enter, KeyModifiers::NONE) => Some(EditorAction::GitBlameVisitCommit),
+            (Key::Char('q'), KeyModifiers::NONE) => Some(EditorAction::GitBlameQuit),
+            (Key::Char('?'), _) => Some(EditorAction::OpenModeHelp),
             _ => None,
         }
     }
 
     fn classify_keybindings_action(
         &self,
-        key: KeyEvent,
+        key: KeyPress,
         viewport_rows: usize,
     ) -> Option<EditorAction> {
         keybindings_mode::classify(key, viewport_rows)
@@ -635,7 +634,7 @@ impl App {
         }
     }
 
-    fn handle_terminal_key(&mut self, key: KeyEvent) {
+    fn handle_terminal_key(&mut self, key: KeyPress) {
         if let Some(action) = terminal_mode::classify_universal(key) {
             self.execute_editor_action(action);
             return;
@@ -652,7 +651,7 @@ impl App {
             self.status = "Terminal session is not available".to_string();
             return;
         };
-        match session.send_key(key) {
+        match session.send_key(key_press_to_crossterm(key)) {
             Ok(()) => self.status.clear(),
             Err(err) => self.status = format!("Terminal input failed: {err}"),
         }
@@ -660,33 +659,33 @@ impl App {
 
     /// Scrollback navigation consumes keys instead of forwarding them to the
     /// PTY, so paging through output cannot disturb the running program.
-    fn handle_terminal_scrollback_key(&mut self, key: KeyEvent) {
+    fn handle_terminal_scrollback_key(&mut self, key: KeyPress) {
         let page = self.viewport_rows.max(1) as isize;
         match (key.code, key.modifiers) {
-            (KeyCode::Esc, _) => self.exit_terminal_scrollback(),
-            (KeyCode::Char(ch), m)
+            (Key::Esc, _) => self.exit_terminal_scrollback(),
+            (Key::Char(ch), m)
                 if ch.eq_ignore_ascii_case(&'q') && !m.contains(KeyModifiers::CONTROL) =>
             {
                 self.exit_terminal_scrollback()
             }
-            (KeyCode::Up, _) => self.move_terminal_scrollback(-1),
-            (KeyCode::Down, _) => self.move_terminal_scrollback(1),
-            (KeyCode::PageUp, _) => self.move_terminal_scrollback(-page),
-            (KeyCode::PageDown, _) => self.move_terminal_scrollback(page),
-            (KeyCode::Home, _) => self.goto_terminal_scrollback_edge(false),
-            (KeyCode::End, _) => self.goto_terminal_scrollback_edge(true),
-            (KeyCode::Char(ch), m)
+            (Key::Up, _) => self.move_terminal_scrollback(-1),
+            (Key::Down, _) => self.move_terminal_scrollback(1),
+            (Key::PageUp, _) => self.move_terminal_scrollback(-page),
+            (Key::PageDown, _) => self.move_terminal_scrollback(page),
+            (Key::Home, _) => self.goto_terminal_scrollback_edge(false),
+            (Key::End, _) => self.goto_terminal_scrollback_edge(true),
+            (Key::Char(ch), m)
                 if ch.eq_ignore_ascii_case(&'v') && !m.contains(KeyModifiers::CONTROL) =>
             {
                 self.toggle_terminal_scrollback_selection()
             }
             // Ctrl+Shift+C keeps its live-terminal meaning inside scrollback.
-            (KeyCode::Char(ch), m)
+            (Key::Char(ch), m)
                 if ch.eq_ignore_ascii_case(&'c') && m.contains(KeyModifiers::SHIFT) =>
             {
                 self.copy_terminal_selection()
             }
-            (KeyCode::Char(ch), m)
+            (Key::Char(ch), m)
                 if ch.eq_ignore_ascii_case(&'c') && !m.contains(KeyModifiers::CONTROL) =>
             {
                 self.copy_terminal_selection()
@@ -711,101 +710,101 @@ impl App {
         }
     }
 
-    fn handle_leader_key(&mut self, key: KeyEvent) {
+    fn handle_leader_key(&mut self, key: KeyPress) {
         match (key.code, key.modifiers) {
-            (KeyCode::Char('c'), m)
+            (Key::Char('c'), m)
                 if m.contains(KeyModifiers::CONTROL) && m.contains(KeyModifiers::ALT) =>
             {
                 self.clear_selection();
                 self.open_buffer_picker();
             }
-            (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'c') => {
+            (Key::Char(ch), _) if ch.eq_ignore_ascii_case(&'c') => {
                 self.clear_selection();
                 self.open_find_file_picker();
             }
-            (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'k') => {
+            (Key::Char(ch), _) if ch.eq_ignore_ascii_case(&'k') => {
                 self.capture_agenda_command();
             }
-            (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'a') => {
+            (Key::Char(ch), _) if ch.eq_ignore_ascii_case(&'a') => {
                 self.clear_selection();
                 self.open_agenda_command();
             }
-            (KeyCode::Char(ch), m)
+            (Key::Char(ch), m)
                 if m.contains(KeyModifiers::SHIFT) && ch.eq_ignore_ascii_case(&'n') =>
             {
                 self.toggle_line_number_mode();
             }
-            (KeyCode::Char('n'), m)
+            (Key::Char('n'), m)
                 if m.contains(KeyModifiers::CONTROL) && m.contains(KeyModifiers::ALT) =>
             {
                 self.clear_selection();
                 self.execute_editor_action(EditorAction::OpenFileAtPoint);
             }
-            (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'n') => {
+            (Key::Char(ch), _) if ch.eq_ignore_ascii_case(&'n') => {
                 self.new_note_command();
             }
-            (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'r') => {
+            (Key::Char(ch), _) if ch.eq_ignore_ascii_case(&'r') => {
                 self.clear_selection();
                 self.open_ripgrep_picker();
             }
-            (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'q') => {
+            (Key::Char(ch), _) if ch.eq_ignore_ascii_case(&'q') => {
                 self.request_quit();
             }
-            (KeyCode::Char('v'), m) if m.contains(KeyModifiers::CONTROL) => {
+            (Key::Char('v'), m) if m.contains(KeyModifiers::CONTROL) => {
                 self.open_query_replace_search_prompt();
             }
-            (KeyCode::Char(ch), m)
+            (Key::Char(ch), m)
                 if m.contains(KeyModifiers::SHIFT) && ch.eq_ignore_ascii_case(&'s') =>
             {
                 self.apply_line_multi_cursor();
             }
-            (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'s') => {
+            (Key::Char(ch), _) if ch.eq_ignore_ascii_case(&'s') => {
                 self.open_regex_multi_cursor_prompt();
             }
-            (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'l') => {
+            (Key::Char(ch), _) if ch.eq_ignore_ascii_case(&'l') => {
                 self.clear_selection();
                 self.open_goto_line_number_prompt();
             }
-            (KeyCode::Char('x'), _) => {
+            (Key::Char('x'), _) => {
                 self.pending_input = PendingInput::LeaderExpand;
                 self.status = "Leader x".to_string();
             }
-            (KeyCode::Char('%'), _) => {
+            (Key::Char('%'), _) => {
                 self.execute_editor_action(EditorAction::SelectAll);
             }
-            (KeyCode::Home, _) => {
+            (Key::Home, _) => {
                 self.clear_selection();
                 self.editor.current_mut().move_line_text_start(false);
                 self.ensure_cursor_visible();
                 self.status = "Moved to first non-whitespace column".to_string();
             }
-            (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'h') => {
+            (Key::Char(ch), _) if ch.eq_ignore_ascii_case(&'h') => {
                 self.open_split(SplitOrientation::Horizontal);
             }
-            (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'v') => {
+            (Key::Char(ch), _) if ch.eq_ignore_ascii_case(&'v') => {
                 self.open_split(SplitOrientation::Vertical);
             }
-            (KeyCode::Left, _) | (KeyCode::Right, _) => {
+            (Key::Left, _) | (Key::Right, _) => {
                 self.move_focus_between_vertical_split();
             }
-            (KeyCode::Up, _) | (KeyCode::Down, _) => {
+            (Key::Up, _) | (Key::Down, _) => {
                 self.move_focus_between_horizontal_split();
             }
-            (KeyCode::Char('z'), m) if m.contains(KeyModifiers::CONTROL) => {
+            (Key::Char('z'), m) if m.contains(KeyModifiers::CONTROL) => {
                 self.clear_selection();
                 self.lsp_goto_definition();
             }
-            (KeyCode::Char('?'), _) => {
+            (Key::Char('?'), _) => {
                 self.pending_input = PendingInput::LeaderHelp;
                 self.status = "Leader help".to_string();
             }
-            (KeyCode::PageUp, _) => {
+            (Key::PageUp, _) => {
                 self.clear_selection();
                 self.editor.current_mut().set_cursor_line_col(0, 0);
                 self.center_cursor_in_view();
                 self.status = "Moved to top of file".to_string();
             }
-            (KeyCode::PageDown, _) => {
+            (Key::PageDown, _) => {
                 self.clear_selection();
                 let last = self.editor.current().line_count().saturating_sub(1);
                 self.editor
@@ -814,7 +813,7 @@ impl App {
                 self.center_cursor_in_view();
                 self.status = "Moved to end of file".to_string();
             }
-            (KeyCode::Esc, _) => {
+            (Key::Esc, _) => {
                 self.status = "Leader cancelled".to_string();
             }
             _ => {
@@ -823,18 +822,18 @@ impl App {
         }
     }
 
-    fn handle_leader_expand_key(&mut self, key: KeyEvent) {
+    fn handle_leader_expand_key(&mut self, key: KeyPress) {
         match (key.code, key.modifiers) {
-            (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'f') => {
+            (Key::Char(ch), _) if ch.eq_ignore_ascii_case(&'f') => {
                 self.expand_region_semantic(SemanticExpandTarget::Function);
             }
-            (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'a') => {
+            (Key::Char(ch), _) if ch.eq_ignore_ascii_case(&'a') => {
                 self.expand_region_semantic(SemanticExpandTarget::Argument);
             }
-            (KeyCode::Char(ch), _) if ch.eq_ignore_ascii_case(&'c') => {
+            (Key::Char(ch), _) if ch.eq_ignore_ascii_case(&'c') => {
                 self.expand_region_semantic(SemanticExpandTarget::Class);
             }
-            (KeyCode::Esc, _) => {
+            (Key::Esc, _) => {
                 self.status = "Leader x cancelled".to_string();
             }
             _ => {
@@ -843,68 +842,68 @@ impl App {
         }
     }
 
-    fn handle_git_commit_popup_key(&mut self, key: KeyEvent) {
+    fn handle_git_commit_popup_key(&mut self, key: KeyPress) {
         match key.code {
-            KeyCode::Char('c') => self.commit_from_git_status(),
-            KeyCode::Char('a') => self.amend_from_git_status(),
-            KeyCode::Char('z') => self.stash_from_git_status(),
-            KeyCode::Esc => self.status = "Git commit popup closed".to_string(),
+            Key::Char('c') => self.commit_from_git_status(),
+            Key::Char('a') => self.amend_from_git_status(),
+            Key::Char('z') => self.stash_from_git_status(),
+            Key::Esc => self.status = "Git commit popup closed".to_string(),
             _ => self.status = "Unknown git commit action".to_string(),
         }
     }
 
-    fn handle_git_branch_popup_key(&mut self, key: KeyEvent) {
+    fn handle_git_branch_popup_key(&mut self, key: KeyPress) {
         match key.code {
-            KeyCode::Char('b') => self.open_git_branch_checkout_picker(),
-            KeyCode::Char('n') => {
+            Key::Char('b') => self.open_git_branch_checkout_picker(),
+            Key::Char('n') => {
                 if let Some(repo_root) = self.current_git_status_repo_root() {
                     self.open_git_branch_prompt(repo_root);
                 } else {
                     self.status = "No active repository".to_string();
                 }
             }
-            KeyCode::Char('p') => self.checkout_previous_branch_from_git_status(),
-            KeyCode::Char('k') => self.delete_branch_from_git_status(),
-            KeyCode::Char('m') => self.merge_selected_branch_from_git_status(),
-            KeyCode::Esc => self.status = "Git branch popup closed".to_string(),
+            Key::Char('p') => self.checkout_previous_branch_from_git_status(),
+            Key::Char('k') => self.delete_branch_from_git_status(),
+            Key::Char('m') => self.merge_selected_branch_from_git_status(),
+            Key::Esc => self.status = "Git branch popup closed".to_string(),
             _ => self.status = "Unknown git branch action".to_string(),
         }
     }
 
-    fn handle_git_remote_popup_key(&mut self, key: KeyEvent) {
+    fn handle_git_remote_popup_key(&mut self, key: KeyPress) {
         match key.code {
-            KeyCode::Char('p') => self.push_current_branch_from_git_status(),
-            KeyCode::Char('l') => self.pull_current_branch_from_git_status(),
-            KeyCode::Esc => self.status = "Git remote popup closed".to_string(),
+            Key::Char('p') => self.push_current_branch_from_git_status(),
+            Key::Char('l') => self.pull_current_branch_from_git_status(),
+            Key::Esc => self.status = "Git remote popup closed".to_string(),
             _ => self.status = "Unknown git remote action".to_string(),
         }
     }
 
-    fn handle_minibuffer_key(&mut self, key: KeyEvent, mode: MinibufferMode) {
+    fn handle_minibuffer_key(&mut self, key: KeyPress, mode: MinibufferMode) {
         if let Some(action) = self.classify_minibuffer_action(key, mode) {
             self.execute_minibuffer_action(action, mode);
         }
     }
 
-    fn handle_calendar_key(&mut self, key: KeyEvent, mode: MinibufferMode) {
+    fn handle_calendar_key(&mut self, key: KeyPress, mode: MinibufferMode) {
         match key.code {
-            KeyCode::Esc => self.cancel_calendar(),
-            KeyCode::Enter => self.accept_calendar(mode),
-            KeyCode::Left => self.move_calendar_selection(-1),
-            KeyCode::Right => self.move_calendar_selection(1),
-            KeyCode::Up => self.move_calendar_selection(-7),
-            KeyCode::Down => self.move_calendar_selection(7),
-            KeyCode::PageUp => self.move_calendar_by_month(-1),
-            KeyCode::PageDown => self.move_calendar_by_month(1),
-            KeyCode::Home => self.reset_calendar_to_today(),
-            KeyCode::Backspace | KeyCode::Delete => self.clear_calendar_selection(mode),
+            Key::Esc => self.cancel_calendar(),
+            Key::Enter => self.accept_calendar(mode),
+            Key::Left => self.move_calendar_selection(-1),
+            Key::Right => self.move_calendar_selection(1),
+            Key::Up => self.move_calendar_selection(-7),
+            Key::Down => self.move_calendar_selection(7),
+            Key::PageUp => self.move_calendar_by_month(-1),
+            Key::PageDown => self.move_calendar_by_month(1),
+            Key::Home => self.reset_calendar_to_today(),
+            Key::Backspace | Key::Delete => self.clear_calendar_selection(mode),
             _ => {}
         }
     }
 
     fn classify_minibuffer_action(
         &self,
-        key: KeyEvent,
+        key: KeyPress,
         mode: MinibufferMode,
     ) -> Option<MinibufferAction> {
         minibuffer_mode::classify(key, mode, self.minibuffer_has_completions())
@@ -1034,8 +1033,8 @@ impl App {
         self.ensure_cursor_visible();
     }
 
-    fn handle_macro_control_key(&mut self, key: KeyEvent) -> bool {
-        if key.code == KeyCode::Char('v')
+    fn handle_macro_control_key(&mut self, key: KeyPress) -> bool {
+        if key.code == Key::Char('v')
             && key.modifiers.contains(KeyModifiers::CONTROL)
             && key.modifiers.contains(KeyModifiers::ALT)
         {
@@ -1049,7 +1048,7 @@ impl App {
             }
             return true;
         }
-        if key.code == KeyCode::Char('g')
+        if key.code == Key::Char('g')
             && key.modifiers.contains(KeyModifiers::CONTROL)
             && key.modifiers.contains(KeyModifiers::ALT)
         {
@@ -1063,7 +1062,7 @@ impl App {
             let events = self.recorded_macro.clone();
             self.macro_replaying = true;
             for event in events {
-                if (event.code == KeyCode::Char('v') || event.code == KeyCode::Char('g'))
+                if (event.code == Key::Char('v') || event.code == Key::Char('g'))
                     && event.modifiers.contains(KeyModifiers::CONTROL)
                     && event.modifiers.contains(KeyModifiers::ALT)
                 {

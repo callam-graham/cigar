@@ -63,17 +63,17 @@ fn leader_a_can_create_and_open_agenda_buffer() {
 
     let mut app = App::new().expect("app");
     app.handle_key(key(
-        KeyCode::Char('c'),
+        Key::Char('c'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
-    app.handle_key(key(KeyCode::Char('a'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('a'), KeyModifiers::NONE));
 
     assert_eq!(
         app.focus,
         Focus::Minibuffer(MinibufferMode::ConfirmCreateAgenda)
     );
 
-    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('y'), KeyModifiers::NONE));
 
     let agenda_path = agenda_path_for(&home);
     assert!(agenda_path.exists());
@@ -110,17 +110,17 @@ fn agenda_capture_writes_markdown_task_with_selection_link() {
     );
 
     app.minibuffer.input = "Buy milk".to_string();
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
     assert_eq!(
         app.focus,
         Focus::Calendar(MinibufferMode::AgendaCaptureDueDate)
     );
-    app.handle_key(key(KeyCode::Right, KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Right, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
     app.minibuffer.input = "Home".to_string();
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
     app.minibuffer.input = "high".to_string();
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
 
     let agenda = fs::read_to_string(&agenda_path).expect("read agenda");
     assert!(agenda.contains("- [ ] Buy milk"));
@@ -149,12 +149,12 @@ fn agenda_capture_category_can_be_left_blank() {
     app.capture_agenda_command();
 
     app.minibuffer.input = "Review draft".to_string();
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
     app.minibuffer.input.clear();
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
     app.minibuffer.input = "neutral".to_string();
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
 
     let agenda = fs::read_to_string(&agenda_path).expect("read agenda");
     assert!(agenda.contains("category:-"));
@@ -173,10 +173,10 @@ fn leader_k_starts_agenda_capture() {
 
     let mut app = App::new().expect("app");
     app.handle_key(key(
-        KeyCode::Char('c'),
+        Key::Char('c'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
-    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('k'), KeyModifiers::NONE));
 
     assert_eq!(
         app.focus,
@@ -195,17 +195,17 @@ fn leader_n_creates_timestamped_note_in_notes_directory() {
 
     let mut app = App::new().expect("app");
     app.handle_key(key(
-        KeyCode::Char('c'),
+        Key::Char('c'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
-    app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('n'), KeyModifiers::NONE));
 
     assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::NewNoteTitle));
 
     for ch in "Meeting Notes".chars() {
-        app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+        app.handle_key(key(Key::Char(ch), KeyModifiers::NONE));
     }
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
 
     assert_eq!(
         app.focus,
@@ -213,7 +213,7 @@ fn leader_n_creates_timestamped_note_in_notes_directory() {
     );
     assert!(app.minibuffer.prompt.contains("meeting-notes.md"));
 
-    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('y'), KeyModifiers::NONE));
 
     let current_path = app
         .editor
@@ -252,7 +252,7 @@ fn agenda_question_opens_mode_help_popup() {
 
     let mut app = App::new().expect("app");
     app.open_agenda_command();
-    app.handle_key(key(KeyCode::Char('?'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('?'), KeyModifiers::NONE));
 
     assert!(app.is_leader_popup_visible());
     assert!(
@@ -322,14 +322,14 @@ fn agenda_mode_filters_done_tasks_and_toggle_hides_completed_item() {
             .contains("Archive receipt")
     );
 
-    app.handle_key(key(KeyCode::Char('t'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('t'), KeyModifiers::NONE));
 
     assert!(app.editor.current().text.to_string().contains("[x]"));
     assert!(app.editor.current().text.to_string().contains("Pay bill"));
     let agenda = fs::read_to_string(&agenda_path).expect("read agenda");
     assert!(agenda.contains("- [x] Pay bill"));
 
-    app.handle_key(key(KeyCode::Char('g'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('g'), KeyModifiers::NONE));
     assert_eq!(app.editor.current().text.to_string(), "(no pending tasks)");
 
     let _ = fs::remove_dir_all(home);
@@ -355,7 +355,7 @@ fn agenda_enter_opens_source_line_and_l_follows_link() {
 
     let mut app = App::new().expect("app");
     app.open_agenda_command();
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
 
     assert_eq!(
         app.editor.current().path.as_deref(),
@@ -364,7 +364,7 @@ fn agenda_enter_opens_source_line_and_l_follows_link() {
     assert_eq!(app.editor.current().line_col().0, 0);
 
     app.open_agenda_command();
-    app.handle_key(key(KeyCode::Char('l'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('l'), KeyModifiers::NONE));
 
     assert_eq!(app.editor.current().path.as_deref(), Some(linked.as_path()));
     assert_eq!(app.editor.current().line_col().0, 1);
@@ -388,21 +388,21 @@ fn agenda_edit_prompts_update_underlying_markdown() {
     let mut app = App::new().expect("app");
     app.open_agenda_command();
 
-    app.handle_key(key(KeyCode::Char('e'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('e'), KeyModifiers::NONE));
     app.minibuffer.input = "Review final draft".to_string();
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
 
-    app.handle_key(key(KeyCode::Char('d'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('d'), KeyModifiers::NONE));
     assert_eq!(
         app.focus,
         Focus::Calendar(MinibufferMode::AgendaEditDueDate)
     );
-    app.handle_key(key(KeyCode::Right, KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Right, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
 
-    app.handle_key(key(KeyCode::Char('c'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('c'), KeyModifiers::NONE));
     app.minibuffer.input = "Work".to_string();
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
 
     let agenda = fs::read_to_string(agenda_file_path().expect("agenda path")).expect("read agenda");
     assert!(agenda.contains("Review final draft"));
@@ -435,7 +435,7 @@ fn agenda_mutations_preserve_open_dirty_agenda_buffer() {
     assert!(app.editor.current().dirty);
 
     app.open_agenda_command();
-    app.handle_key(key(KeyCode::Char('t'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('t'), KeyModifiers::NONE));
 
     let agenda = fs::read_to_string(&agenda_path).expect("read agenda");
     assert!(agenda.contains("- [x] Review draft"));
@@ -509,7 +509,7 @@ fn cancelling_agenda_capture_calendar_clears_pending_state() {
     let mut app = App::new().expect("app");
     app.capture_agenda_command();
     app.minibuffer.input = "Buy milk".to_string();
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
 
     assert_eq!(
         app.focus,
@@ -521,7 +521,7 @@ fn cancelling_agenda_capture_calendar_clears_pending_state() {
         Some(PendingAgendaState::Capture(_))
     ));
 
-    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    app.handle_key(key(Key::Esc, KeyModifiers::NONE));
 
     assert_eq!(app.focus, Focus::Editor);
     assert!(app.calendar_popup.is_none());
@@ -547,7 +547,7 @@ fn cancelling_agenda_edit_calendar_clears_pending_state() {
 
     let mut app = App::new().expect("app");
     app.open_agenda_command();
-    app.handle_key(key(KeyCode::Char('d'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('d'), KeyModifiers::NONE));
 
     assert_eq!(
         app.focus,
@@ -559,7 +559,7 @@ fn cancelling_agenda_edit_calendar_clears_pending_state() {
         Some(PendingAgendaState::Edit(_))
     ));
 
-    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    app.handle_key(key(Key::Esc, KeyModifiers::NONE));
 
     assert_eq!(app.focus, Focus::Editor);
     assert!(app.calendar_popup.is_none());
@@ -623,7 +623,7 @@ fn agenda_following_broken_link_keeps_current_buffer() {
     let mut app = App::new().expect("app");
     app.open_agenda_command();
     let current_id = app.editor.current().id;
-    app.handle_key(key(KeyCode::Char('l'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('l'), KeyModifiers::NONE));
 
     assert_eq!(app.editor.current().id, current_id);
     assert!(matches!(
@@ -652,11 +652,11 @@ fn agenda_header_row_rejects_edit_actions() {
     app.open_agenda_command();
     app.editor.current_mut().set_cursor_line_col(0, 0);
 
-    app.handle_key(key(KeyCode::Char('d'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('d'), KeyModifiers::NONE));
     assert_eq!(app.status, "No agenda task selected");
     assert_eq!(app.focus, Focus::Editor);
 
-    app.handle_key(key(KeyCode::Char('c'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('c'), KeyModifiers::NONE));
     assert_eq!(app.status, "No agenda task selected");
     assert_eq!(app.focus, Focus::Editor);
 

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use anyhow::Result;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crate::keys::{Key, KeyModifiers, KeyPress};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -363,41 +363,41 @@ fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
-pub fn goto_destination_from_key(key: KeyEvent) -> Option<Option<PathBuf>> {
+pub fn goto_destination_from_key(key: KeyPress) -> Option<Option<PathBuf>> {
     let home = home_dir();
     match (key.code, key.modifiers) {
         #[cfg(windows)]
-        (KeyCode::Char('h'), _) => Some(home),
+        (Key::Char('h'), _) => Some(home),
         #[cfg(not(windows))]
-        (KeyCode::Char('.'), _) => Some(home.map(|p| p.join(".dotfiles"))),
+        (Key::Char('.'), _) => Some(home.map(|p| p.join(".dotfiles"))),
         #[cfg(not(windows))]
-        (KeyCode::Char('p'), _) => Some(home.map(|p| p.join("Projects"))),
+        (Key::Char('p'), _) => Some(home.map(|p| p.join("Projects"))),
         #[cfg(not(windows))]
-        (KeyCode::Char('d'), _) => Some(home.map(|p| p.join("Documents"))),
+        (Key::Char('d'), _) => Some(home.map(|p| p.join("Documents"))),
         #[cfg(not(windows))]
-        (KeyCode::Char('o'), _) => Some(home.map(|p| p.join("Documents/Obsidian"))),
+        (Key::Char('o'), _) => Some(home.map(|p| p.join("Documents/Obsidian"))),
         #[cfg(not(windows))]
-        (KeyCode::Char('h'), _) => Some(home),
+        (Key::Char('h'), _) => Some(home),
         #[cfg(not(windows))]
-        (KeyCode::Char('s'), _) => Some(Some(PathBuf::from("/mnt/ssd1"))),
+        (Key::Char('s'), _) => Some(Some(PathBuf::from("/mnt/ssd1"))),
         #[cfg(not(windows))]
-        (KeyCode::Char('n'), _) => Some(home.map(|p| p.join("Documents").join("Notes"))),
+        (Key::Char('n'), _) => Some(home.map(|p| p.join("Documents").join("Notes"))),
         #[cfg(not(windows))]
-        (KeyCode::Char(ch), m)
+        (Key::Char(ch), m)
             if m.contains(KeyModifiers::SHIFT) && ch.eq_ignore_ascii_case(&'n') =>
         {
             Some(Some(PathBuf::from("/mnt/data1")))
         }
         #[cfg(not(windows))]
-        (KeyCode::Char(ch), m)
+        (Key::Char(ch), m)
             if m.contains(KeyModifiers::SHIFT) && ch.eq_ignore_ascii_case(&'d') =>
         {
             Some(home.map(|p| p.join("Downloads")))
         }
         #[cfg(not(windows))]
-        (KeyCode::Char('c'), _) => Some(home.map(|p| p.join("Projects/cigar"))),
+        (Key::Char('c'), _) => Some(home.map(|p| p.join("Projects/cigar"))),
         #[cfg(not(windows))]
-        (KeyCode::Char('t'), _) => Some(home.map(|p| p.join("Projects/project"))),
+        (Key::Char('t'), _) => Some(home.map(|p| p.join("Projects/project"))),
         _ => None,
     }
 }
@@ -1143,8 +1143,8 @@ impl App {
             .and(self.dired_filter_query.as_deref())
     }
 
-    pub(super) fn dired_goto_from_leader_key(&mut self, key: KeyEvent) {
-        if key.code == KeyCode::Esc {
+    pub(super) fn dired_goto_from_leader_key(&mut self, key: KeyPress) {
+        if key.code == Key::Esc {
             self.status_warn("Dired goto cancelled");
             return;
         }
@@ -1556,7 +1556,6 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::KeyEvent;
 
     #[test]
     fn row_builder_and_renderer_include_details() {
@@ -1580,9 +1579,9 @@ mod tests {
     #[test]
     fn goto_destination_mapping_resolves_known_keys() {
         #[cfg(windows)]
-        let event = KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE);
+        let event = KeyPress::new(Key::Char('h'), KeyModifiers::NONE);
         #[cfg(not(windows))]
-        let event = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE);
+        let event = KeyPress::new(Key::Char('s'), KeyModifiers::NONE);
 
         let target = goto_destination_from_key(event)
             .expect("known key")
@@ -1599,11 +1598,11 @@ mod tests {
     fn goto_destination_mapping_uses_notes_and_shift_n_on_linux() {
         let home = std::env::var_os("HOME").map(PathBuf::from).expect("home");
         let notes =
-            goto_destination_from_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE))
+            goto_destination_from_key(KeyPress::new(Key::Char('n'), KeyModifiers::NONE))
                 .expect("notes key")
                 .expect("notes path");
         let nvme =
-            goto_destination_from_key(KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT))
+            goto_destination_from_key(KeyPress::new(Key::Char('N'), KeyModifiers::SHIFT))
                 .expect("nvme key")
                 .expect("nvme path");
 

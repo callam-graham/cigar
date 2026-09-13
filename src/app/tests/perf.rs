@@ -50,7 +50,7 @@ fn perf_scroll_large_file() {
     let moves = 200;
     let start = Instant::now();
     for _ in 0..moves {
-        app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(key(Key::Down, KeyModifiers::NONE));
         terminal
             .draw(|frame| crate::ui::draw(frame, &mut app))
             .expect("draw");
@@ -78,7 +78,7 @@ fn perf_typing_large_file() {
     let start = Instant::now();
     for _ in 0..typed {
         let t = Instant::now();
-        app.handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE));
+        app.handle_key(key(Key::Char('x'), KeyModifiers::NONE));
         key_time += t.elapsed();
         let t = Instant::now();
         terminal

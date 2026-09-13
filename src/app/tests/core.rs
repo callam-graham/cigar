@@ -117,8 +117,8 @@ fn completion_popup_accepts_selected_item() {
         selected: 0,
     });
 
-    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Down, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
 
     assert_eq!(app.editor.current().text.to_string(), "private\n");
     assert!(!app.completion_popup_is_visible());
@@ -151,7 +151,7 @@ fn dismissing_the_completion_popup_drops_the_in_flight_request() {
         explicit: false,
     });
 
-    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    app.handle_key(key(Key::Esc, KeyModifiers::NONE));
 
     assert!(!app.completion_popup_is_visible());
     assert!(
@@ -188,7 +188,7 @@ fn queued_events_are_applied_before_the_next_draw() {
 
     // Stand in for a backlog of auto-repeat key events arriving between frames.
     for _ in 0..3 {
-        assert!(app.apply_app_event(AppEvent::Input(key(KeyCode::Down, KeyModifiers::NONE))));
+        assert!(app.apply_app_event(AppEvent::Input(key(Key::Down, KeyModifiers::NONE))));
     }
 
     assert_eq!(
@@ -206,21 +206,29 @@ fn terminal_wake_alone_does_not_force_a_redraw() {
 
 #[test]
 fn terminal_events_map_resize_and_preserve_key_event_kinds() {
-    let press =
-        KeyEvent::new_with_kind(KeyCode::Char('a'), KeyModifiers::NONE, KeyEventKind::Press);
-    let repeat =
-        KeyEvent::new_with_kind(KeyCode::Char('a'), KeyModifiers::NONE, KeyEventKind::Repeat);
+    use crossterm::event::{KeyCode as CtKeyCode, KeyModifiers as CtKeyModifiers};
+
+    let press = KeyEvent::new_with_kind(
+        CtKeyCode::Char('a'),
+        CtKeyModifiers::NONE,
+        KeyEventKind::Press,
+    );
+    let repeat = KeyEvent::new_with_kind(
+        CtKeyCode::Char('a'),
+        CtKeyModifiers::NONE,
+        KeyEventKind::Repeat,
+    );
     let release = KeyEvent::new_with_kind(
-        KeyCode::Char('a'),
-        KeyModifiers::NONE,
+        CtKeyCode::Char('a'),
+        CtKeyModifiers::NONE,
         KeyEventKind::Release,
     );
 
     assert!(
-        matches!(map_terminal_event(Event::Key(press)), Some(AppEvent::Input(key)) if key.kind == KeyEventKind::Press)
+        matches!(map_terminal_event(Event::Key(press)), Some(AppEvent::Input(key)) if key.kind == crate::keys::KeyEventKind::Press)
     );
     assert!(
-        matches!(map_terminal_event(Event::Key(repeat)), Some(AppEvent::Input(key)) if key.kind == KeyEventKind::Repeat)
+        matches!(map_terminal_event(Event::Key(repeat)), Some(AppEvent::Input(key)) if key.kind == crate::keys::KeyEventKind::Repeat)
     );
     assert!(map_terminal_event(Event::Key(release)).is_none());
     assert!(matches!(
@@ -513,7 +521,7 @@ fn init_tracking_repo_pair() -> (PathBuf, PathBuf) {
 fn f6_opens_git_status_buffer_in_repo() {
     let mut app = App::new().expect("app");
 
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
 
     assert!(matches!(
         app.editor.current().major_mode,
@@ -535,8 +543,8 @@ fn git_status_s_stages_untracked_file() {
     fs::write(dir.join("new.txt"), "hello\n").expect("write");
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('s'), KeyModifiers::NONE));
 
     let status = Command::new("git")
         .args(["status", "--short"])
@@ -555,15 +563,15 @@ fn git_status_s_on_unstaged_header_confirms_and_stages_all_unstaged_paths() {
     fs::write(dir.join("new.txt"), "hello\n").expect("write untracked");
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
     move_cursor_to_buffer_line_containing(&mut app, "Unstaged (1)");
-    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('s'), KeyModifiers::NONE));
 
     assert_eq!(
         app.focus,
         Focus::Minibuffer(MinibufferMode::ConfirmGitStageAll)
     );
-    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('y'), KeyModifiers::NONE));
 
     let status = Command::new("git")
         .args(["status", "--short"])
@@ -582,13 +590,13 @@ fn git_status_k_discards_unstaged_tracked_change() {
     fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('k'), KeyModifiers::NONE));
     assert_eq!(
         app.focus,
         Focus::Minibuffer(MinibufferMode::ConfirmGitOperation)
     );
-    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('y'), KeyModifiers::NONE));
 
     assert_eq!(
         fs::read_to_string(dir.join("tracked.txt")).expect("tracked after discard"),
@@ -603,9 +611,9 @@ fn destructive_git_confirmation_can_cancel_without_mutating_files() {
     fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('k'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('n'), KeyModifiers::NONE));
 
     assert_eq!(app.focus, Focus::Editor);
     assert_eq!(
@@ -622,9 +630,9 @@ fn git_status_c_commits_staged_file() {
     fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('c'), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('s'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('c'), KeyModifiers::NONE));
 
     assert_eq!(
         app.focus,
@@ -632,7 +640,7 @@ fn git_status_c_commits_staged_file() {
     );
 
     app.minibuffer.input = "update tracked".to_string();
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
 
     let status = Command::new("git")
         .args(["status", "--short"])
@@ -663,11 +671,11 @@ fn git_status_shift_a_amends_head_commit() {
     fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('s'), KeyModifiers::NONE));
     expand_git_section(&mut app, "Recent Commits");
     move_cursor_to_buffer_line_containing(&mut app, " initial");
-    app.handle_key(key(KeyCode::Char('A'), KeyModifiers::SHIFT));
+    app.handle_key(key(Key::Char('A'), KeyModifiers::SHIFT));
 
     assert_eq!(
         app.focus,
@@ -676,12 +684,12 @@ fn git_status_shift_a_amends_head_commit() {
     assert_eq!(app.minibuffer.input, "initial");
 
     app.minibuffer.input = "amended initial".to_string();
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
     assert_eq!(
         app.focus,
         Focus::Minibuffer(MinibufferMode::ConfirmGitOperation)
     );
-    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('y'), KeyModifiers::NONE));
 
     let log = Command::new("git")
         .args(["log", "-1", "--pretty=%s"])
@@ -719,10 +727,10 @@ fn git_status_amend_prompt_preserves_the_full_commit_message_body() {
     );
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
     expand_git_section(&mut app, "Recent Commits");
     move_cursor_to_buffer_line_containing(&mut app, " subject");
-    app.handle_key(key(KeyCode::Char('A'), KeyModifiers::SHIFT));
+    app.handle_key(key(Key::Char('A'), KeyModifiers::SHIFT));
 
     assert_eq!(app.minibuffer.input, "subject\n\nbody line\n\nfooter");
     let _ = fs::remove_dir_all(dir);
@@ -733,7 +741,7 @@ fn git_status_shows_upstream_ahead_summary() {
     let dir = init_tracking_repo_with_local_ahead_commit();
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
 
     let text = app.editor.current().text.to_string();
     assert!(text.contains("Upstream: origin/master"));
@@ -747,8 +755,8 @@ fn git_status_z_stashes_tracked_change() {
     fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('z'), KeyModifiers::NONE));
 
     assert_eq!(
         app.focus,
@@ -756,7 +764,7 @@ fn git_status_z_stashes_tracked_change() {
     );
 
     app.minibuffer.input = "shelve tracked".to_string();
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
     assert_eq!(
         app.focus,
         Focus::Minibuffer(MinibufferMode::ConfirmGitOperation)
@@ -776,7 +784,7 @@ fn git_status_z_stashes_tracked_change() {
     );
     assert!(confirmation.iter().any(|line| line.contains("tracked.txt")));
     assert!(confirmation.iter().any(|line| line.starts_with("Risk:")));
-    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('y'), KeyModifiers::NONE));
     expand_git_section(&mut app, "Stashes");
 
     assert_eq!(
@@ -820,18 +828,18 @@ fn git_status_u_applies_selected_stash() {
     fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('z'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('y'), KeyModifiers::NONE));
     expand_git_section(&mut app, "Stashes");
-    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('u'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Down, KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('u'), KeyModifiers::NONE));
     assert_eq!(
         app.focus,
         Focus::Minibuffer(MinibufferMode::ConfirmGitOperation)
     );
-    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('y'), KeyModifiers::NONE));
 
     assert_eq!(
         fs::read_to_string(dir.join("tracked.txt")).expect("tracked after apply stash"),
@@ -859,18 +867,18 @@ fn git_status_z_on_stash_row_pops_top_stash() {
     fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('z'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('y'), KeyModifiers::NONE));
     expand_git_section(&mut app, "Stashes");
-    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Down, KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('z'), KeyModifiers::NONE));
     assert_eq!(
         app.focus,
         Focus::Minibuffer(MinibufferMode::ConfirmGitOperation)
     );
-    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('y'), KeyModifiers::NONE));
 
     assert_eq!(
         fs::read_to_string(dir.join("tracked.txt")).expect("tracked after pop stash"),
@@ -900,11 +908,11 @@ fn git_status_slash_searches_log_across_refs_and_opens_results() {
     run_git(&dir, &["commit", "-m", "needle feature"]);
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('/'), KeyModifiers::NONE));
     assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::GitLogSearch));
     app.minibuffer.input = "needle".to_string();
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
 
     let text = app.editor.current().text.to_string();
     assert!(text.contains("[-] Log Search (1)"));
@@ -920,10 +928,10 @@ fn git_status_x_drops_selected_stash_after_confirmation() {
     run_git(&dir, &["stash", "push", "-m", "drop me"]);
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
     expand_git_section(&mut app, "Stashes");
     move_cursor_to_buffer_line_containing(&mut app, "stash@{0}");
-    app.handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('x'), KeyModifiers::NONE));
     assert_eq!(
         app.focus,
         Focus::Minibuffer(MinibufferMode::ConfirmGitOperation)
@@ -934,7 +942,7 @@ fn git_status_x_drops_selected_stash_after_confirmation() {
             .iter()
             .any(|line| line.contains("Drop stash@{0}"))
     );
-    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('y'), KeyModifiers::NONE));
 
     assert!(!app.editor.current().text.to_string().contains("stash@{0}"));
     let _ = fs::remove_dir_all(dir);
@@ -947,21 +955,21 @@ fn git_status_shift_b_creates_branch_from_stash_after_confirmation() {
     run_git(&dir, &["stash", "push", "-m", "branch me"]);
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
     expand_git_section(&mut app, "Stashes");
     move_cursor_to_buffer_line_containing(&mut app, "stash@{0}");
-    app.handle_key(key(KeyCode::Char('B'), KeyModifiers::SHIFT));
+    app.handle_key(key(Key::Char('B'), KeyModifiers::SHIFT));
     assert_eq!(
         app.focus,
         Focus::Minibuffer(MinibufferMode::GitStashBranchName)
     );
     app.minibuffer.input = "from-stash".to_string();
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
     assert_eq!(
         app.focus,
         Focus::Minibuffer(MinibufferMode::ConfirmGitOperation)
     );
-    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('y'), KeyModifiers::NONE));
 
     assert_eq!(
         fs::read_to_string(dir.join("tracked.txt")).expect("stash content"),
@@ -989,12 +997,8 @@ fn repo_with_stash_and_untouched_file() -> PathBuf {
     dir
 }
 
-fn stash_confirmation_lines(
-    app: &mut App,
-    dir: &Path,
-    key_press: crossterm::event::KeyEvent,
-) -> Vec<String> {
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+fn stash_confirmation_lines(app: &mut App, dir: &Path, key_press: crate::keys::KeyPress) -> Vec<String> {
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
     expand_git_section(app, "Stashes");
     move_cursor_to_buffer_line_containing(app, "stash@{0}");
     app.handle_key(key_press);
@@ -1040,7 +1044,7 @@ fn stash_confirmation_names_repository_branch_stash_identity_and_paths() {
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
 
     // `u` on a stash row applies it.
-    let press = key(KeyCode::Char('u'), KeyModifiers::NONE);
+    let press = key(Key::Char('u'), KeyModifiers::NONE);
     let lines = stash_confirmation_lines(&mut app, &dir, press);
 
     assert_line(&lines, "Operation: Apply stash@{0}");
@@ -1074,7 +1078,7 @@ fn stash_pop_and_drop_confirmations_carry_stash_metadata() {
     for (label, shortcut, heading) in cases {
         let dir = repo_with_stash_and_untouched_file();
         let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-        let press = key(KeyCode::Char(shortcut), KeyModifiers::NONE);
+        let press = key(Key::Char(shortcut), KeyModifiers::NONE);
         let lines = stash_confirmation_lines(&mut app, &dir, press);
 
         assert_line(&lines, &format!("Operation: {label}"));
@@ -1091,12 +1095,12 @@ fn stash_pop_and_drop_confirmations_carry_stash_metadata() {
 fn branch_from_stash_confirmation_carries_stash_metadata() {
     let dir = repo_with_stash_and_untouched_file();
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
     expand_git_section(&mut app, "Stashes");
     move_cursor_to_buffer_line_containing(&mut app, "stash@{0}");
-    app.handle_key(key(KeyCode::Char('B'), KeyModifiers::SHIFT));
+    app.handle_key(key(Key::Char('B'), KeyModifiers::SHIFT));
     app.minibuffer.input = "from-stash".to_string();
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
 
     let lines = app
         .git_destructive_confirmation_lines()
@@ -1114,7 +1118,7 @@ fn stash_confirmation_describes_detached_head() {
     run_git(&dir, &["checkout", "--detach", "--quiet"]);
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    let press = key(KeyCode::Char('x'), KeyModifiers::NONE);
+    let press = key(Key::Char('x'), KeyModifiers::NONE);
     let lines = stash_confirmation_lines(&mut app, &dir, press);
 
     assert_contains(&lines, "Branch: (detached HEAD at ");
@@ -1128,7 +1132,7 @@ fn unreadable_stash_confirmation_reports_missing_metadata() {
     // files are at risk.
     let dir = init_committed_repo();
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
     let risk = "drop permanently removes the selected stash without applying it";
     let action = GitDestructiveAction::DropStash(7);
     app.request_git_destructive_stash_action(dir.clone(), 7, risk, action);
@@ -1191,22 +1195,22 @@ fn git_status_tab_collapses_section_and_refresh_preserves_it() {
     fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
     app.editor.current_mut().set_cursor_line_col(4, 0);
 
-    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+    app.handle_key(key(Key::Tab, KeyModifiers::NONE));
 
     let collapsed = app.editor.current().text.to_string();
     assert!(collapsed.contains("[+] Unstaged (1)"));
     assert!(!collapsed.contains("tracked.txt"));
 
-    app.handle_key(key(KeyCode::Char('g'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('g'), KeyModifiers::NONE));
 
     let refreshed = app.editor.current().text.to_string();
     assert!(refreshed.contains("[+] Unstaged (1)"));
     assert!(!refreshed.contains("tracked.txt"));
 
-    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+    app.handle_key(key(Key::Tab, KeyModifiers::NONE));
 
     let expanded = app.editor.current().text.to_string();
     assert!(expanded.contains("[-] Unstaged (1)"));
@@ -1219,11 +1223,11 @@ fn git_status_refresh_preserves_expansion_and_semantic_file_selection() {
     let dir = init_committed_repo();
     fs::write(dir.join("z.txt"), "z\n").expect("z file");
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
     move_cursor_to_buffer_line_containing(&mut app, "z.txt");
 
     fs::write(dir.join("a.txt"), "a\n").expect("a file");
-    app.handle_key(key(KeyCode::Char('g'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('g'), KeyModifiers::NONE));
 
     assert!(matches!(
         app.current_git_status_target(),
@@ -1245,8 +1249,8 @@ fn git_status_d_opens_diff_buffer_for_file_row() {
     fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('d'), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('d'), KeyModifiers::NONE));
 
     assert!(app.editor.current().name.contains("*git-diff:tracked.txt*"));
     let diff = app.editor.current().text.to_string();
@@ -1263,17 +1267,17 @@ fn git_status_enter_on_stash_row_opens_stash_diff_buffer() {
     fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('z'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
     assert_eq!(
         app.focus,
         Focus::Minibuffer(MinibufferMode::ConfirmGitOperation)
     );
-    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('y'), KeyModifiers::NONE));
     expand_git_section(&mut app, "Stashes");
-    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Down, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
 
     assert!(app.editor.current().name.contains("*git-diff:stash@{0}*"));
     let diff = app.editor.current().text.to_string();
@@ -1290,11 +1294,11 @@ fn git_status_enter_on_recent_commit_row_opens_commit_diff_buffer() {
     let dir = init_committed_repo();
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
     expand_git_section(&mut app, "Recent Commits");
     move_cursor_to_buffer_line_containing(&mut app, " initial");
 
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
 
     assert!(app.editor.current().name.contains("*git-diff:commit:"));
     let diff = app.editor.current().text.to_string();
@@ -1310,10 +1314,10 @@ fn git_status_enter_on_head_reflog_row_opens_commit_diff_buffer() {
     let dir = init_two_commit_repo();
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
     move_cursor_to_buffer_line_containing(&mut app, "HEAD Reflog");
-    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_key(key(Key::Tab, KeyModifiers::NONE));
+    app.handle_key(key(Key::Down, KeyModifiers::NONE));
 
     let selected_line_index = app.editor.current().line_col().0;
     let selected_line = app
@@ -1324,7 +1328,7 @@ fn git_status_enter_on_head_reflog_row_opens_commit_diff_buffer() {
         .to_string();
     assert!(selected_line.contains("second"));
 
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
 
     assert!(app.editor.current().name.contains("*git-diff:commit:"));
     let diff = app.editor.current().text.to_string();
@@ -1338,9 +1342,9 @@ fn git_status_enter_on_head_reflog_row_opens_commit_diff_buffer() {
 #[test]
 fn git_status_question_mark_opens_git_mode_help() {
     let mut app = App::new().expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
 
-    app.handle_key(key(KeyCode::Char('?'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('?'), KeyModifiers::NONE));
 
     assert!(app.is_leader_popup_visible());
     assert!(
@@ -1355,8 +1359,8 @@ fn git_status_b_opens_branch_popup() {
     let dir = init_committed_repo();
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('b'), KeyModifiers::NONE));
 
     assert!(app.is_leader_popup_visible());
     assert_eq!(app.leader_popup_title(), "Git Branch");
@@ -1373,8 +1377,8 @@ fn git_status_shift_c_opens_commit_popup() {
     let dir = init_committed_repo();
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('C'), KeyModifiers::SHIFT));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('C'), KeyModifiers::SHIFT));
 
     assert!(app.is_leader_popup_visible());
     assert_eq!(app.leader_popup_title(), "Git Commit");
@@ -1391,18 +1395,18 @@ fn git_status_branch_popup_n_creates_and_checks_out_branch() {
     let dir = init_committed_repo();
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('b'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('n'), KeyModifiers::NONE));
 
     assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::GitBranchName));
     app.minibuffer.input = "feature".to_string();
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
     assert_eq!(
         app.focus,
         Focus::Minibuffer(MinibufferMode::ConfirmGitOperation)
     );
-    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('y'), KeyModifiers::NONE));
 
     let branch = Command::new("git")
         .args(["branch", "--show-current"])
@@ -1421,9 +1425,9 @@ fn git_status_branch_popup_b_opens_checkout_picker() {
     run_git(&dir, &["branch", "topic"]);
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('b'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('b'), KeyModifiers::NONE));
 
     assert_eq!(
         app.focus,
@@ -1446,17 +1450,17 @@ fn git_status_branch_popup_b_checks_out_selected_minibuffer_branch() {
     run_git(&dir, &["branch", "topic"]);
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('b'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('b'), KeyModifiers::NONE));
     app.minibuffer.input = "top".to_string();
     app.refresh_candidates(MinibufferMode::GitBranchCheckout);
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
     assert_eq!(
         app.focus,
         Focus::Minibuffer(MinibufferMode::ConfirmGitOperation)
     );
-    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('y'), KeyModifiers::NONE));
 
     let branch = Command::new("git")
         .args(["branch", "--show-current"])
@@ -1474,12 +1478,12 @@ fn git_status_branch_checkout_picker_filters_candidates_while_typing() {
     run_git(&dir, &["branch", "feature"]);
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('t'), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('o'), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('p'), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('b'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('b'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('t'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('o'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('p'), KeyModifiers::NONE));
 
     assert_eq!(app.minibuffer.input, "top");
     assert_eq!(app.minibuffer.candidates.len(), 1);
@@ -1493,15 +1497,15 @@ fn git_status_enter_on_branch_row_checks_it_out() {
     run_git(&dir, &["branch", "topic"]);
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
     expand_git_section(&mut app, "Branches");
     move_cursor_to_buffer_line_containing(&mut app, "topic");
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
     assert_eq!(
         app.focus,
         Focus::Minibuffer(MinibufferMode::ConfirmGitOperation)
     );
-    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('y'), KeyModifiers::NONE));
 
     let branch = Command::new("git")
         .args(["branch", "--show-current"])
@@ -1520,14 +1524,14 @@ fn git_status_branch_popup_p_checks_out_previous_branch() {
     run_git(&dir, &["checkout", "master"]);
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('p'), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('b'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('p'), KeyModifiers::NONE));
     assert_eq!(
         app.focus,
         Focus::Minibuffer(MinibufferMode::ConfirmGitOperation)
     );
-    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('y'), KeyModifiers::NONE));
 
     let branch = Command::new("git")
         .args(["branch", "--show-current"])
@@ -1546,13 +1550,13 @@ fn git_status_shows_recent_branches_section() {
     run_git(&dir, &["checkout", "master"]);
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
 
     let initial = app.editor.current().text.to_string();
     assert!(initial.contains("[+] Recent Branches (0)"));
     assert!(!initial.contains("topic"));
     move_cursor_to_buffer_line_containing(&mut app, "Recent Branches");
-    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+    app.handle_key(key(Key::Tab, KeyModifiers::NONE));
 
     let text = app.editor.current().text.to_string();
     assert!(text.contains("Recent Branches (2)"));
@@ -1601,17 +1605,17 @@ fn git_status_branch_popup_k_deletes_selected_branch_after_confirmation() {
     run_git(&dir, &["branch", "topic"]);
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
     expand_git_section(&mut app, "Branches");
     move_cursor_to_buffer_line_containing(&mut app, "topic");
-    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('b'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('k'), KeyModifiers::NONE));
 
     assert_eq!(
         app.focus,
         Focus::Minibuffer(MinibufferMode::ConfirmGitOperation)
     );
-    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('y'), KeyModifiers::NONE));
 
     let branches = Command::new("git")
         .args(["branch", "--list", "topic"])
@@ -1631,11 +1635,11 @@ fn git_status_branch_popup_m_merges_selected_branch() {
     run_git(&dir, &["checkout", "master"]);
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
     expand_git_section(&mut app, "Branches");
     move_cursor_to_buffer_line_containing(&mut app, "  topic");
-    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('m'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('b'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('m'), KeyModifiers::NONE));
 
     let branch = Command::new("git")
         .args(["branch", "--show-current"])
@@ -1662,8 +1666,8 @@ fn git_status_shift_p_opens_remote_popup() {
     let (dir, remote) = init_tracking_repo_pair();
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('P'), KeyModifiers::SHIFT));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('P'), KeyModifiers::SHIFT));
 
     assert!(app.is_leader_popup_visible());
     assert_eq!(app.leader_popup_title(), "Git Remote");
@@ -1690,9 +1694,9 @@ fn git_status_http_push_prompts_for_masked_credentials_and_can_cancel() {
     );
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('P'), KeyModifiers::SHIFT));
-    app.handle_key(key(KeyCode::Char('p'), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('P'), KeyModifiers::SHIFT));
+    app.handle_key(key(Key::Char('p'), KeyModifiers::NONE));
 
     assert_eq!(
         app.focus,
@@ -1701,17 +1705,17 @@ fn git_status_http_push_prompts_for_masked_credentials_and_can_cancel() {
     assert!(app.minibuffer.prompt.contains("HTTP username"));
 
     for ch in "callam".chars() {
-        app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+        app.handle_key(key(Key::Char(ch), KeyModifiers::NONE));
     }
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
 
     assert_eq!(
         app.focus,
         Focus::Minibuffer(MinibufferMode::GitHttpPassword)
     );
     assert!(app.minibuffer_input_is_sensitive());
-    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('s'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Esc, KeyModifiers::NONE));
     assert_eq!(app.focus, Focus::Editor);
     assert!(!app.minibuffer_input_is_sensitive());
 
@@ -1726,9 +1730,9 @@ fn git_status_remote_popup_p_pushes_current_branch() {
     run_git(&dir, &["commit", "-am", "ahead"]);
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('P'), KeyModifiers::SHIFT));
-    app.handle_key(key(KeyCode::Char('p'), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('P'), KeyModifiers::SHIFT));
+    app.handle_key(key(Key::Char('p'), KeyModifiers::NONE));
 
     let remote_log = Command::new("git")
         .args([
@@ -1768,9 +1772,9 @@ fn git_status_remote_popup_l_pulls_current_branch() {
     run_git(&peer, &["push", "origin", "master"]);
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('P'), KeyModifiers::SHIFT));
-    app.handle_key(key(KeyCode::Char('l'), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('P'), KeyModifiers::SHIFT));
+    app.handle_key(key(Key::Char('l'), KeyModifiers::NONE));
 
     assert_eq!(
         fs::read_to_string(dir.join("tracked.txt")).expect("tracked after pull"),
@@ -1794,8 +1798,8 @@ fn git_status_backtab_collapses_all_sections() {
     fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::BackTab, KeyModifiers::SHIFT));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::BackTab, KeyModifiers::SHIFT));
 
     let collapsed = app.editor.current().text.to_string();
     assert!(collapsed.contains("[+] Staged (0)"));
@@ -1810,13 +1814,13 @@ fn git_diff_q_returns_to_git_status_buffer() {
     fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
     let status_buffer_id = app.editor.current().id;
-    app.handle_key(key(KeyCode::Char('d'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('d'), KeyModifiers::NONE));
 
     assert!(app.editor.current().is_git_diff_mode());
 
-    app.handle_key(key(KeyCode::Char('q'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('q'), KeyModifiers::NONE));
 
     assert_eq!(app.editor.current().id, status_buffer_id);
     assert!(matches!(
@@ -1838,10 +1842,10 @@ fn git_diff_question_mark_opens_git_diff_help() {
     fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('d'), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('d'), KeyModifiers::NONE));
 
-    app.handle_key(key(KeyCode::Char('?'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('?'), KeyModifiers::NONE));
 
     assert!(app.is_leader_popup_visible());
     assert!(
@@ -1858,11 +1862,11 @@ fn git_diff_g_refreshes_preview_after_worktree_change() {
     fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('d'), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('d'), KeyModifiers::NONE));
 
     fs::write(dir.join("tracked.txt"), "three\n").expect("rewrite tracked again");
-    app.handle_key(key(KeyCode::Char('g'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('g'), KeyModifiers::NONE));
 
     let diff = app.editor.current().text.to_string();
     assert!(diff.contains("-one"));
@@ -1877,12 +1881,12 @@ fn git_diff_n_jumps_to_first_hunk() {
     fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('d'), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('d'), KeyModifiers::NONE));
 
     assert_eq!(app.editor.current().line_col().0, 0);
 
-    app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('n'), KeyModifiers::NONE));
 
     assert_eq!(app.editor.current().line_col().0, 2);
     let _ = fs::remove_dir_all(dir);
@@ -1899,9 +1903,9 @@ fn git_diff_s_stages_only_selected_hunk() {
     std::thread::sleep(Duration::from_millis(1100));
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
     move_cursor_to_buffer_line_containing(&mut app, "tracked.txt");
-    app.handle_key(key(KeyCode::Char('d'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('d'), KeyModifiers::NONE));
     assert!(app.editor.current().is_git_diff_mode());
     move_cursor_to_buffer_line_containing(&mut app, "-l2");
     app.stage_git_diff_current_hunk();
@@ -1939,11 +1943,11 @@ fn git_diff_u_unstages_only_selected_hunk() {
     std::thread::sleep(Duration::from_millis(1100));
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
     move_cursor_to_buffer_line_containing(&mut app, "tracked.txt");
-    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('s'), KeyModifiers::NONE));
     std::thread::sleep(Duration::from_millis(1100));
-    app.handle_key(key(KeyCode::Char('g'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('g'), KeyModifiers::NONE));
     move_cursor_to_buffer_line_containing(&mut app, "tracked.txt");
     app.preview_git_status_current_item();
     assert!(app.editor.current().is_git_diff_mode());
@@ -1984,17 +1988,17 @@ fn git_diff_k_discards_only_selected_hunk_after_confirmation() {
     std::thread::sleep(Duration::from_millis(1100));
 
     let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
-    app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('d'), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(6), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('d'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('n'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('k'), KeyModifiers::NONE));
 
     assert_eq!(
         app.focus,
         Focus::Minibuffer(MinibufferMode::ConfirmGitOperation)
     );
 
-    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('y'), KeyModifiers::NONE));
 
     assert_eq!(
         fs::read_to_string(dir.join("tracked.txt")).expect("tracked after hunk discard"),
@@ -2142,7 +2146,7 @@ fn markdown_single_quote_does_not_autopair() {
     buffer.text = Rope::new();
     buffer.cursor = 0;
 
-    app.handle_key(key(KeyCode::Char('\''), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('\''), KeyModifiers::NONE));
 
     assert_eq!(app.editor.current().text.to_string(), "'");
     assert_eq!(app.editor.current().cursor, 1);
@@ -2159,7 +2163,7 @@ fn ctrl_alt_quote_opens_jump_line_prompt() {
     let mut app = App::new().expect("app");
 
     app.handle_key(key(
-        KeyCode::Char('\''),
+        Key::Char('\''),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
 
@@ -2173,24 +2177,24 @@ fn leader_shift_n_cycles_line_number_modes() {
     assert_eq!(app.line_number_mode(), LineNumberMode::None);
 
     app.handle_key(key(
-        KeyCode::Char('c'),
+        Key::Char('c'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
-    app.handle_key(key(KeyCode::Char('n'), KeyModifiers::SHIFT));
+    app.handle_key(key(Key::Char('n'), KeyModifiers::SHIFT));
     assert_eq!(app.line_number_mode(), LineNumberMode::Relative);
 
     app.handle_key(key(
-        KeyCode::Char('c'),
+        Key::Char('c'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
-    app.handle_key(key(KeyCode::Char('n'), KeyModifiers::SHIFT));
+    app.handle_key(key(Key::Char('n'), KeyModifiers::SHIFT));
     assert_eq!(app.line_number_mode(), LineNumberMode::Absolute);
 
     app.handle_key(key(
-        KeyCode::Char('c'),
+        Key::Char('c'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
-    app.handle_key(key(KeyCode::Char('n'), KeyModifiers::SHIFT));
+    app.handle_key(key(Key::Char('n'), KeyModifiers::SHIFT));
     assert_eq!(app.line_number_mode(), LineNumberMode::None);
 }
 
@@ -2210,11 +2214,11 @@ fn leader_ctrl_alt_n_opens_file_at_point() {
     app.editor.current_mut().set_cursor_line_col(0, 5);
 
     app.handle_key(key(
-        KeyCode::Char('c'),
+        Key::Char('c'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
     app.handle_key(key(
-        KeyCode::Char('n'),
+        Key::Char('n'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
 
@@ -2240,11 +2244,11 @@ fn leader_ctrl_alt_n_falls_back_to_absolute_suffix_search() {
     app.editor.current_mut().set_cursor_line_col(0, 5);
 
     app.handle_key(key(
-        KeyCode::Char('c'),
+        Key::Char('c'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
     app.handle_key(key(
-        KeyCode::Char('n'),
+        Key::Char('n'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
 
@@ -2259,10 +2263,10 @@ fn leader_home_moves_to_first_non_whitespace_column() {
     app.editor.current_mut().set_cursor_line_col(0, 0);
 
     app.handle_key(key(
-        KeyCode::Char('c'),
+        Key::Char('c'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
-    app.handle_key(key(KeyCode::Home, KeyModifiers::NONE));
+    app.handle_key(key(Key::Home, KeyModifiers::NONE));
 
     assert_eq!(app.editor.current().line_col(), (0, 4));
 }
@@ -2275,7 +2279,7 @@ fn ctrl_alt_z_comments_current_python_line_with_hash() {
     app.editor.current_mut().set_cursor_line_col(0, 4);
 
     app.handle_key(key(
-        KeyCode::Char('z'),
+        Key::Char('z'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
 
@@ -2283,7 +2287,7 @@ fn ctrl_alt_z_comments_current_python_line_with_hash() {
     assert_eq!(app.editor.current().line_col(), (0, 6));
 
     app.handle_key(key(
-        KeyCode::Char('z'),
+        Key::Char('z'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
     assert_eq!(app.editor.current().text.to_string(), "    print('x')\n");
@@ -2293,10 +2297,10 @@ fn ctrl_alt_z_comments_current_python_line_with_hash() {
 #[test]
 fn comment_current_line_is_available_from_the_command_picker() {
     let mut app = App::new().expect("app");
-    app.handle_key(key(KeyCode::F(4), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('c'), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('o'), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('m'), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(4), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('c'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('o'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('m'), KeyModifiers::NONE));
 
     assert!(
         app.minibuffer
@@ -2338,7 +2342,7 @@ fn ctrl_alt_z_comments_unknown_file_type_with_hash_fallback() {
     app.editor.current_mut().set_cursor_line_col(0, 0);
 
     app.handle_key(key(
-        KeyCode::Char('z'),
+        Key::Char('z'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
 
@@ -2359,7 +2363,7 @@ fn ctrl_shift_d_duplicates_the_current_line_and_follows_the_cursor() {
     app.editor.current_mut().set_cursor_line_col(0, 2);
 
     app.handle_key(key(
-        KeyCode::Char('D'),
+        Key::Char('D'),
         KeyModifiers::CONTROL | KeyModifiers::SHIFT,
     ));
 
@@ -2377,7 +2381,7 @@ fn ctrl_shift_k_deletes_the_selected_lines_as_one_undo_step() {
     app.editor.current_mut().set_primary_selection(0, 3);
 
     app.handle_key(key(
-        KeyCode::Char('K'),
+        Key::Char('K'),
         KeyModifiers::CONTROL | KeyModifiers::SHIFT,
     ));
 
@@ -2393,13 +2397,13 @@ fn alt_shift_arrows_move_lines_without_adding_cursors() {
     let mut app = text_app("main.rs", "one\ntwo\nthree\n");
     app.editor.current_mut().set_cursor_line_col(0, 1);
 
-    app.handle_key(key(KeyCode::Down, KeyModifiers::ALT | KeyModifiers::SHIFT));
+    app.handle_key(key(Key::Down, KeyModifiers::ALT | KeyModifiers::SHIFT));
 
     assert_eq!(app.editor.current().text.to_string(), "two\none\nthree\n");
     assert_eq!(app.editor.current().line_col(), (1, 1));
     assert!(app.editor.current().secondary_cursors().is_empty());
 
-    app.handle_key(key(KeyCode::Up, KeyModifiers::ALT | KeyModifiers::SHIFT));
+    app.handle_key(key(Key::Up, KeyModifiers::ALT | KeyModifiers::SHIFT));
 
     assert_eq!(app.editor.current().text.to_string(), "one\ntwo\nthree\n");
     assert_eq!(app.editor.current().line_col(), (0, 1));
@@ -2409,7 +2413,7 @@ fn alt_shift_arrows_move_lines_without_adding_cursors() {
 fn alt_arrows_without_shift_still_add_cursors() {
     let mut app = text_app("main.rs", "one\ntwo\n");
 
-    app.handle_key(key(KeyCode::Down, KeyModifiers::ALT));
+    app.handle_key(key(Key::Down, KeyModifiers::ALT));
 
     assert_eq!(app.editor.current().text.to_string(), "one\ntwo\n");
     assert_eq!(app.editor.current().secondary_cursors().len(), 1);
@@ -2419,7 +2423,7 @@ fn alt_arrows_without_shift_still_add_cursors() {
 fn move_line_refuses_to_leave_the_buffer_and_reports_it() {
     let mut app = text_app("main.rs", "one\ntwo\n");
 
-    app.handle_key(key(KeyCode::Up, KeyModifiers::ALT | KeyModifiers::SHIFT));
+    app.handle_key(key(Key::Up, KeyModifiers::ALT | KeyModifiers::SHIFT));
 
     assert_eq!(app.editor.current().text.to_string(), "one\ntwo\n");
     assert_eq!(app.status, "Already at the first line");
@@ -2431,7 +2435,7 @@ fn tab_indents_and_shift_tab_dedents_the_selected_region() {
     let len = app.editor.current().len_chars();
     app.editor.current_mut().set_primary_selection(0, len);
 
-    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+    app.handle_key(key(Key::Tab, KeyModifiers::NONE));
 
     assert_eq!(
         app.editor.current().text.to_string(),
@@ -2439,7 +2443,7 @@ fn tab_indents_and_shift_tab_dedents_the_selected_region() {
     );
     assert_eq!(app.status, "Indented 3 line(s)");
 
-    app.handle_key(key(KeyCode::BackTab, KeyModifiers::SHIFT));
+    app.handle_key(key(Key::BackTab, KeyModifiers::SHIFT));
 
     assert_eq!(
         app.editor.current().text.to_string(),
@@ -2453,7 +2457,7 @@ fn tab_without_a_selection_still_inserts_a_tab_character() {
     let mut app = text_app("main.rs", "abc\n");
     app.editor.current_mut().set_cursor_line_col(0, 0);
 
-    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+    app.handle_key(key(Key::Tab, KeyModifiers::NONE));
 
     assert_eq!(app.editor.current().text.to_string(), "\tabc\n");
 }
@@ -2464,7 +2468,7 @@ fn ctrl_alt_z_toggles_comments_for_a_selected_region() {
     app.editor.current_mut().set_primary_selection(0, 4);
 
     app.handle_key(key(
-        KeyCode::Char('z'),
+        Key::Char('z'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
 
@@ -2472,7 +2476,7 @@ fn ctrl_alt_z_toggles_comments_for_a_selected_region() {
     assert_eq!(app.status, "Commented 2 line(s)");
 
     app.handle_key(key(
-        KeyCode::Char('z'),
+        Key::Char('z'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
 
@@ -2687,13 +2691,13 @@ fn terminal_scrollback_consumes_keys_instead_of_forwarding_them_to_the_pty() {
     // Navigation and unmapped keys are handled by the editor, not sent to the
     // shell; the scrollback hint is re-shown for anything unmapped.
     for code in [
-        KeyCode::Up,
-        KeyCode::Down,
-        KeyCode::PageUp,
-        KeyCode::PageDown,
-        KeyCode::Home,
-        KeyCode::End,
-        KeyCode::Char('x'),
+        Key::Up,
+        Key::Down,
+        Key::PageUp,
+        Key::PageDown,
+        Key::Home,
+        Key::End,
+        Key::Char('x'),
     ] {
         app.handle_key(key(code, KeyModifiers::NONE));
         assert!(
@@ -2703,13 +2707,13 @@ fn terminal_scrollback_consumes_keys_instead_of_forwarding_them_to_the_pty() {
     }
     assert_eq!(app.status, TERMINAL_SCROLLBACK_HINT);
 
-    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    app.handle_key(key(Key::Esc, KeyModifiers::NONE));
 
     assert!(!app.terminal_scrollback_is_active());
     assert_eq!(app.status, "Terminal live input");
 
     // Back in live mode the same key is routed to the PTY instead.
-    app.handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('x'), KeyModifiers::NONE));
     assert_ne!(app.status, TERMINAL_SCROLLBACK_HINT);
 }
 
@@ -2720,7 +2724,7 @@ fn terminal_scrollback_leaves_reserved_editor_keys_working() {
         .expect("open terminal");
     app.enter_terminal_scrollback();
 
-    app.handle_key(key(KeyCode::Char('q'), KeyModifiers::CONTROL));
+    app.handle_key(key(Key::Char('q'), KeyModifiers::CONTROL));
 
     assert_eq!(
         app.focus,
@@ -2781,14 +2785,14 @@ fn terminal_scrollback_selection_copies_rows_to_both_clipboards() {
     let buffer_id = open_three_line_terminal(&mut app, copied.clone());
 
     app.enter_terminal_scrollback();
-    app.handle_key(key(KeyCode::Home, KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('v'), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_key(key(Key::Home, KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('v'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Down, KeyModifiers::NONE));
+    app.handle_key(key(Key::Down, KeyModifiers::NONE));
 
     assert_eq!(app.terminal_scrollback_selection(buffer_id), Some((0, 2)));
 
-    app.handle_key(key(KeyCode::Char('c'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('c'), KeyModifiers::NONE));
 
     assert_eq!(app.clipboard.text.text, "l1\nl2\nl3");
     assert_eq!(copied.borrow().as_slice(), &[String::from("l1\nl2\nl3")]);
@@ -2803,7 +2807,7 @@ fn ctrl_shift_c_without_a_selection_copies_the_visible_terminal_screen() {
     open_three_line_terminal(&mut app, copied.clone());
 
     app.handle_key(key(
-        KeyCode::Char('C'),
+        Key::Char('C'),
         KeyModifiers::CONTROL | KeyModifiers::SHIFT,
     ));
 
@@ -2822,11 +2826,11 @@ fn terminal_scrollback_cursor_row_alone_is_not_treated_as_a_selection() {
     let buffer_id = open_three_line_terminal(&mut app, copied.clone());
 
     app.enter_terminal_scrollback();
-    app.handle_key(key(KeyCode::Home, KeyModifiers::NONE));
+    app.handle_key(key(Key::Home, KeyModifiers::NONE));
     // The cursor row is highlighted, but nothing is anchored yet.
     assert_eq!(app.terminal_scrollback_selection(buffer_id), Some((0, 0)));
 
-    app.handle_key(key(KeyCode::Char('c'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('c'), KeyModifiers::NONE));
 
     assert_eq!(app.clipboard.text.text, "l1\nl2\nl3");
 }
@@ -3222,7 +3226,7 @@ fn split_lifecycle_keeps_focused_buffer_on_close() {
     app.open_split(SplitOrientation::Vertical);
     app.move_focus_between_vertical_split();
     let focused_id = app.editor.current().id;
-    app.handle_key(key(KeyCode::F(5), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(5), KeyModifiers::NONE));
 
     assert_eq!(app.pane_count(), 1);
     assert_eq!(app.active_pane(), 0);
@@ -3275,7 +3279,7 @@ fn saving_from_split_persists_current_buffer_and_reopen_sees_saved_text() {
     assert_eq!(app.editor.current().id, current_id);
 
     app.editor.current_mut().replace_text("one\ntwo\n", true);
-    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    app.handle_key(key(Key::Char('s'), KeyModifiers::CONTROL));
     assert_eq!(fs::read_to_string(&path).expect("read"), "one\ntwo\n");
     assert!(!app.editor.current().dirty);
 
@@ -3337,16 +3341,16 @@ fn macro_record_and_playback_replays_edits() {
     app.editor.current_mut().cursor = 0;
 
     app.handle_key(key(
-        KeyCode::Char('v'),
+        Key::Char('v'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
-    app.handle_key(key(KeyCode::Char('a'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('a'), KeyModifiers::NONE));
     app.handle_key(key(
-        KeyCode::Char('v'),
+        Key::Char('v'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
     app.handle_key(key(
-        KeyCode::Char('g'),
+        Key::Char('g'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
 
@@ -3360,16 +3364,16 @@ fn macro_replay_applies_with_secondary_cursors() {
     app.editor.current_mut().set_cursors(0, vec![3]);
 
     app.handle_key(key(
-        KeyCode::Char('v'),
+        Key::Char('v'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
-    app.handle_key(key(KeyCode::Char('A'), KeyModifiers::SHIFT));
+    app.handle_key(key(Key::Char('A'), KeyModifiers::SHIFT));
     app.handle_key(key(
-        KeyCode::Char('v'),
+        Key::Char('v'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
     app.handle_key(key(
-        KeyCode::Char('g'),
+        Key::Char('g'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
 
@@ -3382,18 +3386,18 @@ fn macro_replay_with_minibuffer_events_is_safe() {
     let before = app.editor.current().text.to_string();
 
     app.handle_key(key(
-        KeyCode::Char('v'),
+        Key::Char('v'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
-    app.handle_key(key(KeyCode::F(4), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('q'), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    app.handle_key(key(Key::F(4), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('q'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Esc, KeyModifiers::NONE));
     app.handle_key(key(
-        KeyCode::Char('v'),
+        Key::Char('v'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
     app.handle_key(key(
-        KeyCode::Char('g'),
+        Key::Char('g'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
 
@@ -3411,25 +3415,25 @@ fn leader_split_bindings_dispatch_correctly() {
     app.previous_buffer_id = Some(second_id);
 
     app.handle_key(key(
-        KeyCode::Char('c'),
+        Key::Char('c'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
-    app.handle_key(key(KeyCode::Char('h'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('h'), KeyModifiers::NONE));
     assert_eq!(app.split_orientation(), Some(SplitOrientation::Horizontal));
 
     app.handle_key(key(
-        KeyCode::Char('c'),
+        Key::Char('c'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
-    app.handle_key(key(KeyCode::Char('v'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('v'), KeyModifiers::NONE));
     assert_eq!(app.split_orientation(), Some(SplitOrientation::Vertical));
 
     let pane_before = app.active_pane();
     app.handle_key(key(
-        KeyCode::Char('c'),
+        Key::Char('c'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
-    app.handle_key(key(KeyCode::Left, KeyModifiers::NONE));
+    app.handle_key(key(Key::Left, KeyModifiers::NONE));
     assert_ne!(app.active_pane(), pane_before);
 }
 
@@ -3439,7 +3443,7 @@ fn opening_command_prompt_preserves_selection() {
     app.editor.current_mut().text = Rope::from_str("alpha beta");
     app.editor.current_mut().set_primary_selection(0, 5);
 
-    app.handle_key(key(KeyCode::F(4), KeyModifiers::NONE));
+    app.handle_key(key(Key::F(4), KeyModifiers::NONE));
 
     assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::Command));
     assert_eq!(app.editor.current().primary_selection_range(), Some((0, 5)));
@@ -3452,14 +3456,14 @@ fn leader_regex_multi_cursor_uses_active_selection() {
     app.editor.current_mut().set_primary_selection(0, 11);
 
     app.handle_key(key(
-        KeyCode::Char('c'),
+        Key::Char('c'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
-    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('f'), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('o'), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('o'), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('s'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('f'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('o'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('o'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
 
     assert_eq!(app.focus, Focus::Editor);
     assert_eq!(app.editor.current().cursor, 0);
@@ -3474,10 +3478,10 @@ fn leader_shift_s_adds_cursor_for_each_selected_line() {
     app.editor.current_mut().set_primary_selection(0, 8);
 
     app.handle_key(key(
-        KeyCode::Char('c'),
+        Key::Char('c'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
-    app.handle_key(key(KeyCode::Char('S'), KeyModifiers::SHIFT));
+    app.handle_key(key(Key::Char('S'), KeyModifiers::SHIFT));
 
     let mut lines = vec![
         app.editor
@@ -3504,7 +3508,7 @@ fn ctrl_alt_n_triggers_expand_region() {
     app.editor.current_mut().cursor = 1;
 
     app.handle_key(key(
-        KeyCode::Char('n'),
+        Key::Char('n'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
 
@@ -3516,7 +3520,7 @@ fn ctrl_alt_d_opens_consult_mark() {
     let mut app = App::new().expect("app");
 
     app.handle_key(key(
-        KeyCode::Char('d'),
+        Key::Char('d'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
 
@@ -3543,7 +3547,7 @@ fn tab_inserts_literal_tab_character() {
     app.editor.current_mut().text = Rope::from_str("ab");
     app.editor.current_mut().cursor = 1;
 
-    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+    app.handle_key(key(Key::Tab, KeyModifiers::NONE));
 
     assert_eq!(app.editor.current().text.to_string(), "a\tb");
     assert_eq!(app.editor.current().cursor, 2);
@@ -3694,10 +3698,10 @@ fn leader_question_opens_buffer_specific_help_popup() {
     let mut app = App::new().expect("app");
 
     app.handle_key(key(
-        KeyCode::Char('c'),
+        Key::Char('c'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
-    app.handle_key(key(KeyCode::Char('?'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('?'), KeyModifiers::NONE));
 
     assert!(app.is_leader_popup_visible());
     assert!(
@@ -3719,13 +3723,13 @@ fn query_replace_collects_matches_and_replaces_after_confirmation() {
 
     app.run_command(CommandId::QueryReplace);
     for ch in "alpha".chars() {
-        app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+        app.handle_key(key(Key::Char(ch), KeyModifiers::NONE));
     }
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
     for ch in "omega".chars() {
-        app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+        app.handle_key(key(Key::Char(ch), KeyModifiers::NONE));
     }
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
 
     assert_eq!(
         app.focus,
@@ -3734,7 +3738,7 @@ fn query_replace_collects_matches_and_replaces_after_confirmation() {
     assert_eq!(app.query_replace_matches().len(), 2);
     assert!(app.status.contains("Found 2 matches"));
 
-    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('y'), KeyModifiers::NONE));
 
     assert_eq!(app.editor.current().text.to_string(), "omega beta omega\n");
     assert_eq!(app.query_replace_matches().len(), 0);
@@ -3745,10 +3749,10 @@ fn leader_ctrl_v_opens_query_replace_prompt() {
     let mut app = App::new().expect("app");
 
     app.handle_key(key(
-        KeyCode::Char('c'),
+        Key::Char('c'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
-    app.handle_key(key(KeyCode::Char('v'), KeyModifiers::CONTROL));
+    app.handle_key(key(Key::Char('v'), KeyModifiers::CONTROL));
 
     assert_eq!(
         app.focus,
@@ -3762,10 +3766,10 @@ fn leader_percent_selects_entire_buffer() {
     app.editor.current_mut().text = Rope::from_str("one\ntwo\n");
 
     app.handle_key(key(
-        KeyCode::Char('c'),
+        Key::Char('c'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
-    app.handle_key(key(KeyCode::Char('%'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('%'), KeyModifiers::NONE));
 
     assert_eq!(
         app.editor.current().primary_selection_range(),
@@ -3778,10 +3782,10 @@ fn leader_x_opens_expand_region_submenu() {
     let mut app = App::new().expect("app");
 
     app.handle_key(key(
-        KeyCode::Char('c'),
+        Key::Char('c'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
-    app.handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('x'), KeyModifiers::NONE));
 
     assert!(app.is_leader_popup_visible());
     assert_eq!(app.leader_popup_title(), "Leader x");
@@ -3796,7 +3800,7 @@ fn leader_x_opens_expand_region_submenu() {
 fn leader_popup_transitions_to_expand_submenu_entries() {
     let mut app = App::new().expect("app");
     app.handle_key(key(
-        KeyCode::Char('c'),
+        Key::Char('c'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ));
     assert!(
@@ -3805,7 +3809,7 @@ fn leader_popup_transitions_to_expand_submenu_entries() {
             .any(|entry| entry.contains("find-file"))
     );
 
-    app.handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('x'), KeyModifiers::NONE));
     let entries = app.leader_popup_entries();
     assert_eq!(app.leader_popup_title(), "Leader x");
     assert!(
@@ -3988,9 +3992,9 @@ fn git_blame_rows_align_by_display_width_and_keep_commit_navigation() {
 
     // Commit navigation still maps buffer lines to blame rows.
     app.editor.current_mut().set_cursor_line_col(0, 0);
-    app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('n'), KeyModifiers::NONE));
     assert_eq!(app.editor.current().line_col().0, 1);
-    app.handle_key(key(KeyCode::Char('p'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('p'), KeyModifiers::NONE));
     assert_eq!(app.editor.current().line_col().0, 0);
     let _ = fs::remove_dir_all(dir);
 }
@@ -4005,11 +4009,11 @@ fn git_blame_opens_and_enter_visits_the_commit() {
     assert!(app.editor.current().is_git_blame_mode());
     assert!(app.editor.current().text.to_string().contains("Cigar Test"));
 
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
     assert!(app.editor.current().is_git_diff_mode());
-    app.handle_key(key(KeyCode::Char('q'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('q'), KeyModifiers::NONE));
     assert!(app.editor.current().is_git_blame_mode());
-    app.handle_key(key(KeyCode::Char('q'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('q'), KeyModifiers::NONE));
     assert_eq!(app.editor.current().path.as_deref(), Some(path.as_path()));
     let _ = fs::remove_dir_all(dir);
 }
