@@ -9,7 +9,6 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
-use ratatui::text::Text;
 use ropey::Rope;
 use tar::{Archive as TarArchive, Builder as TarBuilder};
 use zip::CompressionMethod;
@@ -894,10 +893,7 @@ impl App {
         }
     }
 
-    pub(crate) fn dired_preview_text_for_buffer(
-        &self,
-        buffer_index: usize,
-    ) -> Option<Text<'static>> {
+    pub(crate) fn dired_preview_text_for_buffer(&self, buffer_index: usize) -> Option<String> {
         let buffer = self.editor.buffers.get(buffer_index)?;
         let index = buffer.line_col().0;
         let MajorMode::Dired(state) = &buffer.major_mode else {
@@ -923,27 +919,27 @@ impl App {
             } else {
                 preview.extend(names.into_iter().take(200));
             }
-            return Some(Text::from(preview.join("\n")));
+            return Some(preview.join("\n"));
         }
         if !should_preview_file(entry) {
-            return Some(Text::from(format!(
+            return Some(format!(
                 "{}\n\n(preview skipped)",
                 entry.path.display()
-            )));
+            ));
         }
         let bytes = fs::read(&entry.path).ok()?;
         if bytes.iter().take(4096).any(|byte| *byte == 0) {
-            return Some(Text::from(format!(
+            return Some(format!(
                 "{}\n\n(binary preview skipped)",
                 entry.path.display()
-            )));
+            ));
         }
         let content = String::from_utf8_lossy(&bytes);
         let mut preview = content.lines().take(200).collect::<Vec<_>>().join("\n");
         if preview.is_empty() {
             preview = "(empty file)".to_string();
         }
-        Some(Text::from(preview))
+        Some(preview)
     }
 
     fn dired_crumb_for_buffer_id(&self, buffer_id: usize) -> Option<DiredCrumb> {

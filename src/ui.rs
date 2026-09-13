@@ -478,9 +478,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 .border_style(Style::default().fg(app.theme.ui.gutter_other.into()));
             let inner = block.inner(preview_area);
             frame.render_widget(block, preview_area);
-            let preview = app
-                .dired_preview_text_for_buffer(buffer_idx)
-                .unwrap_or_else(|| Text::from("(preview unavailable)"));
+            let preview = Text::from(
+                app.dired_preview_text_for_buffer(buffer_idx)
+                    .unwrap_or_else(|| "(preview unavailable)".to_string()),
+            );
             frame.render_widget(Clear, inner);
             frame.render_widget(Paragraph::new(preview), inner);
         }
