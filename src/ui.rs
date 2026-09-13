@@ -47,6 +47,43 @@ impl From<crate::style::Color> for Color {
     }
 }
 
+impl From<crate::style::Style> for Style {
+    fn from(style: crate::style::Style) -> Self {
+        let mut out = Style::default();
+        if let Some(fg) = style.fg {
+            out = out.fg(fg.into());
+        }
+        if let Some(bg) = style.bg {
+            out = out.bg(bg.into());
+        }
+        if style.bold {
+            out = out.add_modifier(Modifier::BOLD);
+        }
+        if style.italic {
+            out = out.add_modifier(Modifier::ITALIC);
+        }
+        if style.underline {
+            out = out.add_modifier(Modifier::UNDERLINED);
+        }
+        if style.dim {
+            out = out.add_modifier(Modifier::DIM);
+        }
+        out
+    }
+}
+
+impl From<crate::style::StyledSpan> for Span<'static> {
+    fn from(span: crate::style::StyledSpan) -> Self {
+        Span::styled(span.text, span.style)
+    }
+}
+
+impl From<crate::style::StyledLine> for Line<'static> {
+    fn from(line: crate::style::StyledLine) -> Self {
+        Line::from(line.spans.into_iter().map(Span::from).collect::<Vec<_>>())
+    }
+}
+
 pub fn draw(frame: &mut Frame, app: &mut App) {
     frame.render_widget(
         Block::default().style(Style::default().bg(app.theme.ui.editor_bg.into())),
@@ -230,12 +267,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 MajorMode::Text => {
                     let visible = (content_area.height as usize)
                         .min(total_lines.saturating_sub(viewport_top));
-                    let mut text_lines = app.syntax.highlight_buffer_lines(
-                        buffer,
-                        extension.as_deref(),
-                        viewport_top,
-                        visible,
-                    );
+                    let mut text_lines: Vec<Line> = app
+                        .syntax
+                        .highlight_buffer_lines(buffer, extension.as_deref(), viewport_top, visible)
+                        .into_iter()
+                        .map(Line::from)
+                        .collect();
                     text_lines.resize(visible, Line::default());
                     text_lines
                 }

@@ -4,13 +4,12 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ratatui::style::Style;
-use ratatui::text::{Line, Span, Text};
 use tree_sitter::{Language, Parser};
 use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter};
 use unicode_width::UnicodeWidthChar;
 
 use crate::editor::Buffer;
+use crate::style::{Style, StyledLine, StyledSpan};
 use crate::theme::Theme;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,7 +35,7 @@ struct HighlightJob {
 
 struct HighlightResult {
     key: HighlightCacheKey,
-    text: Text<'static>,
+    lines: Vec<StyledLine>,
 }
 
 /// The job the worker is parsing right now, with the flag that aborts it.
@@ -54,7 +53,7 @@ pub struct SyntaxEngine {
     theme: Theme,
     /// Most-recently-used first. Holds more than one entry so a split showing two
     /// different buffers does not re-highlight both files on every frame.
-    cache: Vec<(HighlightCacheKey, Text<'static>)>,
+    cache: Vec<(HighlightCacheKey, Vec<StyledLine>)>,
     job_tx: Sender<HighlightJob>,
     result_rx: Receiver<HighlightResult>,
     running: RunningJob,
@@ -111,7 +110,7 @@ impl SyntaxEngine {
         extension: Option<&str>,
         start: usize,
         count: usize,
-    ) -> Vec<Line<'static>> {
+    ) -> Vec<StyledLine> {
         let language_key = language_key(extension);
 
         // Files we have no grammar for are never worth a round trip: rendering
@@ -134,7 +133,6 @@ impl SyntaxEngine {
             }
             return self.cache[0]
                 .1
-                .lines
                 .iter()
                 .skip(start)
                 .take(count)
@@ -163,7 +161,7 @@ impl SyntaxEngine {
         self.in_flight.retain(|key| key != &result.key);
         self.cache
             .retain(|(cached, _)| cached.buffer_id != result.key.buffer_id);
-        self.cache.insert(0, (result.key, result.text));
+        self.cache.insert(0, (result.key, result.lines));
         self.cache.truncate(HIGHLIGHT_CACHE_ENTRIES);
     }
 
@@ -203,7 +201,7 @@ impl SyntaxEngine {
         key: &HighlightCacheKey,
         start: usize,
         count: usize,
-    ) -> Vec<Line<'static>> {
+    ) -> Vec<StyledLine> {
         let stale = self
             .cache
             .iter()
@@ -212,7 +210,7 @@ impl SyntaxEngine {
                     && cached.language_key == key.language_key
                     && cached.theme_name == key.theme_name
             })
-            .map(|(_, text)| text);
+            .map(|(_, lines)| lines);
 
         let Some(stale) = stale else {
             return plain_window(buffer, start, count);
@@ -223,9 +221,9 @@ impl SyntaxEngine {
         (start..end)
             .map(|idx| {
                 let current = expanded_line(buffer, idx);
-                match stale.lines.get(idx) {
+                match stale.get(idx) {
                     Some(line) if line_matches(line, &current) => line.clone(),
-                    _ => Line::from(current),
+                    _ => StyledLine::from(current),
                 }
             })
             .collect()
@@ -346,9 +344,12 @@ fn highlight_worker(
         }
 
         // A cancelled parse has been superseded; its result is not worth sending.
-        if let Some(text) = highlighted
+        if let Some(lines) = highlighted
             && result_tx
-                .send(HighlightResult { key: job.key, text })
+                .send(HighlightResult {
+                    key: job.key,
+                    lines,
+                })
                 .is_err()
         {
             return;
@@ -369,6 +370,15 @@ fn drop_superseded(queue: &mut VecDeque<HighlightJob>) {
     *queue = kept;
 }
 
+/// Splits `source` into unstyled lines the way a plain-text render would show
+/// it, matching `str::lines` semantics (an empty string is one empty line).
+fn plain_lines(source: &str) -> Vec<StyledLine> {
+    if source.is_empty() {
+        return vec![StyledLine::raw("")];
+    }
+    source.lines().map(StyledLine::raw).collect()
+}
+
 /// Returns `None` when the parse was cancelled because a newer revision arrived.
 fn highlight_source(
     configs: &HighlightConfigs,
@@ -376,20 +386,20 @@ fn highlight_source(
     language_key: Option<&str>,
     theme: &Theme,
     cancel: &AtomicUsize,
-) -> Option<Text<'static>> {
+) -> Option<Vec<StyledLine>> {
     let Some(config) = configs.get(language_key) else {
-        return Some(expand_tabs(Text::from(source.to_string())));
+        return Some(expand_tabs(plain_lines(source)));
     };
 
     let mut highlighter = Highlighter::new();
     let events = match highlighter.highlight(config, source.as_bytes(), Some(cancel), |_| None) {
         Ok(events) => events,
         Err(tree_sitter_highlight::Error::Cancelled) => return None,
-        Err(_) => return Some(expand_tabs(Text::from(source.to_string()))),
+        Err(_) => return Some(expand_tabs(plain_lines(source))),
     };
 
     let mut style_stack = vec![Style::default()];
-    let mut lines: Vec<Line<'static>> = vec![Line::default()];
+    let mut lines: Vec<StyledLine> = vec![StyledLine::default()];
 
     for event in events {
         match event {
@@ -407,19 +417,19 @@ fn highlight_source(
                 push_segment(&mut lines, &source[start..end], style);
             }
             Err(tree_sitter_highlight::Error::Cancelled) => return None,
-            Err(_) => return Some(expand_tabs(Text::from(source.to_string()))),
+            Err(_) => return Some(expand_tabs(plain_lines(source))),
         }
     }
 
-    Some(expand_tabs(Text::from(lines)))
+    Some(expand_tabs(lines))
 }
 
 /// Unstyled render of a window of the buffer's current text.
-fn plain_window(buffer: &Buffer, start: usize, count: usize) -> Vec<Line<'static>> {
+fn plain_window(buffer: &Buffer, start: usize, count: usize) -> Vec<StyledLine> {
     let total = buffer.line_count();
     let end = start.saturating_add(count).min(total);
     (start..end)
-        .map(|idx| Line::from(expanded_line(buffer, idx)))
+        .map(|idx| StyledLine::from(expanded_line(buffer, idx)))
         .collect()
 }
 
@@ -448,10 +458,10 @@ fn expanded_line(buffer: &Buffer, line: usize) -> String {
 
 /// Whether an already-highlighted line still renders the given text, without
 /// joining its spans into a temporary string.
-fn line_matches(line: &Line<'static>, text: &str) -> bool {
+fn line_matches(line: &StyledLine, text: &str) -> bool {
     let mut rest = text;
     for span in &line.spans {
-        match rest.strip_prefix(span.content.as_ref()) {
+        match rest.strip_prefix(span.text.as_str()) {
             Some(remaining) => rest = remaining,
             None => return false,
         }
@@ -461,23 +471,18 @@ fn line_matches(line: &Line<'static>, text: &str) -> bool {
 
 const TAB_WIDTH: usize = 4;
 
-fn expand_tabs(text: Text<'static>) -> Text<'static> {
-    let lines = text
-        .lines
-        .into_iter()
-        .map(expand_tabs_in_line)
-        .collect::<Vec<_>>();
-    Text::from(lines)
+fn expand_tabs(lines: Vec<StyledLine>) -> Vec<StyledLine> {
+    lines.into_iter().map(expand_tabs_in_line).collect()
 }
 
-fn expand_tabs_in_line(line: Line<'static>) -> Line<'static> {
+fn expand_tabs_in_line(line: StyledLine) -> StyledLine {
     let mut visual_col = 0usize;
     let spans = line
         .spans
         .into_iter()
         .map(|span| {
             let mut expanded = String::new();
-            for ch in span.content.chars() {
+            for ch in span.text.chars() {
                 if ch == '\t' {
                     let width = (TAB_WIDTH - (visual_col % TAB_WIDTH)).max(1);
                     expanded.extend(std::iter::repeat_n(' ', width));
@@ -487,14 +492,10 @@ fn expand_tabs_in_line(line: Line<'static>) -> Line<'static> {
                     visual_col += UnicodeWidthChar::width(ch).unwrap_or(0);
                 }
             }
-            Span::styled(expanded, span.style)
+            StyledSpan::styled(expanded, span.style)
         })
         .collect::<Vec<_>>();
-    let mut out = Line::from(spans).style(line.style);
-    if let Some(alignment) = line.alignment {
-        out = out.alignment(alignment);
-    }
-    out
+    StyledLine { spans }
 }
 
 fn language_key(extension: Option<&str>) -> Option<&'static str> {
@@ -687,17 +688,17 @@ fn setup_json_config() -> Option<HighlightConfiguration> {
     Some(config)
 }
 
-fn push_segment(lines: &mut Vec<Line<'static>>, segment: &str, style: Style) {
+fn push_segment(lines: &mut Vec<StyledLine>, segment: &str, style: Style) {
     let mut parts = segment.split('\n').peekable();
     while let Some(part) = parts.next() {
         if !part.is_empty() {
-            let span = Span::styled(part.to_string(), style);
+            let span = StyledSpan::styled(part.to_string(), style);
             if let Some(last) = lines.last_mut() {
                 last.spans.push(span);
             }
         }
         if parts.peek().is_some() {
-            lines.push(Line::default());
+            lines.push(StyledLine::default());
         }
     }
 }
@@ -756,37 +757,37 @@ fn capture_name(index: usize) -> &'static str {
 
 fn capture_style(name: &str, theme: &Theme) -> Style {
     if name.starts_with("comment") {
-        return Style::default().fg(theme.syntax.comment.into());
+        return Style::default().fg(theme.syntax.comment);
     }
     if name.starts_with("keyword") {
-        return Style::default().fg(theme.syntax.keyword.into());
+        return Style::default().fg(theme.syntax.keyword);
     }
     if name.starts_with("string") {
-        return Style::default().fg(theme.syntax.string.into());
+        return Style::default().fg(theme.syntax.string);
     }
     if name.starts_with("type") {
-        return Style::default().fg(theme.syntax.ty.into());
+        return Style::default().fg(theme.syntax.ty);
     }
     if name.starts_with("function") {
-        return Style::default().fg(theme.syntax.function.into());
+        return Style::default().fg(theme.syntax.function);
     }
     if name.starts_with("constant") {
-        return Style::default().fg(theme.syntax.constant.into());
+        return Style::default().fg(theme.syntax.constant);
     }
     if name.starts_with("number") || name.starts_with("boolean") {
-        return Style::default().fg(theme.syntax.number.into());
+        return Style::default().fg(theme.syntax.number);
     }
     if name.starts_with("variable") {
-        return Style::default().fg(theme.syntax.variable.into());
+        return Style::default().fg(theme.syntax.variable);
     }
     if name.starts_with("tag") || name.starts_with("attribute") {
-        return Style::default().fg(theme.syntax.tag.into());
+        return Style::default().fg(theme.syntax.tag);
     }
     if name.starts_with("markup") || name.starts_with("text.") {
-        return Style::default().fg(theme.syntax.markup.into());
+        return Style::default().fg(theme.syntax.markup);
     }
     if name.starts_with("punctuation.special") {
-        return Style::default().fg(theme.syntax.punctuation_special.into());
+        return Style::default().fg(theme.syntax.punctuation_special);
     }
     Style::default()
 }
@@ -822,10 +823,10 @@ mod tests {
         syntax: &mut SyntaxEngine,
         buffer: &Buffer,
         extension: Option<&str>,
-    ) -> Text<'static> {
+    ) -> Vec<StyledLine> {
         syntax.highlight_buffer_lines(buffer, extension, 0, usize::MAX);
         syntax.wait_for_idle();
-        Text::from(syntax.highlight_buffer_lines(buffer, extension, 0, usize::MAX))
+        syntax.highlight_buffer_lines(buffer, extension, 0, usize::MAX)
     }
 
     #[test]
@@ -881,10 +882,10 @@ mod tests {
 
         let highlighted = highlight_all(&mut syntax, &buffer, Some("md"));
 
-        let rendered = highlighted.lines[0]
+        let rendered = highlighted[0]
             .spans
             .iter()
-            .map(|span| span.content.as_ref())
+            .map(|span| span.text.as_str())
             .collect::<String>();
         assert_eq!(rendered, "    - item");
     }
@@ -897,21 +898,21 @@ mod tests {
 
         let highlighted = highlight_all(&mut syntax, &buffer, Some("txt"));
 
-        let rendered = highlighted.lines[0]
+        let rendered = highlighted[0]
             .spans
             .iter()
-            .map(|span| span.content.as_ref())
+            .map(|span| span.text.as_str())
             .collect::<String>();
         assert_eq!(rendered, "a   b");
     }
 
-    fn rendered(lines: &[Line<'static>]) -> Vec<String> {
+    fn rendered(lines: &[StyledLine]) -> Vec<String> {
         lines
             .iter()
             .map(|line| {
                 line.spans
                     .iter()
-                    .map(|span| span.content.as_ref())
+                    .map(|span| span.text.as_str())
                     .collect::<String>()
             })
             .collect()
@@ -937,7 +938,7 @@ mod tests {
         syntax.highlight_buffer_lines(&buffer, Some("rs"), 0, 2);
         syntax.wait_for_idle();
         let styled = syntax.highlight_buffer_lines(&buffer, Some("rs"), 0, 2);
-        assert!(has_non_default_style(&Text::from(styled)));
+        assert!(has_non_default_style(&styled));
 
         // Edit the second line only; the first is untouched.
         buffer.text = Rope::from_str("fn main() {}\nfn other() { q\n");
@@ -982,15 +983,21 @@ mod tests {
 
     #[test]
     fn line_matches_compares_against_joined_spans() {
-        let line = Line::from(vec![Span::raw("let "), Span::raw("x"), Span::raw(" = 1;")]);
+        let line = StyledLine {
+            spans: vec![
+                StyledSpan::raw("let "),
+                StyledSpan::raw("x"),
+                StyledSpan::raw(" = 1;"),
+            ],
+        };
         assert!(line_matches(&line, "let x = 1;"));
         assert!(!line_matches(&line, "let x = 2;"));
         assert!(!line_matches(&line, "let x = 1"));
         assert!(!line_matches(&line, "let x = 1; "));
     }
 
-    fn has_non_default_style(text: &Text<'_>) -> bool {
-        text.lines
+    fn has_non_default_style(lines: &[StyledLine]) -> bool {
+        lines
             .iter()
             .flat_map(|line| line.spans.iter())
             .any(|span| span.style != Style::default())
