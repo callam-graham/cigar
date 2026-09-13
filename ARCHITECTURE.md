@@ -32,7 +32,25 @@ This design is Emacs-like in sharing one editor/application core across
 frontends, but it explicitly does **not** implement Emacs daemon/client behavior.
 There is no transport, serialization protocol, server process, or remote client.
 
-The current library still exposes the mature terminal application modules while
-the boundary is migrated incrementally. Crossterm and Ratatui remain dependencies
-of this package for that frontend; no GUI dependencies are present or pulled by
-the default terminal/server build.
+Terminal-rendering types no longer leak into shared domain code: themes
+(`theme.rs`), syntax highlighting (`syntax.rs`), keyboard input (`keys.rs`),
+and the embedded terminal emulator (`app::terminal`, the VT100/PTY screen
+model) are all built on neutral types in `style.rs`/`keys.rs`, independent of
+any rendering library. Only `ui.rs` (the actual Ratatui draw pass) and a
+handful of functions in `app::mod` (the Crossterm event loop and terminal
+setup/teardown) still touch Crossterm/Ratatui directly.
+
+That remaining surface is gated behind the `terminal-frontend` Cargo feature
+(`default = ["terminal-frontend"]`), so `cigar_core` can be built without
+pulling in Crossterm or Ratatui at all:
+
+```sh
+cargo check --locked --no-default-features --lib
+```
+
+CI runs this alongside the normal default-features build, so a change that
+accidentally reintroduces a Crossterm/Ratatui dependency into shared code
+fails the build. `portable-pty` (the embedded terminal's PTY spawner) is not
+gated the same way — it isn't a GUI/rendering dependency in the sense above,
+just a frontend-agnostic terminal-emulation dependency `cigar_core` is free
+to keep unconditionally.

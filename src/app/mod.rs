@@ -12,17 +12,22 @@ use crate::syntax::SyntaxEngine;
 use crate::text_metrics::char_col_to_screen_col;
 use crate::theme::{THEMES, Theme, default_theme, find_theme};
 use anyhow::Result;
+#[cfg(feature = "terminal-frontend")]
 use crossterm::event::{
     self, Event, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
     PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
+#[cfg(feature = "terminal-frontend")]
 use crossterm::execute;
+#[cfg(feature = "terminal-frontend")]
 use crossterm::terminal::{
     DisableLineWrap, EnableLineWrap, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
     enable_raw_mode, supports_keyboard_enhancement,
 };
 use ignore::WalkBuilder;
+#[cfg(feature = "terminal-frontend")]
 use ratatui::layout::Rect;
+#[cfg(feature = "terminal-frontend")]
 use ratatui::{
     Terminal,
     backend::{Backend, CrosstermBackend},
@@ -1155,6 +1160,7 @@ impl App {
         Ok(app)
     }
 
+    #[cfg(feature = "terminal-frontend")]
     pub fn run(&mut self) -> Result<()> {
         let mut terminal = setup_terminal()?;
         spawn_input_reader(self.app_event_tx.clone());
@@ -1163,6 +1169,7 @@ impl App {
         result.and(restore)
     }
 
+    #[cfg(feature = "terminal-frontend")]
     fn run_loop(&mut self, terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
         let mut needs_redraw = true;
         while self.running {
@@ -7157,6 +7164,7 @@ struct TerminalSetupState {
     keyboard_enhancement_pushed: bool,
 }
 
+#[cfg(feature = "terminal-frontend")]
 struct UiTerminalSession {
     terminal: Terminal<CrosstermBackend<Stdout>>,
     state: TerminalSetupState,
@@ -7191,6 +7199,7 @@ fn should_push_keyboard_enhancement(supported: bool) -> bool {
     supported
 }
 
+#[cfg(feature = "terminal-frontend")]
 fn unwind_terminal_setup(stdout: &mut Stdout, state: &TerminalSetupState) {
     for action in terminal_cleanup_actions(state) {
         match action {
@@ -7210,6 +7219,7 @@ fn unwind_terminal_setup(stdout: &mut Stdout, state: &TerminalSetupState) {
     }
 }
 
+#[cfg(feature = "terminal-frontend")]
 fn setup_terminal() -> Result<UiTerminalSession> {
     let mut state = TerminalSetupState::default();
     enable_raw_mode()?;
@@ -7264,6 +7274,7 @@ fn setup_terminal() -> Result<UiTerminalSession> {
 
 /// The one place a `crossterm` key event becomes the neutral [`crate::keys::KeyPress`]
 /// that the rest of the app (mode dispatch, macros) is built on.
+#[cfg(feature = "terminal-frontend")]
 fn map_key_event(key: KeyEvent) -> crate::keys::KeyPress {
     use crate::keys::{Key, KeyEventKind as NeutralKind, KeyModifiers as NeutralMods};
 
@@ -7305,6 +7316,7 @@ fn map_key_event(key: KeyEvent) -> crate::keys::KeyPress {
     }
 }
 
+#[cfg(feature = "terminal-frontend")]
 fn map_terminal_event(event: Event) -> Option<AppEvent> {
     match event {
         Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
@@ -7322,6 +7334,7 @@ fn map_terminal_event(event: Event) -> Option<AppEvent> {
     }
 }
 
+#[cfg(feature = "terminal-frontend")]
 fn spawn_input_reader(tx: Sender<AppEvent>) {
     std::thread::spawn(move || {
         loop {
@@ -7339,6 +7352,7 @@ fn spawn_input_reader(tx: Sender<AppEvent>) {
     });
 }
 
+#[cfg(feature = "terminal-frontend")]
 fn force_terminal_resize<B: Backend>(
     terminal: &mut Terminal<B>,
     width: u16,
@@ -7573,6 +7587,7 @@ fn find_literal_matches(buffer: &Buffer, needle: &str) -> Vec<(usize, usize)> {
     out
 }
 
+#[cfg(feature = "terminal-frontend")]
 fn restore_terminal(mut session: UiTerminalSession) -> Result<()> {
     let mut first_error = None;
 

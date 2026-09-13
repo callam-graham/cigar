@@ -28,6 +28,7 @@ jobs:
         run: |
           . "$HOME/.cargo/env"
           cargo check --locked --all-targets
+          cargo check --locked --no-default-features --lib
           cargo test --locked
           cargo build --locked --release --bin cigar
           cargo build --locked --release --bin cigar --target x86_64-pc-windows-gnu

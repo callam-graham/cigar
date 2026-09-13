@@ -13,6 +13,7 @@ pub mod style;
 pub mod syntax;
 pub mod text_metrics;
 pub mod theme;
+#[cfg(feature = "terminal-frontend")]
 pub mod ui;
 
 pub use app::{App, CommandId, CommandSpec};

@@ -11,20 +11,26 @@ path = "src/lib.rs"
 name = "cigar"
 path = "src/main.rs"
 
+[features]
+default = ["terminal-frontend"]
+# The Crossterm/Ratatui terminal UI. Off by default only for a `cigar_core`-only
+# build (e.g. `cargo check -p cigar --no-default-features --lib`).
+terminal-frontend = ["dep:crossterm", "dep:ratatui"]
+
 [dependencies]
 anyhow = "1.0.97"
-crossterm = "0.28.1"
+crossterm = { version = "0.28.1", optional = true }
 flate2 = "1.1.2"
 gix = { version = "0.81.0", features = ["status", "tree-editor"] }
 ignore = "0.4.24"
 lsp-types = "0.97.0"
 portable-pty = "0.9.0"
-ratatui = { version = "0.29.0", features = ["widget-calendar"] }
+ratatui = { version = "0.29.0", features = ["widget-calendar"], optional = true }
 regex = "1.12.2"
 ropey = "1.6.1"
 serde_json = "1.0.145"
 tar = "0.4.44"
-time = "0.3.11"
+time = { version = "0.3.11", features = ["local-offset"] }
 tree-sitter = "0.25"
 tree-sitter-highlight = "0.25"
 tree-sitter-html = "0.23.2"
