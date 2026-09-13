@@ -4922,17 +4922,18 @@ impl App {
             .map(TerminalSession::view)
     }
 
-    pub(crate) fn render_terminal_buffer(
+    pub(crate) fn terminal_visible_cells(
         &self,
         buffer_id: usize,
-        buf: &mut ratatui::buffer::Buffer,
-        area: ratatui::layout::Rect,
+        width: usize,
+        height: usize,
         start: usize,
         left: usize,
-    ) {
-        if let Some(session) = self.terminal_sessions.get(&buffer_id) {
-            session.render_into(buf, area, start, left);
-        }
+    ) -> Vec<Vec<Option<terminal::VisibleCell>>> {
+        self.terminal_sessions
+            .get(&buffer_id)
+            .map(|session| session.visible_cells(width, height, start, left))
+            .unwrap_or_default()
     }
 
     pub(crate) fn terminal_cursor_for_buffer(&self, buffer_id: usize) -> Option<(usize, usize)> {
@@ -7302,54 +7303,6 @@ fn map_key_event(key: KeyEvent) -> crate::keys::KeyPress {
         modifiers,
         kind,
     }
-}
-
-/// Reverse of [`map_key_event`]. Temporary: only `TerminalSession::send_key`
-/// still needs a `crossterm` key event, pending its own conversion to
-/// `KeyPress` (the terminal emulator's screen/PTY code has its own,
-/// larger migration away from `ratatui`/`crossterm` types).
-fn key_press_to_crossterm(key: crate::keys::KeyPress) -> KeyEvent {
-    use crate::keys::Key;
-
-    let code = match key.code {
-        Key::Char(ch) => crossterm::event::KeyCode::Char(ch),
-        Key::Enter => crossterm::event::KeyCode::Enter,
-        Key::Esc => crossterm::event::KeyCode::Esc,
-        Key::Backspace => crossterm::event::KeyCode::Backspace,
-        Key::Tab => crossterm::event::KeyCode::Tab,
-        Key::BackTab => crossterm::event::KeyCode::BackTab,
-        Key::Delete => crossterm::event::KeyCode::Delete,
-        Key::Insert => crossterm::event::KeyCode::Insert,
-        Key::Left => crossterm::event::KeyCode::Left,
-        Key::Right => crossterm::event::KeyCode::Right,
-        Key::Up => crossterm::event::KeyCode::Up,
-        Key::Down => crossterm::event::KeyCode::Down,
-        Key::Home => crossterm::event::KeyCode::Home,
-        Key::End => crossterm::event::KeyCode::End,
-        Key::PageUp => crossterm::event::KeyCode::PageUp,
-        Key::PageDown => crossterm::event::KeyCode::PageDown,
-        Key::F(n) => crossterm::event::KeyCode::F(n),
-        Key::Other => crossterm::event::KeyCode::Null,
-    };
-    let mut modifiers = KeyModifiers::NONE;
-    if key.modifiers.shift {
-        modifiers |= KeyModifiers::SHIFT;
-    }
-    if key.modifiers.ctrl {
-        modifiers |= KeyModifiers::CONTROL;
-    }
-    if key.modifiers.alt {
-        modifiers |= KeyModifiers::ALT;
-    }
-    if key.modifiers.super_ {
-        modifiers |= KeyModifiers::SUPER;
-    }
-    let kind = match key.kind {
-        crate::keys::KeyEventKind::Press => KeyEventKind::Press,
-        crate::keys::KeyEventKind::Repeat => KeyEventKind::Repeat,
-        crate::keys::KeyEventKind::Release => KeyEventKind::Release,
-    };
-    KeyEvent::new_with_kind(code, modifiers, kind)
 }
 
 fn map_terminal_event(event: Event) -> Option<AppEvent> {

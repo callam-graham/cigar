@@ -383,13 +383,26 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             frame.render_widget(Paragraph::new(Text::from(marker_lines)), gutter_area);
         }
         if app.editor.buffers[buffer_idx].is_terminal_mode() {
-            app.render_terminal_buffer(
+            let cells = app.terminal_visible_cells(
                 buffer_id,
-                frame.buffer_mut(),
-                text_area,
+                text_area.width as usize,
+                text_area.height as usize,
                 viewport_top,
                 viewport_left,
             );
+            let buf = frame.buffer_mut();
+            for (y_off, row) in cells.into_iter().enumerate() {
+                for (x_off, cell) in row.into_iter().enumerate() {
+                    let Some(cell) = cell else { continue };
+                    if let Some(target) = buf.cell_mut((
+                        text_area.x + x_off as u16,
+                        text_area.y + y_off as u16,
+                    )) {
+                        target.set_char(cell.ch);
+                        target.set_style(Style::from(cell.style));
+                    }
+                }
+            }
             if let Some((start, end)) = app.terminal_scrollback_selection(buffer_id) {
                 highlight_terminal_rows(
                     frame,

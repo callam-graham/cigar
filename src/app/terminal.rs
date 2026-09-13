@@ -10,15 +10,13 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
-use ratatui::buffer::Buffer as FrameBuffer;
-use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
-#[cfg(test)]
-use ratatui::text::{Line, Span};
 
 use crate::app::AppEvent;
+use crate::keys::{Key, KeyEventKind, KeyModifiers, KeyPress};
+use crate::style::{Color, Style};
+#[cfg(test)]
+use crate::style::{StyledLine, StyledSpan};
 
 const DEFAULT_TERMINAL_ROWS: u16 = 24;
 const DEFAULT_TERMINAL_COLS: u16 = 80;
@@ -66,6 +64,14 @@ impl Default for TerminalCell {
             style: TerminalStyleState::default(),
         }
     }
+}
+
+/// One rendered terminal cell, frontend-neutral. A frontend paints these
+/// itself; the terminal emulator has no rendering-library dependency.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VisibleCell {
+    pub ch: char,
+    pub style: Style,
 }
 
 struct TerminalScreen {
@@ -242,7 +248,7 @@ impl ScreenState {
     }
 
     #[cfg(test)]
-    fn rendered_row(&self, row: usize) -> Line<'static> {
+    fn rendered_row(&self, row: usize) -> StyledLine {
         let cells = self
             .cells
             .get(row)
@@ -466,7 +472,7 @@ impl TerminalScreen {
     }
 
     #[cfg(test)]
-    fn render_lines(&self, start: usize, count: usize) -> Vec<Line<'static>> {
+    fn render_lines(&self, start: usize, count: usize) -> Vec<StyledLine> {
         if count == 0 {
             return Vec::new();
         }
@@ -1140,7 +1146,7 @@ impl TerminalSession {
         self.last_view = self.screen.view();
     }
 
-    pub fn send_key(&mut self, key: KeyEvent) -> Result<()> {
+    pub fn send_key(&mut self, key: KeyPress) -> Result<()> {
         let bytes = encode_key(key);
         if bytes.is_empty() {
             return Ok(());
@@ -1235,8 +1241,17 @@ impl TerminalSession {
         self.screen.plain_lines(start, count)
     }
 
-    pub fn render_into(&self, buf: &mut FrameBuffer, area: Rect, start: usize, left: usize) {
-        self.screen.render_into(buf, area, start, left);
+    /// Returns the requested viewport as a `height`-by-`width` grid, row
+    /// major; `None` marks a cell a frontend need not redraw (blank with no
+    /// styling).
+    pub fn visible_cells(
+        &self,
+        width: usize,
+        height: usize,
+        start: usize,
+        left: usize,
+    ) -> Vec<Vec<Option<VisibleCell>>> {
+        self.screen.visible_cells(width, height, start, left)
     }
 
     pub fn exited(&self) -> bool {
@@ -1281,9 +1296,15 @@ impl Drop for TerminalSession {
 }
 
 impl TerminalScreen {
-    fn render_into(&self, buf: &mut FrameBuffer, area: Rect, start: usize, left: usize) {
-        if area.width == 0 || area.height == 0 {
-            return;
+    fn visible_cells(
+        &self,
+        width: usize,
+        height: usize,
+        start: usize,
+        left: usize,
+    ) -> Vec<Vec<Option<VisibleCell>>> {
+        if width == 0 || height == 0 {
+            return Vec::new();
         }
         let visible_end = self.visible_end();
         let scrollback_len = if self.alternate_active {
@@ -1292,38 +1313,40 @@ impl TerminalScreen {
             self.scrollback.len()
         };
         let current = self.current();
-        for y_off in 0..area.height as usize {
-            let row_index = start + y_off;
-            let terminal_row = if !self.alternate_active && row_index < scrollback_len {
-                Some(self.scrollback[row_index].as_slice())
-            } else {
-                let visible_row = row_index.saturating_sub(scrollback_len);
-                if visible_row < visible_end {
-                    current.cells.get(visible_row).map(|row| {
-                        let end = trimmed_row_len(row);
-                        &row[..end]
-                    })
+        (0..height)
+            .map(|y_off| {
+                let row_index = start + y_off;
+                let terminal_row = if !self.alternate_active && row_index < scrollback_len {
+                    Some(self.scrollback[row_index].as_slice())
                 } else {
-                    None
-                }
-            };
-            let Some(row) = terminal_row else {
-                continue;
-            };
-            for x_off in 0..area.width as usize {
-                let col = left + x_off;
-                let Some(cell) = row.get(col).copied() else {
-                    continue;
+                    let visible_row = row_index.saturating_sub(scrollback_len);
+                    if visible_row < visible_end {
+                        current.cells.get(visible_row).map(|row| {
+                            let end = trimmed_row_len(row);
+                            &row[..end]
+                        })
+                    } else {
+                        None
+                    }
                 };
-                if cell.ch == ' ' && cell.style == TerminalStyleState::default() {
-                    continue;
-                }
-                if let Some(target) = buf.cell_mut((area.x + x_off as u16, area.y + y_off as u16)) {
-                    target.set_char(cell.ch);
-                    target.set_style(ratatui_style(cell.style));
-                }
-            }
-        }
+                let Some(row) = terminal_row else {
+                    return vec![None; width];
+                };
+                (0..width)
+                    .map(|x_off| {
+                        let col = left + x_off;
+                        let cell = row.get(col).copied()?;
+                        if cell.ch == ' ' && cell.style == TerminalStyleState::default() {
+                            return None;
+                        }
+                        Some(VisibleCell {
+                            ch: cell.ch,
+                            style: cell_style(cell.style),
+                        })
+                    })
+                    .collect()
+            })
+            .collect()
     }
 }
 
@@ -1400,42 +1423,42 @@ pub fn terminal_exited_state(buffer: &mut crate::editor::Buffer, exited: bool) {
     }
 }
 
-pub fn encode_key(key: KeyEvent) -> Vec<u8> {
+pub fn encode_key(key: KeyPress) -> Vec<u8> {
     if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
         return Vec::new();
     }
 
     let mut out = Vec::new();
     if key.modifiers.contains(KeyModifiers::ALT)
-        && !matches!(key.code, KeyCode::Esc)
+        && !matches!(key.code, Key::Esc)
         && !key.modifiers.contains(KeyModifiers::CONTROL)
     {
         out.push(0x1b);
     }
 
     match key.code {
-        KeyCode::Backspace => out.push(0x7f),
-        KeyCode::Enter => out.push(b'\r'),
-        KeyCode::Left if key.modifiers.contains(KeyModifiers::CONTROL) => {
+        Key::Backspace => out.push(0x7f),
+        Key::Enter => out.push(b'\r'),
+        Key::Left if key.modifiers.contains(KeyModifiers::CONTROL) => {
             encode_ctrl_arrow(&mut out, b'D', key.modifiers)
         }
-        KeyCode::Right if key.modifiers.contains(KeyModifiers::CONTROL) => {
+        Key::Right if key.modifiers.contains(KeyModifiers::CONTROL) => {
             encode_ctrl_arrow(&mut out, b'C', key.modifiers)
         }
-        KeyCode::Left => out.extend_from_slice(b"\x1b[D"),
-        KeyCode::Right => out.extend_from_slice(b"\x1b[C"),
-        KeyCode::Up => out.extend_from_slice(b"\x1b[A"),
-        KeyCode::Down => out.extend_from_slice(b"\x1b[B"),
-        KeyCode::Home => out.extend_from_slice(b"\x1b[H"),
-        KeyCode::End => out.extend_from_slice(b"\x1b[F"),
-        KeyCode::PageUp => out.extend_from_slice(b"\x1b[5~"),
-        KeyCode::PageDown => out.extend_from_slice(b"\x1b[6~"),
-        KeyCode::Tab => out.push(b'\t'),
-        KeyCode::BackTab => out.extend_from_slice(b"\x1b[Z"),
-        KeyCode::Delete => out.extend_from_slice(b"\x1b[3~"),
-        KeyCode::Insert => out.extend_from_slice(b"\x1b[2~"),
-        KeyCode::Esc => out.push(0x1b),
-        KeyCode::Char(ch) => {
+        Key::Left => out.extend_from_slice(b"\x1b[D"),
+        Key::Right => out.extend_from_slice(b"\x1b[C"),
+        Key::Up => out.extend_from_slice(b"\x1b[A"),
+        Key::Down => out.extend_from_slice(b"\x1b[B"),
+        Key::Home => out.extend_from_slice(b"\x1b[H"),
+        Key::End => out.extend_from_slice(b"\x1b[F"),
+        Key::PageUp => out.extend_from_slice(b"\x1b[5~"),
+        Key::PageDown => out.extend_from_slice(b"\x1b[6~"),
+        Key::Tab => out.push(b'\t'),
+        Key::BackTab => out.extend_from_slice(b"\x1b[Z"),
+        Key::Delete => out.extend_from_slice(b"\x1b[3~"),
+        Key::Insert => out.extend_from_slice(b"\x1b[2~"),
+        Key::Esc => out.push(0x1b),
+        Key::Char(ch) => {
             if key.modifiers.contains(KeyModifiers::CONTROL) {
                 if let Some(control) = control_char(ch) {
                     out.push(control);
@@ -1498,30 +1521,30 @@ fn plain_terminal_row(row: &[TerminalCell]) -> String {
 }
 
 #[cfg(test)]
-fn render_terminal_row(row: &[TerminalCell]) -> Line<'static> {
+fn render_terminal_row(row: &[TerminalCell]) -> StyledLine {
     if row.is_empty() {
-        return Line::default();
+        return StyledLine::default();
     }
     let mut spans = Vec::new();
     let mut current_style = row[0].style;
     let mut buf = String::new();
     for cell in row {
         if cell.style != current_style {
-            spans.push(Span::styled(
+            spans.push(StyledSpan::styled(
                 std::mem::take(&mut buf),
-                ratatui_style(current_style),
+                cell_style(current_style),
             ));
             current_style = cell.style;
         }
         buf.push(cell.ch);
     }
     if !buf.is_empty() {
-        spans.push(Span::styled(buf, ratatui_style(current_style)));
+        spans.push(StyledSpan::styled(buf, cell_style(current_style)));
     }
-    Line::from(spans)
+    StyledLine { spans }
 }
 
-fn ratatui_style(style: TerminalStyleState) -> Style {
+fn cell_style(style: TerminalStyleState) -> Style {
     let (fg, bg) = if style.reverse {
         (style.bg, style.fg)
     } else {
@@ -1534,18 +1557,10 @@ fn ratatui_style(style: TerminalStyleState) -> Style {
     if let Some(bg) = bg {
         out = out.bg(bg);
     }
-    if style.bold {
-        out = out.add_modifier(Modifier::BOLD);
-    }
-    if style.dim {
-        out = out.add_modifier(Modifier::DIM);
-    }
-    if style.italic {
-        out = out.add_modifier(Modifier::ITALIC);
-    }
-    if style.underlined {
-        out = out.add_modifier(Modifier::UNDERLINED);
-    }
+    out.bold = style.bold;
+    out.dim = style.dim;
+    out.italic = style.italic;
+    out.underline = style.underlined;
     out
 }
 
@@ -1645,20 +1660,20 @@ mod tests {
 
     #[test]
     fn ctrl_c_encodes_sigint() {
-        let bytes = encode_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        let bytes = encode_key(KeyPress::new(Key::Char('c'), KeyModifiers::CONTROL));
         assert_eq!(bytes, vec![0x03]);
     }
 
     #[test]
     fn alt_char_encodes_escape_prefix() {
-        let bytes = encode_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
+        let bytes = encode_key(KeyPress::new(Key::Char('x'), KeyModifiers::ALT));
         assert_eq!(bytes, b"\x1bx".to_vec());
     }
 
     #[test]
     fn ctrl_horizontal_arrows_encode_word_movement() {
-        let left = encode_key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
-        let right = encode_key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL));
+        let left = encode_key(KeyPress::new(Key::Left, KeyModifiers::CONTROL));
+        let right = encode_key(KeyPress::new(Key::Right, KeyModifiers::CONTROL));
 
         assert_eq!(left, b"\x1b[1;5D".to_vec());
         assert_eq!(right, b"\x1b[1;5C".to_vec());
@@ -1666,16 +1681,16 @@ mod tests {
 
     #[test]
     fn ctrl_horizontal_arrows_preserve_shift_and_alt_modifiers() {
-        let ctrl_shift = encode_key(KeyEvent::new(
-            KeyCode::Left,
+        let ctrl_shift = encode_key(KeyPress::new(
+            Key::Left,
             KeyModifiers::CONTROL | KeyModifiers::SHIFT,
         ));
-        let ctrl_alt = encode_key(KeyEvent::new(
-            KeyCode::Right,
+        let ctrl_alt = encode_key(KeyPress::new(
+            Key::Right,
             KeyModifiers::CONTROL | KeyModifiers::ALT,
         ));
-        let ctrl_alt_shift = encode_key(KeyEvent::new(
-            KeyCode::Left,
+        let ctrl_alt_shift = encode_key(KeyPress::new(
+            Key::Left,
             KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT,
         ));
 
@@ -1686,9 +1701,9 @@ mod tests {
 
     #[test]
     fn horizontal_arrow_encoding_preserves_existing_non_control_behavior() {
-        let plain = encode_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
-        let shifted = encode_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
-        let alt = encode_key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT));
+        let plain = encode_key(KeyPress::new(Key::Left, KeyModifiers::NONE));
+        let shifted = encode_key(KeyPress::new(Key::Right, KeyModifiers::SHIFT));
+        let alt = encode_key(KeyPress::new(Key::Left, KeyModifiers::ALT));
 
         assert_eq!(plain, b"\x1b[D".to_vec());
         assert_eq!(shifted, b"\x1b[C".to_vec());
@@ -1698,11 +1713,11 @@ mod tests {
     #[test]
     fn enhanced_keyboard_event_kinds_forward_press_and_repeat_only() {
         let press =
-            KeyEvent::new_with_kind(KeyCode::Right, KeyModifiers::CONTROL, KeyEventKind::Press);
+            KeyPress::new_with_kind(Key::Right, KeyModifiers::CONTROL, KeyEventKind::Press);
         let repeat =
-            KeyEvent::new_with_kind(KeyCode::Right, KeyModifiers::CONTROL, KeyEventKind::Repeat);
+            KeyPress::new_with_kind(Key::Right, KeyModifiers::CONTROL, KeyEventKind::Repeat);
         let release =
-            KeyEvent::new_with_kind(KeyCode::Right, KeyModifiers::CONTROL, KeyEventKind::Release);
+            KeyPress::new_with_kind(Key::Right, KeyModifiers::CONTROL, KeyEventKind::Release);
 
         assert_eq!(encode_key(press), b"\x1b[1;5C".to_vec());
         assert_eq!(encode_key(repeat), b"\x1b[1;5C".to_vec());
@@ -1715,7 +1730,7 @@ mod tests {
         screen.process(b"hello\rxy");
         let view = screen.view();
         let lines = screen.render_lines(0, 1);
-        assert_eq!(lines[0].spans[0].content.as_ref(), "xyllo");
+        assert_eq!(lines[0].spans[0].text.as_str(), "xyllo");
         assert_eq!((view.cursor_row, view.cursor_col), (0, 2));
     }
 
@@ -1724,7 +1739,7 @@ mod tests {
         let mut screen = TerminalScreen::new(4, 8);
         screen.process(b"main\x1b[?1049halt\x1b[?1049l");
         let lines = screen.render_lines(0, 1);
-        assert_eq!(lines[0].spans[0].content.as_ref(), "main");
+        assert_eq!(lines[0].spans[0].text.as_str(), "main");
     }
 
     #[test]
@@ -1763,7 +1778,7 @@ mod tests {
         let mut screen = TerminalScreen::new(4, 12);
         screen.process(b"\x1b]0;title\x1b\\prompt");
         let lines = screen.render_lines(0, 1);
-        assert_eq!(lines[0].spans[0].content.as_ref(), "prompt");
+        assert_eq!(lines[0].spans[0].text.as_str(), "prompt");
     }
 
     #[test]
@@ -1787,7 +1802,7 @@ mod tests {
                 .map(|line| {
                     line.spans
                         .iter()
-                        .map(|span| span.content.as_ref())
+                        .map(|span| span.text.as_str())
                         .collect::<String>()
                 })
                 .collect::<Vec<_>>()
@@ -1804,7 +1819,7 @@ mod tests {
                 screen.process(&text.as_bytes()[..split]);
                 screen.process(&text.as_bytes()[split..]);
                 let lines = screen.render_lines(0, 1);
-                assert_eq!(lines[0].spans[0].content.as_ref(), text, "split {split}");
+                assert_eq!(lines[0].spans[0].text.as_str(), text, "split {split}");
             }
         }
     }
@@ -1874,7 +1889,7 @@ mod tests {
         screen.process(b"\x1b[31mred\x1b[0m plain");
         let lines = screen.render_lines(0, 1);
         assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].spans[0].content.as_ref(), "red");
+        assert_eq!(lines[0].spans[0].text.as_str(), "red");
         assert_eq!(lines[0].spans[0].style.fg, Some(Color::Red));
     }
 
@@ -1885,8 +1900,8 @@ mod tests {
         let lines = screen.render_lines(1, 2);
 
         assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0].spans[0].content.as_ref(), "two");
-        assert_eq!(lines[1].spans[0].content.as_ref(), "three");
+        assert_eq!(lines[0].spans[0].text.as_str(), "two");
+        assert_eq!(lines[1].spans[0].text.as_str(), "three");
     }
 
     #[test]
@@ -1897,8 +1912,8 @@ mod tests {
         let view = screen.view();
         let lines = screen.render_lines(0, 2);
         assert_eq!((view.cursor_row, view.cursor_col), (1, 3));
-        assert_eq!(lines[0].spans[0].content.as_ref(), "one");
-        assert_eq!(lines[1].spans[0].content.as_ref(), "two");
+        assert_eq!(lines[0].spans[0].text.as_str(), "one");
+        assert_eq!(lines[1].spans[0].text.as_str(), "two");
     }
 
     #[test]
@@ -1910,10 +1925,10 @@ mod tests {
         screen.process(b"\n");
 
         let lines = screen.render_lines(0, 5);
-        assert_eq!(lines[0].spans[0].content.as_ref(), "top1");
-        assert_eq!(lines[1].spans[0].content.as_ref(), "top3");
-        assert_eq!(lines[2].spans[0].content.as_ref(), "top4");
-        assert_eq!(lines[3].spans[0].content.as_ref(), "top5");
+        assert_eq!(lines[0].spans[0].text.as_str(), "top1");
+        assert_eq!(lines[1].spans[0].text.as_str(), "top3");
+        assert_eq!(lines[2].spans[0].text.as_str(), "top4");
+        assert_eq!(lines[3].spans[0].text.as_str(), "top5");
     }
 
     #[test]
@@ -2117,18 +2132,16 @@ mod tests {
         let payload = benchmark_payload(workload, lines, cols, viewport_rows);
         let mut screen = TerminalScreen::new(viewport_rows as u16, cols as u16);
         screen.process(&payload);
-        let area = Rect::new(0, 0, cols as u16, viewport_rows as u16);
         let start = Instant::now();
         let mut checksum = 0usize;
         for _ in 0..iterations {
-            let mut buf = FrameBuffer::empty(area);
-            screen.render_into(&mut buf, area, 0, 0);
-            checksum ^= buf.content().len();
+            let cells = screen.visible_cells(cols, viewport_rows, 0, 0);
+            checksum ^= cells.iter().flatten().filter(|cell| cell.is_some()).count();
             checksum ^= screen.view().line_count;
         }
         let elapsed = start.elapsed();
-        let cells_per_s = (area.width as usize * area.height as usize * iterations) as f64
-            / elapsed.as_secs_f64();
+        let cells_per_s =
+            (cols * viewport_rows * iterations) as f64 / elapsed.as_secs_f64();
         println!(
             "terminal render benchmark [{}]: {:.0} cells/s over {} frames in {:?} (checksum {})",
             benchmark_label(workload),
@@ -2159,7 +2172,6 @@ mod tests {
         )
         .expect("spawn benchmark terminal");
 
-        let area = Rect::new(0, 0, cols as u16, viewport_rows as u16);
         let start = Instant::now();
         let mut frame_count = 0usize;
         let mut idle_polls = 0usize;
@@ -2168,9 +2180,8 @@ mod tests {
         loop {
             let changed = session.poll(usize::MAX);
             if changed {
-                let mut buf = FrameBuffer::empty(area);
-                session.render_into(&mut buf, area, 0, 0);
-                checksum ^= buf.content().len();
+                let cells = session.visible_cells(cols, viewport_rows, 0, 0);
+                checksum ^= cells.iter().flatten().filter(|cell| cell.is_some()).count();
                 checksum ^= session.view().line_count;
                 frame_count += 1;
                 idle_polls = 0;

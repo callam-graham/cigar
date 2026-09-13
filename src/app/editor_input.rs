@@ -651,7 +651,7 @@ impl App {
             self.status = "Terminal session is not available".to_string();
             return;
         };
-        match session.send_key(key_press_to_crossterm(key)) {
+        match session.send_key(key) {
             Ok(()) => self.status.clear(),
             Err(err) => self.status = format!("Terminal input failed: {err}"),
         }
