@@ -1,4 +1,4 @@
-use ratatui::style::Color;
+use crate::style::Color;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {

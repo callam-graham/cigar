@@ -21,9 +21,35 @@ use crate::editor::{
 use crate::text_metrics::char_col_to_screen_col;
 const EDITOR_HORIZONTAL_PADDING: u16 = 1;
 
+impl From<crate::style::Color> for Color {
+    fn from(color: crate::style::Color) -> Self {
+        match color {
+            crate::style::Color::Reset => Color::Reset,
+            crate::style::Color::Black => Color::Black,
+            crate::style::Color::Red => Color::Red,
+            crate::style::Color::Green => Color::Green,
+            crate::style::Color::Yellow => Color::Yellow,
+            crate::style::Color::Blue => Color::Blue,
+            crate::style::Color::Magenta => Color::Magenta,
+            crate::style::Color::Cyan => Color::Cyan,
+            crate::style::Color::Gray => Color::Gray,
+            crate::style::Color::DarkGray => Color::DarkGray,
+            crate::style::Color::LightRed => Color::LightRed,
+            crate::style::Color::LightGreen => Color::LightGreen,
+            crate::style::Color::LightYellow => Color::LightYellow,
+            crate::style::Color::LightBlue => Color::LightBlue,
+            crate::style::Color::LightMagenta => Color::LightMagenta,
+            crate::style::Color::LightCyan => Color::LightCyan,
+            crate::style::Color::White => Color::White,
+            crate::style::Color::Rgb(r, g, b) => Color::Rgb(r, g, b),
+            crate::style::Color::Indexed(i) => Color::Indexed(i),
+        }
+    }
+}
+
 pub fn draw(frame: &mut Frame, app: &mut App) {
     frame.render_widget(
-        Block::default().style(Style::default().bg(app.theme.ui.editor_bg)),
+        Block::default().style(Style::default().bg(app.theme.ui.editor_bg.into())),
         frame.area(),
     );
 
@@ -96,9 +122,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     for (pane_idx, pane_area) in pane_areas.iter().copied().enumerate() {
         let content_area = if pane_count > 1 {
             let border_style = if pane_idx == active_pane {
-                Style::default().fg(app.theme.ui.gutter_current)
+                Style::default().fg(app.theme.ui.gutter_current.into())
             } else {
-                Style::default().fg(app.theme.ui.gutter_other)
+                Style::default().fg(app.theme.ui.gutter_other.into())
             };
             let pane_block = Block::default()
                 .borders(Borders::ALL)
@@ -285,10 +311,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 };
                 let gutter_style = if line_idx == cursor_line {
                     Style::default()
-                        .fg(app.theme.ui.gutter_current)
+                        .fg(app.theme.ui.gutter_current.into())
                         .add_modifier(Modifier::BOLD)
                 } else {
-                    Style::default().fg(app.theme.ui.gutter_other)
+                    Style::default().fg(app.theme.ui.gutter_other.into())
                 };
                 gutter_lines.push(Line::from(Span::styled(
                     format!(
@@ -334,7 +360,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                     viewport_top,
                     start,
                     end,
-                    app.theme.ui.selection_bg,
+                    app.theme.ui.selection_bg.into(),
                 );
             }
         } else {
@@ -352,7 +378,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 viewport_top,
                 viewport_left,
                 text_area,
-                app.theme.ui.selection_bg,
+                app.theme.ui.selection_bg.into(),
             );
             draw_ranges_overlay(
                 frame,
@@ -361,7 +387,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 viewport_top,
                 viewport_left,
                 text_area,
-                app.theme.ui.jump_hint_bg,
+                app.theme.ui.jump_hint_bg.into(),
             );
             draw_secondary_cursors(
                 frame,
@@ -370,8 +396,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 viewport_left,
                 text_area,
                 buffer.secondary_cursors(),
-                app.theme.ui.secondary_cursor_bg,
-                app.theme.ui.secondary_cursor_fg,
+                app.theme.ui.secondary_cursor_bg.into(),
+                app.theme.ui.secondary_cursor_fg.into(),
             );
             if buffer.is_text_mode() && buffer.id == app.editor.current().id {
                 draw_inline_lsp_annotations(
@@ -412,7 +438,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             let block = Block::default()
                 .title("Preview")
                 .borders(Borders::LEFT)
-                .border_style(Style::default().fg(app.theme.ui.gutter_other));
+                .border_style(Style::default().fg(app.theme.ui.gutter_other.into()));
             let inner = block.inner(preview_area);
             frame.render_widget(block, preview_area);
             let preview = app
@@ -455,12 +481,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         dired_sort,
         dired_filter,
     );
-    let status_style = Style::default().fg(app.theme.ui.gutter_current);
+    let status_style = Style::default().fg(app.theme.ui.gutter_current.into());
     let status_block = Block::default()
         .borders(Borders::ALL)
         .title("Status")
         .style(status_style)
-        .border_style(Style::default().fg(app.theme.ui.minibuffer_annotation));
+        .border_style(Style::default().fg(app.theme.ui.minibuffer_annotation.into()));
     frame.render_widget(status_block, status_area);
     let status_inner = Block::default().borders(Borders::ALL).inner(status_area);
     let status_cols = Layout::default()
@@ -527,8 +553,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                         let selected = idx == app.minibuffer.selected;
                         let style = if selected {
                             Style::default()
-                                .fg(app.theme.ui.minibuffer_selected_fg)
-                                .bg(app.theme.ui.minibuffer_selected_bg)
+                                .fg(app.theme.ui.minibuffer_selected_fg.into())
+                                .bg(app.theme.ui.minibuffer_selected_bg.into())
                                 .add_modifier(Modifier::BOLD)
                         } else {
                             Style::default()
@@ -542,7 +568,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                                     if selected {
                                         style
                                     } else {
-                                        Style::default().fg(app.theme.ui.minibuffer_annotation)
+                                        Style::default().fg(app.theme.ui.minibuffer_annotation.into())
                                     },
                                 ),
                             ]);
@@ -556,7 +582,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                                     if selected {
                                         style
                                     } else {
-                                        Style::default().fg(app.theme.ui.minibuffer_annotation)
+                                        Style::default().fg(app.theme.ui.minibuffer_annotation.into())
                                     },
                                 ),
                             ]);
@@ -583,8 +609,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                         let selected = idx == app.minibuffer.selected;
                         let style = if selected {
                             Style::default()
-                                .fg(app.theme.ui.minibuffer_selected_fg)
-                                .bg(app.theme.ui.minibuffer_selected_bg)
+                                .fg(app.theme.ui.minibuffer_selected_fg.into())
+                                .bg(app.theme.ui.minibuffer_selected_bg.into())
                                 .add_modifier(Modifier::BOLD)
                         } else {
                             Style::default()
@@ -597,7 +623,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                                 if selected {
                                     style
                                 } else {
-                                    Style::default().fg(app.theme.ui.minibuffer_annotation)
+                                    Style::default().fg(app.theme.ui.minibuffer_annotation.into())
                                 },
                             ),
                         ]);
@@ -719,7 +745,7 @@ fn draw_git_destructive_confirmation(frame: &mut Frame, app: &App, lines: &[Stri
     let block = Block::default()
         .title(" Confirm destructive Git operation ")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(app.theme.ui.git_removed));
+        .border_style(Style::default().fg(app.theme.ui.git_removed.into()));
     frame.render_widget(
         Paragraph::new(lines.join("\n"))
             .block(block)
@@ -741,7 +767,7 @@ fn dired_text(app: &App, entries: &[DiredEntry], cursor_line: usize) -> Text<'st
     if rows.is_empty() {
         return Text::from(Line::from(Span::styled(
             "(empty)",
-            Style::default().fg(app.theme.ui.gutter_other),
+            Style::default().fg(app.theme.ui.gutter_other.into()),
         )));
     }
 
@@ -751,8 +777,8 @@ fn dired_text(app: &App, entries: &[DiredEntry], cursor_line: usize) -> Text<'st
         .map(|(idx, row)| {
             let row_style = if idx == cursor_line {
                 Style::default()
-                    .fg(app.theme.ui.minibuffer_selected_fg)
-                    .bg(app.theme.ui.minibuffer_selected_bg)
+                    .fg(app.theme.ui.minibuffer_selected_fg.into())
+                    .bg(app.theme.ui.minibuffer_selected_bg.into())
             } else {
                 Style::default()
             };
@@ -761,7 +787,7 @@ fn dired_text(app: &App, entries: &[DiredEntry], cursor_line: usize) -> Text<'st
                 Span::styled(
                     row.mark.to_string(),
                     Style::default()
-                        .fg(app.theme.ui.gutter_other)
+                        .fg(app.theme.ui.gutter_other.into())
                         .patch(row_style),
                 ),
                 Span::raw(" "),
@@ -773,7 +799,7 @@ fn dired_text(app: &App, entries: &[DiredEntry], cursor_line: usize) -> Text<'st
                 spans.push(Span::styled(
                     details,
                     Style::default()
-                        .fg(app.theme.ui.minibuffer_annotation)
+                        .fg(app.theme.ui.minibuffer_annotation.into())
                         .patch(row_style),
                 ));
             }
@@ -788,7 +814,7 @@ fn agenda_text(app: &App, rows: &[AgendaRow], cursor_line: usize) -> Text<'stati
     if rows.is_empty() {
         return Text::from(Line::from(Span::styled(
             "(no pending tasks)",
-            Style::default().fg(app.theme.ui.gutter_other),
+            Style::default().fg(app.theme.ui.gutter_other.into()),
         )));
     }
 
@@ -798,8 +824,8 @@ fn agenda_text(app: &App, rows: &[AgendaRow], cursor_line: usize) -> Text<'stati
         .map(|(idx, row)| {
             let row_style = if idx == cursor_line {
                 Style::default()
-                    .fg(app.theme.ui.minibuffer_selected_fg)
-                    .bg(app.theme.ui.minibuffer_selected_bg)
+                    .fg(app.theme.ui.minibuffer_selected_fg.into())
+                    .bg(app.theme.ui.minibuffer_selected_bg.into())
             } else {
                 Style::default()
             };
@@ -807,7 +833,7 @@ fn agenda_text(app: &App, rows: &[AgendaRow], cursor_line: usize) -> Text<'stati
                 AgendaRow::Header(category) => Line::from(Span::styled(
                     category.clone(),
                     Style::default()
-                        .fg(app.theme.syntax.markup)
+                        .fg(app.theme.syntax.markup.into())
                         .add_modifier(Modifier::BOLD)
                         .patch(row_style),
                 ))
@@ -832,7 +858,7 @@ fn agenda_text(app: &App, rows: &[AgendaRow], cursor_line: usize) -> Text<'stati
                         Span::styled(
                             format!("{due:<10} "),
                             Style::default()
-                                .fg(app.theme.syntax.constant)
+                                .fg(app.theme.syntax.constant.into())
                                 .patch(done_style)
                                 .patch(row_style),
                         ),
@@ -842,14 +868,14 @@ fn agenda_text(app: &App, rows: &[AgendaRow], cursor_line: usize) -> Text<'stati
                                 crate::app::agenda::agenda_priority_label(task.priority)
                             ),
                             Style::default()
-                                .fg(app.theme.syntax.keyword)
+                                .fg(app.theme.syntax.keyword.into())
                                 .patch(done_style)
                                 .patch(row_style),
                         ),
                         Span::styled(
                             format!("{:<13} ", task.category),
                             Style::default()
-                                .fg(app.theme.syntax.ty)
+                                .fg(app.theme.syntax.ty.into())
                                 .patch(done_style)
                                 .patch(row_style),
                         ),
@@ -861,7 +887,7 @@ fn agenda_text(app: &App, rows: &[AgendaRow], cursor_line: usize) -> Text<'stati
                         Span::styled(
                             format!("[{link}]"),
                             Style::default()
-                                .fg(app.theme.ui.minibuffer_annotation)
+                                .fg(app.theme.ui.minibuffer_annotation.into())
                                 .patch(done_style)
                                 .patch(row_style),
                         ),
@@ -885,7 +911,7 @@ fn git_status_lines(
     if state.visible_row_indices.is_empty() {
         return vec![Line::from(Span::styled(
             "(no git changes)",
-            Style::default().fg(app.theme.ui.gutter_other),
+            Style::default().fg(app.theme.ui.gutter_other.into()),
         ))];
     }
 
@@ -898,8 +924,8 @@ fn git_status_lines(
             let row = &state.rows[*row_idx];
             let row_style = if idx == cursor_line {
                 Style::default()
-                    .fg(app.theme.ui.minibuffer_selected_fg)
-                    .bg(app.theme.ui.minibuffer_selected_bg)
+                    .fg(app.theme.ui.minibuffer_selected_fg.into())
+                    .bg(app.theme.ui.minibuffer_selected_bg.into())
             } else {
                 Style::default()
             };
@@ -907,7 +933,7 @@ fn git_status_lines(
                 GitStatusRow::Header(text) => Line::from(Span::styled(
                     text.clone(),
                     Style::default()
-                        .fg(app.theme.syntax.markup)
+                        .fg(app.theme.syntax.markup.into())
                         .add_modifier(Modifier::BOLD)
                         .patch(row_style),
                 ))
@@ -921,7 +947,7 @@ fn git_status_lines(
                     Line::from(Span::styled(
                         format!("{marker} {title} ({count})"),
                         Style::default()
-                            .fg(app.theme.ui.gutter_current)
+                            .fg(app.theme.ui.gutter_current.into())
                             .add_modifier(Modifier::BOLD)
                             .patch(row_style),
                     ))
@@ -938,13 +964,13 @@ fn git_status_lines(
                         Span::styled(
                             format!("{area} "),
                             Style::default()
-                                .fg(app.theme.ui.minibuffer_annotation)
+                                .fg(app.theme.ui.minibuffer_annotation.into())
                                 .patch(row_style),
                         ),
                         Span::styled(
                             format!("{kind:?} "),
                             Style::default()
-                                .fg(app.theme.syntax.keyword)
+                                .fg(app.theme.syntax.keyword.into())
                                 .patch(row_style),
                         ),
                         Span::styled(
@@ -962,7 +988,7 @@ fn git_status_lines(
                 GitStatusRow::Stash { index, name, .. } => Line::from(Span::styled(
                     format!("stash@{{{index}}} {name}"),
                     Style::default()
-                        .fg(app.theme.syntax.string)
+                        .fg(app.theme.syntax.string.into())
                         .patch(row_style),
                 ))
                 .style(row_style),
@@ -971,14 +997,14 @@ fn git_status_lines(
                         Span::styled(
                             format!("{id} "),
                             Style::default()
-                                .fg(app.theme.syntax.number)
+                                .fg(app.theme.syntax.number.into())
                                 .add_modifier(Modifier::BOLD)
                                 .patch(row_style),
                         ),
                         Span::styled(
                             summary.clone(),
                             Style::default()
-                                .fg(app.theme.syntax.variable)
+                                .fg(app.theme.syntax.variable.into())
                                 .patch(row_style),
                         ),
                     ];
@@ -990,14 +1016,14 @@ fn git_status_lines(
                         Span::styled(
                             marker,
                             Style::default()
-                                .fg(app.theme.syntax.keyword)
+                                .fg(app.theme.syntax.keyword.into())
                                 .add_modifier(Modifier::BOLD)
                                 .patch(row_style),
                         ),
                         Span::styled(
                             name.clone(),
                             Style::default()
-                                .fg(app.theme.syntax.function)
+                                .fg(app.theme.syntax.function.into())
                                 .patch(row_style),
                         ),
                     ];
@@ -1006,14 +1032,14 @@ fn git_status_lines(
                 GitStatusRow::Message(text) => Line::from(Span::styled(
                     text.clone(),
                     Style::default()
-                        .fg(app.theme.ui.minibuffer_annotation)
+                        .fg(app.theme.ui.minibuffer_annotation.into())
                         .patch(row_style),
                 ))
                 .style(row_style),
                 GitStatusRow::Error(text) => Line::from(Span::styled(
                     format!("Error: {text}"),
                     Style::default()
-                        .fg(app.theme.syntax.constant)
+                        .fg(app.theme.syntax.constant.into())
                         .add_modifier(Modifier::BOLD)
                         .patch(row_style),
                 ))
@@ -1035,7 +1061,7 @@ fn git_diff_lines(
         .map(|idx| {
             let line = buffer.text.line(idx);
             let row_style = if idx == cursor_line {
-                Style::default().bg(app.theme.ui.selection_bg)
+                Style::default().bg(app.theme.ui.selection_bg.into())
             } else {
                 Style::default()
             };
@@ -1043,20 +1069,20 @@ fn git_diff_lines(
             let text = text.strip_suffix('\n').unwrap_or(&text);
             let style = if text.starts_with("diff --git ") {
                 Style::default()
-                    .fg(app.theme.ui.gutter_current)
+                    .fg(app.theme.ui.gutter_current.into())
                     .add_modifier(Modifier::BOLD)
             } else if text.starts_with("@@") {
                 Style::default()
-                    .fg(app.theme.syntax.keyword)
+                    .fg(app.theme.syntax.keyword.into())
                     .add_modifier(Modifier::BOLD)
             } else if text.starts_with('+') && !text.starts_with("+++") {
-                Style::default().fg(app.theme.syntax.string)
+                Style::default().fg(app.theme.syntax.string.into())
             } else if text.starts_with('-') && !text.starts_with("---") {
-                Style::default().fg(app.theme.syntax.keyword)
+                Style::default().fg(app.theme.syntax.keyword.into())
             } else if text.starts_with("--- ") || text.starts_with("+++ ") {
-                Style::default().fg(app.theme.syntax.comment)
+                Style::default().fg(app.theme.syntax.comment.into())
             } else {
-                Style::default().fg(app.theme.syntax.variable)
+                Style::default().fg(app.theme.syntax.variable.into())
             };
             Line::from(Span::styled(text.to_string(), style.patch(row_style))).style(row_style)
         })
@@ -1080,7 +1106,7 @@ fn git_blame_lines(
         .map(|idx| {
             let row = &state.rows[idx];
             let row_style = if idx == cursor_line {
-                Style::default().bg(app.theme.ui.selection_bg)
+                Style::default().bg(app.theme.ui.selection_bg.into())
             } else {
                 Style::default()
             };
@@ -1090,14 +1116,14 @@ fn git_blame_lines(
             let same_commit = cursor_commit == Some(row.commit.as_str());
             let commit_style = if row.is_uncommitted() {
                 Style::default()
-                    .fg(app.theme.ui.git_modified)
+                    .fg(app.theme.ui.git_modified.into())
                     .add_modifier(Modifier::ITALIC)
             } else if same_commit {
                 Style::default()
-                    .fg(app.theme.ui.gutter_current)
+                    .fg(app.theme.ui.gutter_current.into())
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(app.theme.syntax.constant)
+                Style::default().fg(app.theme.syntax.constant.into())
             };
             let spans = vec![
                 Span::styled(columns.commit, commit_style.patch(row_style)),
@@ -1105,26 +1131,26 @@ fn git_blame_lines(
                 Span::styled(
                     columns.author,
                     Style::default()
-                        .fg(app.theme.syntax.function)
+                        .fg(app.theme.syntax.function.into())
                         .patch(row_style),
                 ),
                 Span::styled(" ", row_style),
                 Span::styled(
                     columns.summary,
                     Style::default()
-                        .fg(app.theme.syntax.comment)
+                        .fg(app.theme.syntax.comment.into())
                         .patch(row_style),
                 ),
                 Span::styled(
                     BLAME_SEPARATOR,
                     Style::default()
-                        .fg(app.theme.syntax.punctuation_special)
+                        .fg(app.theme.syntax.punctuation_special.into())
                         .patch(row_style),
                 ),
                 Span::styled(
                     columns.text,
                     Style::default()
-                        .fg(app.theme.syntax.variable)
+                        .fg(app.theme.syntax.variable.into())
                         .patch(row_style),
                 ),
             ];
@@ -1139,7 +1165,7 @@ fn keybindings_text(app: &App, rows: &[KeybindingsRow], cursor_line: usize) -> T
         .enumerate()
         .map(|(idx, row)| {
             let row_style = if idx == cursor_line {
-                Style::default().bg(app.theme.ui.selection_bg)
+                Style::default().bg(app.theme.ui.selection_bg.into())
             } else {
                 Style::default()
             };
@@ -1147,14 +1173,14 @@ fn keybindings_text(app: &App, rows: &[KeybindingsRow], cursor_line: usize) -> T
                 KeybindingsRow::Title(title) => vec![Span::styled(
                     title.clone(),
                     Style::default()
-                        .fg(app.theme.syntax.markup)
+                        .fg(app.theme.syntax.markup.into())
                         .add_modifier(Modifier::BOLD)
                         .patch(row_style),
                 )],
                 KeybindingsRow::Section(title) => vec![Span::styled(
                     title.clone(),
                     Style::default()
-                        .fg(app.theme.ui.gutter_current)
+                        .fg(app.theme.ui.gutter_current.into())
                         .add_modifier(Modifier::BOLD)
                         .patch(row_style),
                 )],
@@ -1169,13 +1195,13 @@ fn keybindings_text(app: &App, rows: &[KeybindingsRow], cursor_line: usize) -> T
                         Span::styled(
                             keys,
                             Style::default()
-                                .fg(app.theme.syntax.keyword)
+                                .fg(app.theme.syntax.keyword.into())
                                 .patch(row_style),
                         ),
                         Span::styled(
                             description,
                             Style::default()
-                                .fg(app.theme.syntax.variable)
+                                .fg(app.theme.syntax.variable.into())
                                 .patch(row_style),
                         ),
                     ]
@@ -1183,7 +1209,7 @@ fn keybindings_text(app: &App, rows: &[KeybindingsRow], cursor_line: usize) -> T
                 KeybindingsRow::Note(_) => vec![Span::styled(
                     keybindings_row_text(row),
                     Style::default()
-                        .fg(app.theme.syntax.comment)
+                        .fg(app.theme.syntax.comment.into())
                         .add_modifier(Modifier::ITALIC)
                         .patch(row_style),
                 )],
@@ -1206,7 +1232,7 @@ fn dired_name_style(app: &App, style_key: DiredStyleKey) -> Style {
         DiredStyleKey::Markup => app.theme.syntax.tag,
         DiredStyleKey::Default => app.theme.syntax.variable,
     };
-    Style::default().fg(color)
+    Style::default().fg(color.into())
 }
 
 fn draw_leader_popup(frame: &mut Frame, app: &App) {
@@ -1231,7 +1257,7 @@ fn draw_leader_popup(frame: &mut Frame, app: &App) {
     let block = Block::default()
         .title(app.leader_popup_title())
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(app.theme.ui.gutter_other));
+        .border_style(Style::default().fg(app.theme.ui.gutter_other.into()));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -1241,7 +1267,7 @@ fn draw_leader_popup(frame: &mut Frame, app: &App) {
         .map(|line| {
             ListItem::new(Span::styled(
                 line,
-                Style::default().fg(app.theme.ui.gutter_current),
+                Style::default().fg(app.theme.ui.gutter_current.into()),
             ))
         })
         .collect::<Vec<_>>();
@@ -1267,7 +1293,7 @@ fn draw_dired_goto_popup(frame: &mut Frame, app: &App) {
     let block = Block::default()
         .title("Dired Goto")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(app.theme.ui.gutter_other));
+        .border_style(Style::default().fg(app.theme.ui.gutter_other.into()));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -1293,7 +1319,7 @@ fn draw_dired_goto_popup(frame: &mut Frame, app: &App) {
         .map(|line| {
             ListItem::new(Span::styled(
                 *line,
-                Style::default().fg(app.theme.ui.gutter_current),
+                Style::default().fg(app.theme.ui.gutter_current.into()),
             ))
         })
         .collect::<Vec<_>>();
@@ -1305,14 +1331,14 @@ fn draw_calendar_panel(frame: &mut Frame, app: &App, area: Rect, selected: Date,
     events.add(
         today,
         Style::default()
-            .fg(app.theme.syntax.constant)
+            .fg(app.theme.syntax.constant.into())
             .add_modifier(Modifier::BOLD),
     );
     events.add(
         selected,
         Style::default()
-            .fg(app.theme.ui.minibuffer_selected_fg)
-            .bg(app.theme.ui.minibuffer_selected_bg)
+            .fg(app.theme.ui.minibuffer_selected_fg.into())
+            .bg(app.theme.ui.minibuffer_selected_bg.into())
             .add_modifier(Modifier::BOLD),
     );
 
@@ -1331,15 +1357,15 @@ fn draw_calendar_panel(frame: &mut Frame, app: &App, area: Rect, selected: Date,
     .alignment(Alignment::Center);
     frame.render_widget(title, sections[0]);
     let monthly = Monthly::new(selected, events)
-        .show_surrounding(Style::default().fg(app.theme.ui.gutter_other))
+        .show_surrounding(Style::default().fg(app.theme.ui.gutter_other.into()))
         .show_month_header(Style::default().add_modifier(Modifier::BOLD))
-        .show_weekdays_header(Style::default().fg(app.theme.ui.minibuffer_annotation))
-        .default_style(Style::default().fg(app.theme.syntax.variable));
+        .show_weekdays_header(Style::default().fg(app.theme.ui.minibuffer_annotation.into()))
+        .default_style(Style::default().fg(app.theme.syntax.variable.into()));
     frame.render_widget(monthly, sections[1]);
     frame.render_widget(
         Paragraph::new("Arrows move  Enter accept  Backspace clear  Esc cancel")
             .alignment(Alignment::Center)
-            .style(Style::default().fg(app.theme.ui.minibuffer_annotation)),
+            .style(Style::default().fg(app.theme.ui.minibuffer_annotation.into())),
         sections[2],
     );
 }
@@ -1515,8 +1541,8 @@ fn draw_jump_labels(
             let x = gutter_area.x;
             let y = gutter_area.y + y_off as u16;
             let style = Style::default()
-                .fg(app.theme.ui.jump_hint_fg)
-                .bg(app.theme.ui.jump_hint_bg)
+                .fg(app.theme.ui.jump_hint_fg.into())
+                .bg(app.theme.ui.jump_hint_bg.into())
                 .add_modifier(Modifier::BOLD);
             buf.set_stringn(x, y, target.hint, gutter_area.width as usize, style);
         }
@@ -1541,8 +1567,8 @@ fn draw_jump_labels(
             continue;
         }
         let style = Style::default()
-            .fg(app.theme.ui.jump_hint_fg)
-            .bg(app.theme.ui.jump_hint_bg)
+            .fg(app.theme.ui.jump_hint_fg.into())
+            .bg(app.theme.ui.jump_hint_bg.into())
             .add_modifier(Modifier::BOLD);
         buf.set_stringn(x, y, target.hint, text_area.width as usize, style);
     }
@@ -1602,7 +1628,7 @@ fn draw_inline_lsp_annotations(
             {
                 cell.set_style(
                     Style::default()
-                        .fg(severity_color)
+                        .fg(severity_color.into())
                         .add_modifier(Modifier::UNDERLINED),
                 );
             }
@@ -1668,7 +1694,7 @@ fn draw_inline_lsp_annotations(
             text_area.y + y_off as u16,
             label,
             text_area.width.saturating_sub(visible_col as u16) as usize,
-            Style::default().fg(color).add_modifier(Modifier::DIM),
+            Style::default().fg(color.into()).add_modifier(Modifier::DIM),
         );
     }
 }
@@ -1734,7 +1760,7 @@ fn draw_completion_popup(
     let block = Block::default()
         .title("Completion")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(app.theme.ui.gutter_other));
+        .border_style(Style::default().fg(app.theme.ui.gutter_other.into()));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let lines = popup_items
@@ -1744,8 +1770,8 @@ fn draw_completion_popup(
             let actual_idx = start + idx;
             let selected_style = if actual_idx == selected {
                 Style::default()
-                    .fg(app.theme.ui.minibuffer_selected_fg)
-                    .bg(app.theme.ui.minibuffer_selected_bg)
+                    .fg(app.theme.ui.minibuffer_selected_fg.into())
+                    .bg(app.theme.ui.minibuffer_selected_bg.into())
                     .add_modifier(Modifier::BOLD)
             } else {
                 Style::default()
@@ -1756,7 +1782,7 @@ fn draw_completion_popup(
                 Span::styled(
                     item.detail.clone(),
                     Style::default()
-                        .fg(app.theme.ui.minibuffer_annotation)
+                        .fg(app.theme.ui.minibuffer_annotation.into())
                         .patch(selected_style),
                 ),
             ]))
@@ -1836,6 +1862,7 @@ fn git_gutter_color(app: &App, mark: GutterMark) -> Color {
         GutterMark::Modified => app.theme.ui.git_modified,
         GutterMark::Deleted => app.theme.ui.git_removed,
     }
+    .into()
 }
 
 /// Paints the scrollback selection background over already-rendered terminal
@@ -2065,7 +2092,7 @@ mod tests {
         let cursor_fg = lines[0].spans[0].style.fg;
         assert_eq!(cursor_fg, lines[1].spans[0].style.fg);
         assert_ne!(cursor_fg, lines[2].spans[0].style.fg);
-        assert_eq!(lines[0].style.bg, Some(app.theme.ui.selection_bg));
+        assert_eq!(lines[0].style.bg, Some(app.theme.ui.selection_bg.into()));
         assert_eq!(lines[1].style.bg, None);
     }
 

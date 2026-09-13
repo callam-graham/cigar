@@ -756,37 +756,37 @@ fn capture_name(index: usize) -> &'static str {
 
 fn capture_style(name: &str, theme: &Theme) -> Style {
     if name.starts_with("comment") {
-        return Style::default().fg(theme.syntax.comment);
+        return Style::default().fg(theme.syntax.comment.into());
     }
     if name.starts_with("keyword") {
-        return Style::default().fg(theme.syntax.keyword);
+        return Style::default().fg(theme.syntax.keyword.into());
     }
     if name.starts_with("string") {
-        return Style::default().fg(theme.syntax.string);
+        return Style::default().fg(theme.syntax.string.into());
     }
     if name.starts_with("type") {
-        return Style::default().fg(theme.syntax.ty);
+        return Style::default().fg(theme.syntax.ty.into());
     }
     if name.starts_with("function") {
-        return Style::default().fg(theme.syntax.function);
+        return Style::default().fg(theme.syntax.function.into());
     }
     if name.starts_with("constant") {
-        return Style::default().fg(theme.syntax.constant);
+        return Style::default().fg(theme.syntax.constant.into());
     }
     if name.starts_with("number") || name.starts_with("boolean") {
-        return Style::default().fg(theme.syntax.number);
+        return Style::default().fg(theme.syntax.number.into());
     }
     if name.starts_with("variable") {
-        return Style::default().fg(theme.syntax.variable);
+        return Style::default().fg(theme.syntax.variable.into());
     }
     if name.starts_with("tag") || name.starts_with("attribute") {
-        return Style::default().fg(theme.syntax.tag);
+        return Style::default().fg(theme.syntax.tag.into());
     }
     if name.starts_with("markup") || name.starts_with("text.") {
-        return Style::default().fg(theme.syntax.markup);
+        return Style::default().fg(theme.syntax.markup.into());
     }
     if name.starts_with("punctuation.special") {
-        return Style::default().fg(theme.syntax.punctuation_special);
+        return Style::default().fg(theme.syntax.punctuation_special.into());
     }
     Style::default()
 }

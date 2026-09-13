@@ -8,6 +8,7 @@ pub mod app;
 pub mod editor;
 pub mod frontend;
 pub mod lsp;
+pub mod style;
 pub mod syntax;
 pub mod text_metrics;
 pub mod theme;
