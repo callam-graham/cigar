@@ -19,14 +19,47 @@ cargo test --locked
 
 ## GUI status
 
-There is not yet a `cigar-gui` target. The repository had no suitable GUI
-dependency to reuse, and selecting a large windowing/rendering stack without a
-tested product direction would make the default server build and cross-platform
-release riskier. The frontend contract is the intentional first vertical
-boundary: a future GUI should implement an in-process controller around shared
-state, then add a real window/editor view behind an explicit package or feature.
-Only after it compiles and runs on supported Linux and Windows environments
-should CI or release automation build it.
+`crates/cigar-gui` is an isolated Iced 0.14.0 software-rendered prototype.
+It uses a custom widget backed by the core Rope and shared mode-aware input.
+Both frontends advance background services with `App::service_step`; the
+returned polling interval lets a GUI schedule its next service update.
+GUI-owned per-buffer viewports support vertical/horizontal wheel scrolling,
+fractional trackpad deltas, and cursor reveal without terminal geometry.
+The widget caches bounded shaped paragraphs for drawing and pointer hit testing,
+reusing unchanged visible lines and invalidating on scaling. Click/Shift-click,
+drag selection, and primary/secondary caret and selection painting use shared
+core positions. Timed edge autoscroll extends selections vertically/horizontally
+with bounded steps and no catch-up bursts; it stops at document boundaries and
+cancels with the drag on release, focus loss, keyboard input or stale state.
+Cached glyph-derived grapheme geometry drives hit testing, downstream-affinity
+carets and disjoint bidi selection painting. RTL paragraphs use finite measured
+widths and logical line-end positions. Complete bounded lines preserve paragraph
+bidi context and scroll by visual pixel offset. Longer bounded slices snap to
+grapheme boundaries with finite Rope context; bidi context across arbitrarily long
+slices remains pending.
+IME preedit is frontend-owned and rendered by Iced's over-the-spot overlay at the
+shaped caret. It cannot dirty or revise the core document. A commit crosses the
+neutral command boundary once and replaces all selections in one undo transaction.
+Focus, commands or stale origin state cancel composition and reject late commits.
+GUI presentation maps shared theme colors into Iced, renders text-only line and
+Git gutters, and exposes session-wide font-size controls. `App::git_gutter_marks`
+provides a borrowed frontend-neutral cache view; rendering never performs Git I/O.
+Gutters are excluded from text hit testing. Font-size changes invalidate shaped
+layouts and update viewport, pointer, selection and scroll geometry together.
+Shared syntax colors use indexed source ranges from the core highlighter. Jobs
+carry Rope snapshots and serialize/parse on the worker. The GUI queries only
+bounded visible character ranges and caches rich paragraphs by current text and
+styles. Pending highlights show current plain text; accepted syntax-cache revisions
+trigger recoloring. Stale document/language/theme styles are not applied.
+Native GUI clipboard effects are drained after command/service updates and run
+through Iced tasks. Asynchronous paste replies are guarded by request ID and
+origin buffer/revision/cursor/selection; later input cancels pending reads.
+The internal clipboard and terminal process backend remain in the core.
+The default workspace member remains the terminal package. See the
+[Iced GUI implementation plan](docs/iced-gui-plan.md) and
+[prototype status](docs/iced-gui-status.md) for remaining implementation and
+platform validation gates. GUI release automation remains deferred until
+Linux and Windows execution has been verified.
 
 This design is Emacs-like in sharing one editor/application core across
 frontends, but it explicitly does **not** implement Emacs daemon/client behavior.

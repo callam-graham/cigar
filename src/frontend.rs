@@ -6,19 +6,50 @@
 
 use std::path::PathBuf;
 
-use crate::app::App;
 use crate::app::CommandId;
 use crate::editor::EditorState;
+
+/// Result of a bounded, nonblocking application service step.
+#[derive(Clone, Copy, Debug)]
+pub struct ServiceUpdate {
+    pub needs_redraw: bool,
+    /// Maximum delay before polling services again; no busy loop is required.
+    pub poll_after: std::time::Duration,
+    pub running: bool,
+}
 
 /// Inputs a frontend can deliver to shared application/domain code.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FrontendCommand {
     Execute(CommandId),
+    /// A neutral key routed through the shared mode-aware input dispatcher.
+    Key(crate::keys::KeyPress),
     InsertText(String),
+    /// Pointer hit in the displayed revision, expressed as a Rope character offset.
+    PlaceCursor {
+        buffer_id: usize,
+        revision: u64,
+        position: usize,
+        selecting: bool,
+    },
     OpenPath(PathBuf),
     Save,
+    RequestQuit,
+    /// Reply to a frontend clipboard read. Late or cancelled replies are ignored.
+    ClipboardRead {
+        request_id: u64,
+        text: Option<String>,
+    },
     Undo,
     Redo,
+}
+
+/// Platform work for a frontend that opts into native clipboard handling.
+/// Drain in order after dispatching commands and advancing shared services.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardRequest {
+    WriteText(String),
+    ReadText { request_id: u64 },
 }
 
 /// State changes a frontend may need to redraw or present to a user.
@@ -37,47 +68,6 @@ pub enum FrontendEvent {
 pub trait FrontendController {
     fn editor(&self) -> &EditorState;
     fn dispatch(&mut self, command: FrontendCommand) -> Vec<FrontendEvent>;
-}
-
-impl FrontendController for App {
-    fn editor(&self) -> &EditorState {
-        &self.editor
-    }
-
-    fn dispatch(&mut self, command: FrontendCommand) -> Vec<FrontendEvent> {
-        let result = match command {
-            FrontendCommand::Execute(command) => {
-                self.run_command(command);
-                Ok(())
-            }
-            FrontendCommand::InsertText(text) => {
-                self.editor.current_mut().insert_str(&text);
-                Ok(())
-            }
-            FrontendCommand::OpenPath(path) => self.open_path(path),
-            FrontendCommand::Save => self.save_current_buffer(),
-            FrontendCommand::Undo => {
-                self.editor.current_mut().undo();
-                Ok(())
-            }
-            FrontendCommand::Redo => {
-                self.editor.current_mut().redo();
-                Ok(())
-            }
-        };
-
-        if let Err(error) = result {
-            return vec![FrontendEvent::StatusChanged(error.to_string())];
-        }
-        let buffer = self.editor.current();
-        vec![
-            FrontendEvent::BufferChanged {
-                buffer_id: buffer.id,
-                revision: buffer.text_revision,
-            },
-            FrontendEvent::RequestRedraw,
-        ]
-    }
 }
 
 #[cfg(test)]

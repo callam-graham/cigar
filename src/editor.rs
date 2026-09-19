@@ -713,12 +713,19 @@ impl Buffer {
     }
 
     pub fn delete_selections(&mut self) -> bool {
+        if self.selection_ranges().is_empty() {
+            return false;
+        }
+        self.record_undo_snapshot();
+        self.delete_selections_inner()
+    }
+
+    fn delete_selections_inner(&mut self) -> bool {
         let ranges = self.selection_ranges();
         if ranges.is_empty() {
             return false;
         }
 
-        self.record_undo_snapshot();
         let merged = merge_ranges(ranges);
         let (old_primary, old_secondary) = self.cursor_snapshot();
 
@@ -1002,6 +1009,20 @@ impl Buffer {
             return;
         }
         self.record_undo_snapshot();
+        self.insert_str_inner(text);
+    }
+
+    /// Commit text at all cursors, replacing selections in one undo transaction.
+    pub fn replace_selections_with(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.record_undo_snapshot();
+        self.delete_selections_inner();
+        self.insert_str_inner(text);
+    }
+
+    fn insert_str_inner(&mut self, text: &str) {
         let insert_len = text.chars().count();
         let positions = self.sorted_unique_cursors();
         let old_primary = self.cursor;
@@ -1667,6 +1688,18 @@ impl Buffer {
         let line = self.text.char_to_line(cursor);
         let col = cursor.saturating_sub(self.text.line_to_char(line));
         (line, col)
+    }
+
+    /// Place the primary cursor at a logical character offset. Pointer placement
+    /// clears secondary cursors; extending preserves the original anchor in
+    /// either direction. Cursor-only changes never create an undo snapshot.
+    pub fn place_cursor(&mut self, position: usize, selecting: bool) {
+        let anchor = self.selection_anchor.unwrap_or(self.cursor);
+        self.secondary_cursors.clear();
+        self.secondary_selection_anchors.clear();
+        self.cursor = position.min(self.len_chars());
+        self.selection_anchor = selecting.then_some(anchor);
+        self.goal_col = None;
     }
 
     pub fn set_cursor_line_col(&mut self, line: usize, col: usize) {

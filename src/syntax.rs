@@ -29,13 +29,33 @@ struct HighlightCacheKey {
 
 struct HighlightJob {
     key: HighlightCacheKey,
-    source: String,
+    source: ropey::Rope,
     theme: Theme,
 }
 
 struct HighlightResult {
     key: HighlightCacheKey,
+    data: HighlightData,
+}
+
+struct HighlightData {
     lines: Vec<StyledLine>,
+    // Sorted, nonoverlapping source byte ranges, indexed on the worker.
+    spans: Vec<ByteStyleSpan>,
+}
+
+struct ByteStyleSpan {
+    start: usize,
+    end: usize,
+    style: Style,
+}
+
+/// A style over an absolute Rope character range (end-exclusive).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyntaxSpan {
+    pub start: usize,
+    pub end: usize,
+    pub style: Style,
 }
 
 /// The job the worker is parsing right now, with the flag that aborts it.
@@ -53,7 +73,8 @@ pub struct SyntaxEngine {
     theme: Theme,
     /// Most-recently-used first. Holds more than one entry so a split showing two
     /// different buffers does not re-highlight both files on every frame.
-    cache: Vec<(HighlightCacheKey, Vec<StyledLine>)>,
+    cache: Vec<(HighlightCacheKey, HighlightData)>,
+    revision: u64,
     job_tx: Sender<HighlightJob>,
     result_rx: Receiver<HighlightResult>,
     running: RunningJob,
@@ -76,6 +97,7 @@ impl SyntaxEngine {
         Self {
             theme,
             cache: Vec::new(),
+            revision: 0,
             job_tx,
             result_rx,
             running,
@@ -87,6 +109,63 @@ impl SyntaxEngine {
         self.theme = theme;
         self.cache.clear();
         self.in_flight.clear();
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Changes when accepted results or theme changes invalidate frontend styles.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn buffer_key(&self, buffer: &Buffer, extension: Option<&str>) -> HighlightCacheKey {
+        HighlightCacheKey {
+            buffer_id: buffer.id,
+            text_revision: buffer.text_revision,
+            language_key: language_key(extension),
+            theme_name: self.theme.name,
+        }
+    }
+
+    /// Queue a structurally shared snapshot; document serialization and parsing
+    /// happen on the worker. This does not build any display text.
+    pub fn request_buffer(&mut self, buffer: &Buffer, extension: Option<&str>) {
+        let key = self.buffer_key(buffer, extension);
+        if key.language_key.is_some() && !self.cache.iter().any(|(cached, _)| cached == &key) {
+            self.request_highlight(buffer, &key);
+        }
+    }
+
+    /// Read only styles intersecting a bounded source window. Binary search skips
+    /// preceding spans, even on very long lines. Stale revisions return no styles;
+    /// the caller always renders its authoritative Rope text.
+    pub fn styles_for_range(
+        &self,
+        buffer: &Buffer,
+        extension: Option<&str>,
+        start: usize,
+        count: usize,
+    ) -> Vec<SyntaxSpan> {
+        let key = self.buffer_key(buffer, extension);
+        let Some((_, data)) = self.cache.iter().find(|(cached, _)| cached == &key) else {
+            return Vec::new();
+        };
+        let start = start.min(buffer.text.len_chars());
+        let end = start.saturating_add(count).min(buffer.text.len_chars());
+        if start == end {
+            return Vec::new();
+        }
+        let start_byte = buffer.text.char_to_byte(start);
+        let end_byte = buffer.text.char_to_byte(end);
+        let first = data.spans.partition_point(|span| span.end <= start_byte);
+        data.spans[first..]
+            .iter()
+            .take_while(|span| span.start < end_byte)
+            .map(|span| SyntaxSpan {
+                start: buffer.text.byte_to_char(span.start.max(start_byte)),
+                end: buffer.text.byte_to_char(span.end.min(end_byte)),
+                style: span.style,
+            })
+            .collect()
     }
 
     /// Collects finished highlights from the worker. Returns whether anything
@@ -133,6 +212,7 @@ impl SyntaxEngine {
             }
             return self.cache[0]
                 .1
+                .lines
                 .iter()
                 .skip(start)
                 .take(count)
@@ -158,11 +238,15 @@ impl SyntaxEngine {
     }
 
     fn store_result(&mut self, result: HighlightResult) {
+        if !self.in_flight.contains(&result.key) || result.key.theme_name != self.theme.name {
+            return;
+        }
         self.in_flight.retain(|key| key != &result.key);
         self.cache
             .retain(|(cached, _)| cached.buffer_id != result.key.buffer_id);
-        self.cache.insert(0, (result.key, result.lines));
+        self.cache.insert(0, (result.key, result.data));
         self.cache.truncate(HIGHLIGHT_CACHE_ENTRIES);
+        self.revision = self.revision.wrapping_add(1);
     }
 
     fn request_highlight(&mut self, buffer: &Buffer, key: &HighlightCacheKey) {
@@ -183,7 +267,7 @@ impl SyntaxEngine {
 
         let job = HighlightJob {
             key: key.clone(),
-            source: buffer.text.to_string(),
+            source: buffer.text.clone(),
             theme: self.theme,
         };
         if self.job_tx.send(job).is_ok() {
@@ -210,7 +294,7 @@ impl SyntaxEngine {
                     && cached.language_key == key.language_key
                     && cached.theme_name == key.theme_name
             })
-            .map(|(_, lines)| lines);
+            .map(|(_, data)| &data.lines);
 
         let Some(stale) = stale else {
             return plain_window(buffer, start, count);
@@ -334,7 +418,7 @@ fn highlight_worker(
         }
         let highlighted = highlight_source(
             &configs,
-            &job.source,
+            &job.source.to_string(),
             job.key.language_key,
             &job.theme,
             &cancel,
@@ -344,12 +428,9 @@ fn highlight_worker(
         }
 
         // A cancelled parse has been superseded; its result is not worth sending.
-        if let Some(lines) = highlighted
+        if let Some(data) = highlighted
             && result_tx
-                .send(HighlightResult {
-                    key: job.key,
-                    lines,
-                })
+                .send(HighlightResult { key: job.key, data })
                 .is_err()
         {
             return;
@@ -386,20 +467,25 @@ fn highlight_source(
     language_key: Option<&str>,
     theme: &Theme,
     cancel: &AtomicUsize,
-) -> Option<Vec<StyledLine>> {
+) -> Option<HighlightData> {
+    let plain = || HighlightData {
+        lines: expand_tabs(plain_lines(source)),
+        spans: Vec::new(),
+    };
     let Some(config) = configs.get(language_key) else {
-        return Some(expand_tabs(plain_lines(source)));
+        return Some(plain());
     };
 
     let mut highlighter = Highlighter::new();
     let events = match highlighter.highlight(config, source.as_bytes(), Some(cancel), |_| None) {
         Ok(events) => events,
         Err(tree_sitter_highlight::Error::Cancelled) => return None,
-        Err(_) => return Some(expand_tabs(plain_lines(source))),
+        Err(_) => return Some(plain()),
     };
 
     let mut style_stack = vec![Style::default()];
     let mut lines: Vec<StyledLine> = vec![StyledLine::default()];
+    let mut spans = Vec::new();
 
     for event in events {
         match event {
@@ -415,13 +501,19 @@ fn highlight_source(
             Ok(HighlightEvent::Source { start, end }) => {
                 let style = *style_stack.last().unwrap_or(&Style::default());
                 push_segment(&mut lines, &source[start..end], style);
+                if style != Style::default() && start < end {
+                    spans.push(ByteStyleSpan { start, end, style });
+                }
             }
             Err(tree_sitter_highlight::Error::Cancelled) => return None,
-            Err(_) => return Some(expand_tabs(plain_lines(source))),
+            Err(_) => return Some(plain()),
         }
     }
 
-    Some(expand_tabs(lines))
+    Some(HighlightData {
+        lines: expand_tabs(lines),
+        spans,
+    })
 }
 
 /// Unstyled render of a window of the buffer's current text.
@@ -801,6 +893,101 @@ mod tests {
     use super::*;
     use crate::editor::Buffer;
     use crate::theme::default_theme;
+
+    #[test]
+    fn source_style_windows_preserve_unicode_and_tab_offsets() {
+        let mut syntax = SyntaxEngine::new(default_theme());
+        let mut buffer = Buffer::empty_for_path(80, PathBuf::from("unicode.rs"));
+        buffer.text = Rope::from_str("fn café() {\n\tlet s = \"🦀\";\n}\n");
+        syntax.request_buffer(&buffer, Some("rs"));
+        assert!(
+            syntax
+                .styles_for_range(&buffer, Some("rs"), 0, 2)
+                .is_empty()
+        );
+        syntax.wait_for_idle();
+        let keyword = syntax.styles_for_range(&buffer, Some("rs"), 1, 1);
+        assert_eq!(
+            keyword,
+            vec![SyntaxSpan {
+                start: 1,
+                end: 2,
+                style: Style::default().fg(default_theme().syntax.keyword)
+            }]
+        );
+        let emoji = buffer.text.chars().position(|ch| ch == '🦀').unwrap();
+        let spans = syntax.styles_for_range(&buffer, Some("rs"), emoji, 1);
+        assert_eq!(
+            spans,
+            vec![SyntaxSpan {
+                start: emoji,
+                end: emoji + 1,
+                style: Style::default().fg(default_theme().syntax.string)
+            }]
+        );
+        let start = buffer.text.line_to_char(1) + 1;
+        let spans = syntax.styles_for_range(&buffer, Some("rs"), start, 3);
+        assert_eq!(spans[0].start, start, "tab remains one source character");
+        assert!(
+            syntax
+                .styles_for_range(&buffer, Some("txt"), 0, 10)
+                .is_empty()
+        );
+        buffer.insert_str("x");
+        assert!(
+            syntax
+                .styles_for_range(&buffer, Some("rs"), 0, 20)
+                .is_empty(),
+            "old revision must not style new text"
+        );
+    }
+
+    #[test]
+    fn style_window_near_end_of_long_line_is_clipped() {
+        let mut syntax = SyntaxEngine::new(default_theme());
+        let mut buffer = Buffer::empty_for_path(81, PathBuf::from("long.rs"));
+        buffer.text = Rope::from_str(&format!("// {}", "é".repeat(200_000)));
+        syntax.request_buffer(&buffer, Some("rs"));
+        syntax.wait_for_idle();
+        let spans = syntax.styles_for_range(&buffer, Some("rs"), 190_000, 12);
+        assert_eq!(spans.len(), 1);
+        assert_eq!((spans[0].start, spans[0].end), (190_000, 190_012));
+        assert_eq!(spans[0].style.fg, Some(default_theme().syntax.comment));
+        assert!(
+            syntax
+                .styles_for_range(&buffer, Some("rs"), usize::MAX, 12)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn superseded_results_cannot_replace_current_styles() {
+        let mut syntax = SyntaxEngine::new(default_theme());
+        let mut buffer = Buffer::empty_for_path(82, PathBuf::from("stale.rs"));
+        syntax.request_buffer(&buffer, Some("rs"));
+        let old = syntax.buffer_key(&buffer, Some("rs"));
+        buffer.insert_str("fn current() {}");
+        syntax.request_buffer(&buffer, Some("rs"));
+        let current = syntax.buffer_key(&buffer, Some("rs"));
+        syntax.store_result(HighlightResult {
+            key: old,
+            data: HighlightData {
+                lines: vec![],
+                spans: vec![],
+            },
+        });
+        assert!(syntax.cache.is_empty());
+        assert_eq!(syntax.in_flight, vec![current.clone()]);
+        syntax.set_theme(crate::theme::THEMES[0]);
+        syntax.store_result(HighlightResult {
+            key: current,
+            data: HighlightData {
+                lines: vec![],
+                spans: vec![],
+            },
+        });
+        assert!(syntax.cache.is_empty());
+    }
 
     #[test]
     fn language_key_maps_expected_extensions() {

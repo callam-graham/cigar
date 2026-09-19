@@ -15,6 +15,52 @@ struct StubSystemClipboard {
     pasted: Rc<RefCell<Result<String, io::ErrorKind>>>,
 }
 
+#[test]
+fn frontend_edits_invalidate_shared_syntax_ranges() {
+    use crate::frontend::{FrontendCommand, FrontendController};
+    let mut app = App::new().expect("app");
+    app.editor.current_mut().replace_text("fn main() {}\n", false);
+    app.editor.current_mut().place_cursor(0, false);
+    app.syntax.request_buffer(app.editor.current(), Some("rs"));
+    app.syntax.wait_for_idle();
+    assert!(
+        !app.syntax
+            .styles_for_range(app.editor.current(), Some("rs"), 0, 2)
+            .is_empty()
+    );
+    app.dispatch(FrontendCommand::InsertText("// ".into()));
+    assert!(
+        app.syntax
+            .styles_for_range(app.editor.current(), Some("rs"), 0, 2)
+            .is_empty()
+    );
+    app.syntax.request_buffer(app.editor.current(), Some("rs"));
+    app.syntax.wait_for_idle();
+    let spans = app
+        .syntax
+        .styles_for_range(app.editor.current(), Some("rs"), 0, 2);
+    assert_eq!(spans[0].style.fg, Some(app.theme.syntax.comment));
+}
+
+#[test]
+fn frontend_text_commit_replaces_multicursor_selections_atomically() {
+    use crate::frontend::{FrontendCommand, FrontendController};
+    let mut app = App::new().expect("app");
+    let buffer = app.editor.current_mut();
+    buffer.replace_text("ab\ncd\n", false);
+    buffer.place_cursor(0, false);
+    assert!(buffer.add_cursor_below());
+    buffer.move_right(true);
+    let selections = buffer.selection_ranges();
+    app.dispatch(FrontendCommand::InsertText("漢字".into()));
+    assert_eq!(app.editor.current().text.to_string(), "漢字b\n漢字d\n");
+    app.dispatch(FrontendCommand::Undo);
+    assert_eq!(app.editor.current().text.to_string(), "ab\ncd\n");
+    assert_eq!(app.editor.current().selection_ranges(), selections);
+    app.dispatch(FrontendCommand::Redo);
+    assert_eq!(app.editor.current().text.to_string(), "漢字b\n漢字d\n");
+}
+
 impl SystemClipboard for StubSystemClipboard {
     fn write_text(&self, text: &str) -> io::Result<()> {
         self.copied.borrow_mut().push(text.to_string());
@@ -2848,6 +2894,11 @@ fn git_gutter_marks_modified_and_added_lines_for_tracked_files() {
 
     // Tracked and unchanged: the gutter column exists but stays blank.
     assert!(app.has_git_gutter(buffer_id));
+    assert!(
+        app.git_gutter_marks(buffer_id)
+            .expect("neutral gutter cache")
+            .is_empty()
+    );
     let marks = app.git_gutter_row_marks(buffer_id, 0, 2);
     assert_eq!(marks, vec![None, None]);
 
@@ -2860,6 +2911,9 @@ fn git_gutter_marks_modified_and_added_lines_for_tracked_files() {
     assert_eq!(marks[0], Some(GutterMark::Modified));
     assert_eq!(marks[1], Some(GutterMark::Added));
     assert_eq!(marks[2], None);
+    let neutral = app.git_gutter_marks(buffer_id).expect("neutral markers");
+    assert_eq!(neutral.get(&0), Some(&GutterMark::Modified));
+    assert_eq!(neutral.get(&1), Some(&GutterMark::Added));
 
     let _ = fs::remove_dir_all(dir);
 }
@@ -2920,6 +2974,7 @@ fn git_gutter_command_toggles_the_gutter_off_and_on() {
     app.run_command(CommandId::GitGutter);
 
     assert_eq!(app.status, "Git gutter disabled");
+    assert!(app.git_gutter_marks(buffer_id).is_none());
     assert!(!app.has_git_gutter(buffer_id));
     assert!(app.git_gutter_row_marks(buffer_id, 0, 4).is_empty());
 
@@ -4029,4 +4084,310 @@ fn terminal_budget_is_global_and_fair_per_poll() {
 
     let rotated = fair_terminal_allowances(&[usize::MAX, 7, usize::MAX], 20, 8);
     assert_eq!(rotated, vec![8, 7, 5]);
+}
+
+#[test]
+fn frontend_edit_schedules_the_same_lsp_change_as_keyboard_input() {
+    use crate::frontend::{FrontendCommand, FrontendController};
+    let mut direct = App::new().unwrap();
+    let mut keyboard = App::new().unwrap();
+    for app in [&mut direct, &mut keyboard] {
+        app.editor.current_mut().path = Some(std::path::PathBuf::from("/tmp/frontend-test.txt"));
+    }
+    direct.dispatch(FrontendCommand::InsertText("a".into()));
+    keyboard.dispatch(FrontendCommand::Key(crate::keys::KeyPress::new(
+        crate::keys::Key::Char('a'),
+        crate::keys::KeyModifiers::NONE,
+    )));
+    assert_eq!(direct.editor.current().text, keyboard.editor.current().text);
+    assert_eq!(
+        direct.editor.current().lsp_version,
+        keyboard.editor.current().lsp_version
+    );
+    assert!(direct.pending_lsp_change.is_some());
+    direct.dispatch(FrontendCommand::Undo);
+    assert_eq!(
+        direct.pending_lsp_change.as_ref().unwrap().version,
+        direct.editor.current().lsp_version
+    );
+}
+
+#[test]
+fn frontend_service_drains_a_bounded_batch_without_terminal_setup() {
+    let mut app = App::new().unwrap();
+    let initial_len = app.editor.current().text.len_chars();
+    for _ in 0..super::super::MAX_EVENTS_PER_FRAME + 1 {
+        app.app_event_tx
+            .send(super::super::AppEvent::Input(crate::keys::KeyPress::new(
+                crate::keys::Key::Char('a'),
+                crate::keys::KeyModifiers::NONE,
+            )))
+            .unwrap();
+    }
+    let update = app.service_step();
+    assert!(update.needs_redraw);
+    assert!(update.running);
+    assert!(!update.poll_after.is_zero());
+    assert_eq!(
+        app.editor.current().text.len_chars(),
+        initial_len + super::super::MAX_EVENTS_PER_FRAME
+    );
+    app.service_step();
+    assert_eq!(
+        app.editor.current().text.len_chars(),
+        initial_len + super::super::MAX_EVENTS_PER_FRAME + 1
+    );
+}
+
+#[test]
+fn frontend_dispatch_reports_status_and_rejects_non_text_insertion() {
+    use crate::frontend::{FrontendCommand, FrontendController, FrontendEvent};
+    let mut app = App::new().unwrap();
+    app.dispatch(FrontendCommand::OpenPath(std::env::current_dir().unwrap()));
+    assert!(app.editor.current().is_dired_mode());
+    let before = app.editor.current().text.clone();
+    let events = app.dispatch(FrontendCommand::InsertText("do not insert".into()));
+    assert_eq!(app.editor.current().text, before);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, FrontendEvent::BufferChanged { .. }))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, FrontendEvent::StatusChanged(_)))
+    );
+}
+
+#[test]
+fn frontend_cursor_movement_does_not_report_a_text_change() {
+    use crate::frontend::{FrontendCommand, FrontendController, FrontendEvent};
+    let mut app = App::new().unwrap();
+    let events = app.dispatch(FrontendCommand::Key(crate::keys::KeyPress::new(
+        crate::keys::Key::Right,
+        crate::keys::KeyModifiers::NONE,
+    )));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, FrontendEvent::BufferChanged { .. }))
+    );
+    assert!(events.contains(&FrontendEvent::RequestRedraw));
+}
+
+#[test]
+fn frontend_service_counts_the_event_that_woke_the_terminal() {
+    let mut app = App::new().unwrap();
+    let initial_len = app.editor.current().text.len_chars();
+    let key =
+        crate::keys::KeyPress::new(crate::keys::Key::Char('a'), crate::keys::KeyModifiers::NONE);
+    for _ in 0..super::super::MAX_EVENTS_PER_FRAME {
+        app.app_event_tx
+            .send(super::super::AppEvent::Input(key))
+            .unwrap();
+    }
+    app.service_step_with_event(Some(super::super::AppEvent::Input(key)));
+    assert_eq!(
+        app.editor.current().text.len_chars(),
+        initial_len + super::super::MAX_EVENTS_PER_FRAME
+    );
+    assert!(app.app_event_rx.try_recv().is_ok());
+}
+
+fn native_clipboard_app() -> App {
+    struct NoProcessClipboard;
+    impl SystemClipboard for NoProcessClipboard {
+        fn write_text(&self, _: &str) -> io::Result<()> {
+            panic!("native copy invoked process clipboard")
+        }
+        fn read_text(&self) -> io::Result<String> {
+            panic!("native paste invoked process clipboard")
+        }
+    }
+    let mut app = App::new().unwrap();
+    app.system_clipboard = Box::new(NoProcessClipboard);
+    app.use_frontend_clipboard();
+    app.editor.current_mut().text = Rope::from_str("abc\ndef");
+    app
+}
+
+fn request_native_paste(app: &mut App) -> u64 {
+    use crate::frontend::{ClipboardRequest, FrontendCommand, FrontendController};
+    app.dispatch(FrontendCommand::Execute(
+        CommandId::PasteFromSystemClipboard,
+    ));
+    let requests = app.take_clipboard_requests();
+    let [ClipboardRequest::ReadText { request_id }] = requests.as_slice() else {
+        panic!(
+            "expected clipboard read, got {requests:?}; status: {}",
+            app.status
+        );
+    };
+    *request_id
+}
+
+fn reply_native_paste(app: &mut App, request_id: u64, text: Option<&str>) {
+    use crate::frontend::{FrontendCommand, FrontendController};
+    app.dispatch(FrontendCommand::ClipboardRead {
+        request_id,
+        text: text.map(str::to_owned),
+    });
+}
+
+#[test]
+fn native_clipboard_copy_cut_and_internal_multicursor_paste_preserve_segments() {
+    use crate::frontend::ClipboardRequest;
+    let mut app = native_clipboard_app();
+    app.editor.current_mut().add_cursor_below();
+    app.editor.current_mut().move_right(true);
+    app.editor.current_mut().move_right(true);
+    app.copy_selection();
+    assert_eq!(
+        app.take_clipboard_requests(),
+        vec![ClipboardRequest::WriteText("ab\nde".into())]
+    );
+    assert_eq!(
+        app.clipboard.text.segments.as_ref().unwrap(),
+        &vec!["ab".to_string(), "de".to_string()]
+    );
+    app.cut_selection();
+    assert_eq!(
+        app.take_clipboard_requests(),
+        vec![ClipboardRequest::WriteText("ab\nde".into())]
+    );
+    assert_eq!(app.editor.current().text.to_string(), "c\nf");
+    app.paste_clipboard();
+    assert_eq!(app.editor.current().text.to_string(), "abc\ndef");
+    assert!(app.take_clipboard_requests().is_empty());
+}
+
+#[test]
+fn native_clipboard_paste_uses_shared_edit_lsp_and_undo_hooks_once() {
+    use crate::frontend::{FrontendCommand, FrontendController};
+    let mut app = native_clipboard_app();
+    app.editor.current_mut().path = Some(PathBuf::from("/tmp/cigar-clipboard-test.txt"));
+    let before = app.editor.current().text.clone();
+    let request = request_native_paste(&mut app);
+    app.service_step();
+    assert_eq!(app.editor.current().text, before);
+    reply_native_paste(&mut app, request, Some("é🐟\n"));
+    assert_eq!(app.editor.current().text.to_string(), "é🐟\nabc\ndef");
+    assert!(app.editor.current().dirty);
+    assert!(app.pending_lsp_change.is_some());
+    assert_eq!(app.clipboard.text.text, "é🐟\n");
+    let revision = app.editor.current().text_revision;
+    reply_native_paste(&mut app, request, Some("duplicate"));
+    assert_eq!(app.editor.current().text_revision, revision);
+    app.dispatch(FrontendCommand::Undo);
+    assert_eq!(app.editor.current().text, before);
+}
+
+#[test]
+fn native_clipboard_paste_replaces_selected_text_at_each_cursor() {
+    let mut app = native_clipboard_app();
+    app.editor.current_mut().add_cursor_below();
+    app.editor.current_mut().move_right(true);
+    let request = request_native_paste(&mut app);
+    reply_native_paste(&mut app, request, Some("Ω"));
+    assert_eq!(app.editor.current().text.to_string(), "Ωbc\nΩef");
+    assert_eq!(app.clipboard.text.text, "Ω");
+    assert!(app.clipboard.text.segments.is_none());
+}
+
+#[test]
+fn native_clipboard_new_request_supersedes_old_and_enable_is_idempotent() {
+    let mut app = native_clipboard_app();
+    let old = request_native_paste(&mut app);
+    app.use_frontend_clipboard();
+    let new = request_native_paste(&mut app);
+    assert!(new > old);
+    let before = app.editor.current().text.clone();
+    reply_native_paste(&mut app, old, Some("old"));
+    assert_eq!(app.editor.current().text, before);
+    reply_native_paste(&mut app, new, Some("new"));
+    assert_eq!(app.editor.current().text.to_string(), "newabc\ndef");
+}
+
+#[test]
+fn native_clipboard_navigation_cancels_even_after_cursor_returns() {
+    use crate::frontend::{FrontendCommand, FrontendController};
+    let mut app = native_clipboard_app();
+    let request = request_native_paste(&mut app);
+    app.dispatch(FrontendCommand::Key(key(Key::Right, KeyModifiers::NONE)));
+    app.dispatch(FrontendCommand::Key(key(Key::Left, KeyModifiers::NONE)));
+    assert_eq!(app.editor.current().cursor, 0);
+    app.status = "Newer status".into();
+    let before = app.editor.current().text.clone();
+    reply_native_paste(&mut app, request, Some("stale"));
+    assert_eq!(app.editor.current().text, before);
+    assert_eq!(app.status, "Newer status");
+}
+
+#[test]
+fn native_clipboard_direct_state_changes_reject_delayed_replies() {
+    for mutation in 0..5 {
+        let mut app = native_clipboard_app();
+        let request = request_native_paste(&mut app);
+        match mutation {
+            0 => app.editor.current_mut().insert_str("edit"),
+            1 => app.editor.current_mut().set_primary_selection(2, 0),
+            2 => {
+                app.editor.current_mut().add_cursor_below();
+            }
+            3 => {
+                let id = app.editor.alloc_id();
+                let index = app.editor.add_buffer(Buffer::scratch(id));
+                app.editor.current_buffer = index;
+            }
+            _ => app.focus = Focus::Minibuffer(MinibufferMode::Command),
+        }
+        let before = app.editor.current().text.clone();
+        reply_native_paste(&mut app, request, Some("stale"));
+        assert_eq!(app.editor.current().text, before, "mutation {mutation}");
+    }
+}
+
+#[test]
+fn native_clipboard_empty_and_unavailable_results_do_not_mutate_text_or_clipboard() {
+    for value in [None, Some("")] {
+        let mut app = native_clipboard_app();
+        app.clipboard.text.set_plain("internal".into());
+        let before = app.editor.current().text.clone();
+        let request = request_native_paste(&mut app);
+        reply_native_paste(&mut app, request, value);
+        assert_eq!(app.editor.current().text, before);
+        assert_eq!(app.clipboard.text.text, "internal");
+        assert!(app.status.contains("empty") || app.status.contains("unavailable"));
+    }
+}
+
+#[test]
+fn native_clipboard_command_minibuffer_requests_paste_after_restoring_editor_focus() {
+    let mut app = native_clipboard_app();
+    app.handle_key(key(Key::F(4), KeyModifiers::NONE));
+    for ch in "paste-from-system-clipboard".chars() {
+        app.handle_key(key(Key::Char(ch), KeyModifiers::NONE));
+    }
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
+    assert!(matches!(app.focus, Focus::Editor));
+    assert!(matches!(
+        app.take_clipboard_requests().as_slice(),
+        [crate::frontend::ClipboardRequest::ReadText { .. }]
+    ));
+}
+
+#[test]
+fn system_clipboard_paste_rejects_read_only_major_modes_before_reading() {
+    let mut app = native_clipboard_app();
+    app.open_path(std::env::current_dir().unwrap()).unwrap();
+    let before = app.editor.current().text.clone();
+    app.run_command(CommandId::PasteFromSystemClipboard);
+    assert!(app.take_clipboard_requests().is_empty());
+    assert_eq!(app.editor.current().text, before);
+    assert!(app.status.contains("not a text buffer"));
+    // The terminal/process backend must apply the same guard.
+    app.frontend_clipboard = None;
+    app.run_command(CommandId::PasteFromSystemClipboard);
+    assert_eq!(app.editor.current().text, before);
 }

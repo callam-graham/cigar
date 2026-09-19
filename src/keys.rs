@@ -107,7 +107,6 @@ pub struct KeyPress {
 }
 
 impl KeyPress {
-    #[cfg(test)]
     pub fn new(code: Key, modifiers: KeyModifiers) -> Self {
         Self {
             code,

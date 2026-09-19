@@ -702,9 +702,11 @@ fn show_keybinds(app: &mut App) {
 }
 
 fn copy_to_system_clipboard(app: &mut App) {
+    app.focus = super::Focus::Editor;
     app.copy_to_system_clipboard();
 }
 
 fn paste_from_system_clipboard(app: &mut App) {
+    app.focus = super::Focus::Editor;
     app.paste_from_system_clipboard();
 }

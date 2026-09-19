@@ -154,6 +154,7 @@ enum MinibufferAction {
 
 impl App {
     pub(super) fn handle_key(&mut self, key: KeyPress) {
+        self.cancel_frontend_clipboard_paste();
         if self.handle_macro_control_key(key) {
             return;
         }

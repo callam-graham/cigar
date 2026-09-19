@@ -13,7 +13,7 @@ use super::git_status::{DiffOp, diff_lines, gutter_baseline_text, split_lines};
 
 /// Marker rendered in the gutter for one buffer line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum GutterMark {
+pub enum GutterMark {
     Added,
     Modified,
     /// Lines were removed at this seam in the working copy.
@@ -31,7 +31,7 @@ impl GutterMark {
 }
 
 /// Sparse map of zero-based buffer line to gutter marker.
-pub(crate) type GutterMarks = HashMap<usize, GutterMark>;
+pub type GutterMarks = HashMap<usize, GutterMark>;
 
 /// Worktree root of the repository containing `path`, if any.
 pub(crate) fn discover_repo_root(path: &Path) -> Option<PathBuf> {

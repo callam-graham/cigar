@@ -20,10 +20,49 @@ an existing terminal frontend. The architecture is split into:
 - `src/lib.rs` is the real `cigar_core` library target. It exposes editor state,
   command identifiers, LSP/domain APIs, and the current terminal application.
 - `src/frontend.rs` defines frontend-neutral in-process commands, events, and a
-  controller trait for a future GUI frontend.
-- The terminal frontend remains the only implemented frontend. No GUI toolkit is
-  selected yet; do not add a GUI release job until a real Linux and Windows GUI
+  controller trait shared by the terminal frontend and GUI prototype.
+- The terminal frontend is the production frontend. `crates/cigar-gui` is an
+  isolated Iced 0.14.0 custom-widget prototype; see `docs/iced-gui-plan.md` and
+  `docs/iced-gui-status.md` for implemented behavior and remaining gates.
+  Do not add a GUI release job until a real Linux and Windows GUI
   target is implemented and verified.
+- GUI viewport state lives in `crates/cigar-gui/src/viewport.rs`: per-buffer
+  logical windows, bounded visible-line limits, fractional wheel scrolling, and
+  cursor reveal. It does not reuse terminal pane geometry. `editor_view.rs`
+  caches shaped visible lines by buffer/revision/window, invalidates on scale
+  changes, and uses those paragraphs for pointer placement, drag selection and
+  primary/secondary selection and caret painting. Closed-buffer viewport entries
+  are dropped. Drag hit testing clamps to the visible surface; timed edge
+  autoscroll extends selections with bounded steps and stops at document edges.
+  Release, focus loss, keyboard input and stale buffer/revision state cancel
+  dragging. `line_layout.rs` caches grapheme cells from finite-width shaped
+  paragraphs for hit testing, caret placement and disjoint bidi selection paint.
+  Carets use downstream affinity and the logical last cluster at line end. Complete
+  lines within the bounded limit are shaped with full bidi context and pixel-offset
+  horizontal scrolling. Longer slices snap to Rope-fed grapheme boundaries with a
+  fixed context budget. Bidi context across arbitrarily long slices remains pending.
+- GUI IME composition lives in `crates/cigar-gui/src/ime.rs`. Preedit stays outside
+  core state and is supplied to Iced's over-the-spot overlay. Commit uses one neutral
+  text command; multi-cursor selection replacement is one undo transaction. Focus,
+  commands and stale editor origins cancel composition and reject late commits.
+- GUI presentation conversion lives in `crates/cigar-gui/src/presentation.rs`.
+  Shared themes color the editor and Iced chrome. Text-only line/Git gutters
+  reserve their own pixel space; Git markers are borrowed from the core cache
+  via `App::git_gutter_marks`, never computed during drawing. Toolbar font-size
+  controls update shaping, viewport and pointer/scroll metrics together, invalidate
+  layouts and cancel dragging. Font family remains system monospace.
+- GUI syntax colors use `SyntaxEngine::request_buffer` during app updates and
+  read-only `styles_for_range` queries for bounded visible source windows. The
+  worker builds an indexed source-byte style cache from Rope snapshots; parsing
+  and whole-document serialization stay off the UI thread. GUI rich paragraphs
+  retain their source mapping, and syntax cache revisions trigger recoloring.
+  Style reads require an exact document/language/theme match; pending parses show
+  current plain text. Terminal unchanged-line stale-style reuse is preserved.
+- GUI clipboard integration opts into ordered neutral `ClipboardRequest` effects;
+  Iced performs native reads/writes. `src/app/frontend_clipboard.rs` rejects stale
+  asynchronous paste replies by request ID and origin editor state. New core
+  commands/keys cancel pending reads. The terminal frontend retains its process clipboard
+  backend, and internal clipboard/multi-cursor paste semantics remain shared.
 - Cigar deliberately has no daemon/client or client/server mode. Frontends share
   Rust library state and commands in-process.
 
@@ -182,9 +221,13 @@ Syntax highlighting engine.
 - Extension-to-language mapping lives in this module.
 - Highlighting runs on a dedicated background thread (`cigar-highlight`), never on the draw path: a full re-parse of a large file takes hundreds of milliseconds.
   - Grammar/query configs are built on the worker thread, so they do not delay startup.
+  - Jobs clone the Rope; the worker serializes it and also builds source-byte
+    style ranges for bounded GUI queries. Superseded results are discarded before
+    cache insertion. `styles_for_range` converts only intersecting ranges back to
+    Rope character positions and never renders cached text.
   - `SyntaxEngine::highlight_buffer_lines(buffer, extension, start, count)` always returns immediately with the requested window of lines.
   - A newer revision of the same buffer cancels the parse in flight and supersedes queued jobs.
-  - `App::run_loop` calls `SyntaxEngine::poll_results()` each iteration to collect finished parses and trigger a redraw.
+  - `App::service_step` calls `SyntaxEngine::poll_results()` each iteration to collect finished parses and trigger a redraw.
 - Highlight output is cached by `(buffer_id, text_revision, language_key, theme_name)`, most-recently-used first, holding several entries so a split showing two buffers does not re-highlight both every frame.
 - While a parse is in flight the window is rendered from the buffer's **current** text, reusing styled lines from the previous parse wherever a line is unchanged. Rendered text must always match the buffer; only styling is allowed to lag.
 - Buffers with no grammar (plain text) skip the worker entirely and render the window directly.

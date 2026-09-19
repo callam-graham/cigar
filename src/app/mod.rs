@@ -39,6 +39,8 @@ pub(crate) mod agenda;
 mod commands;
 pub(crate) mod dired;
 mod editor_input;
+mod frontend_clipboard;
+mod frontend_controller;
 pub(crate) mod git_gutter;
 pub(crate) mod git_status;
 pub mod git_workflow;
@@ -53,7 +55,7 @@ use self::agenda::{
 };
 use self::commands::run as run_command;
 use self::dired::{DiredCrumb, FileSystem, PendingInput, RealFileSystem};
-pub(crate) use self::git_gutter::GutterMark;
+pub use self::git_gutter::{GutterMark, GutterMarks};
 use self::git_status::{
     checkout_branch_repo as git_checkout_branch_repo,
     checkout_previous_branch_repo as git_checkout_previous_branch_repo,
@@ -1041,6 +1043,7 @@ pub struct App {
     fs: Box<dyn FileSystem>,
     external_launcher: Box<dyn ExternalLauncher>,
     system_clipboard: Box<dyn SystemClipboard>,
+    frontend_clipboard: Option<std::cell::RefCell<frontend_clipboard::ClipboardState>>,
 }
 
 impl App {
@@ -1153,6 +1156,7 @@ impl App {
             fs: Box::new(RealFileSystem),
             external_launcher: Box::new(ProcessExternalLauncher),
             system_clipboard: Box::new(ProcessSystemClipboard),
+            frontend_clipboard: None,
         };
         if let Some(path) = initial_path {
             app.open_path(path)?;
@@ -1172,31 +1176,15 @@ impl App {
     #[cfg(feature = "terminal-frontend")]
     fn run_loop(&mut self, terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
         let mut needs_redraw = true;
+        let mut pending_event = None;
         while self.running {
+            needs_redraw |= self
+                .service_step_with_event(pending_event.take())
+                .needs_redraw;
             if let Some((width, height)) = self.pending_resize.take() {
                 force_terminal_resize(terminal, width, height)?;
                 needs_redraw = true;
             }
-            let terminal_changed = self.poll_terminal_sessions();
-            self.flush_pending_lsp_changes(false);
-            let lsp_changed = self.lsp.poll();
-            let inline_changed = if self.editor.current().is_text_mode()
-                || self.inline_lsp.pending_hint_request_id.is_some()
-                || !self.inline_lsp.diagnostics.is_empty()
-                || !self.inline_lsp.inlay_hints.is_empty()
-            {
-                self.refresh_inline_lsp_state(false)
-            } else {
-                false
-            };
-            let completion_changed = self.poll_pending_completion();
-            let highlight_changed = self.syntax.poll_results();
-            self.refresh_git_gutter();
-            needs_redraw |= terminal_changed
-                || lsp_changed
-                || inline_changed
-                || completion_changed
-                || highlight_changed;
             if needs_redraw {
                 terminal.draw(|frame| crate::ui::draw(frame, self))?;
                 needs_redraw = false;
@@ -1205,24 +1193,59 @@ impl App {
                 .app_event_rx
                 .recv_timeout(Duration::from_millis(self.event_poll_ms()))
             {
-                Ok(event) => {
-                    needs_redraw |= self.apply_app_event(event);
-                    // Key auto-repeat can deliver events faster than a frame takes
-                    // to draw. Applying everything already queued before drawing
-                    // keeps the cursor with the keyboard instead of rendering one
-                    // stale frame per backlogged keypress.
-                    for _ in 1..MAX_EVENTS_PER_FRAME {
-                        match self.app_event_rx.try_recv() {
-                            Ok(event) => needs_redraw |= self.apply_app_event(event),
-                            Err(_) => break,
-                        }
-                    }
-                }
+                Ok(event) => pending_event = Some(event),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {}
             }
         }
         Ok(())
+    }
+
+    /// Advance shared services without terminal setup, drawing, or waiting.
+    /// Call again by `poll_after`, or earlier when frontend input arrives.
+    pub fn service_step(&mut self) -> crate::frontend::ServiceUpdate {
+        self.service_step_with_event(None)
+    }
+
+    fn service_step_with_event(
+        &mut self,
+        first: Option<AppEvent>,
+    ) -> crate::frontend::ServiceUpdate {
+        let consumed = usize::from(first.is_some());
+        let mut needs_redraw = first
+            .map(|event| self.apply_app_event(event))
+            .unwrap_or(false);
+        for _ in consumed..MAX_EVENTS_PER_FRAME {
+            match self.app_event_rx.try_recv() {
+                Ok(event) => needs_redraw |= self.apply_app_event(event),
+                Err(_) => break,
+            }
+        }
+        let terminal_changed = self.poll_terminal_sessions();
+        self.flush_pending_lsp_changes(false);
+        let lsp_changed = self.lsp.poll();
+        let inline_changed = if self.editor.current().is_text_mode()
+            || self.inline_lsp.pending_hint_request_id.is_some()
+            || !self.inline_lsp.diagnostics.is_empty()
+            || !self.inline_lsp.inlay_hints.is_empty()
+        {
+            self.refresh_inline_lsp_state(false)
+        } else {
+            false
+        };
+        let completion_changed = self.poll_pending_completion();
+        let highlight_changed = self.syntax.poll_results();
+        self.refresh_git_gutter();
+        needs_redraw |= terminal_changed
+            || lsp_changed
+            || inline_changed
+            || completion_changed
+            || highlight_changed;
+        crate::frontend::ServiceUpdate {
+            needs_redraw,
+            poll_after: Duration::from_millis(self.event_poll_ms()),
+            running: self.running,
+        }
     }
 
     /// Returns whether the event changed anything the user can see.
@@ -3424,7 +3447,8 @@ impl App {
         self.git_gutter_marks(buffer_id).is_some()
     }
 
-    fn git_gutter_marks(&self, buffer_id: usize) -> Option<&git_gutter::GutterMarks> {
+    /// Cached, frontend-neutral markers. Reading never performs filesystem or Git work.
+    pub fn git_gutter_marks(&self, buffer_id: usize) -> Option<&GutterMarks> {
         if !self.git_gutter_enabled {
             return None;
         }
@@ -5096,7 +5120,7 @@ impl App {
         let copied = lines.len();
         let text = lines.join("\n");
         self.clipboard.text.set_plain(text.clone());
-        match self.system_clipboard.write_text(&text) {
+        match self.write_system_clipboard(&text) {
             Ok(()) => self.status = format!("Copied {copied} terminal line(s)"),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 self.status =
@@ -6818,7 +6842,7 @@ impl App {
             .map(|(start, end)| self.editor.current().text_range(start, end))
             .collect::<Vec<_>>();
         self.clipboard.text.set_segments(copied);
-        let _ = self.system_clipboard.write_text(&self.clipboard.text.text);
+        let _ = self.write_system_clipboard(&self.clipboard.text.text);
         self.status = format!("Copied {} chars", self.clipboard.text.text.chars().count());
     }
 
@@ -6833,7 +6857,7 @@ impl App {
             .map(|(start, end)| self.editor.current().text_range(start, end))
             .collect::<Vec<_>>();
         self.clipboard.text.set_segments(copied);
-        let _ = self.system_clipboard.write_text(&self.clipboard.text.text);
+        let _ = self.write_system_clipboard(&self.clipboard.text.text);
         self.editor.current_mut().delete_selections();
         self.on_current_buffer_changed();
         self.ensure_cursor_visible();
@@ -6871,7 +6895,7 @@ impl App {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        match self.system_clipboard.write_text(&text) {
+        match self.write_system_clipboard(&text) {
             Ok(()) => {
                 self.clipboard.text.set_plain(text);
                 self.status = format!(
@@ -6889,22 +6913,14 @@ impl App {
     }
 
     fn paste_from_system_clipboard(&mut self) {
+        if !self.require_text_buffer() {
+            return;
+        }
+        if self.request_frontend_clipboard_paste() {
+            return;
+        }
         match self.system_clipboard.read_text() {
-            Ok(text) => {
-                if text.is_empty() {
-                    self.status = "System clipboard is empty".to_string();
-                    return;
-                }
-                self.clipboard.text.set_plain(text.clone());
-                self.delete_selection_if_any();
-                self.editor.current_mut().insert_str(&text);
-                self.on_current_buffer_changed();
-                self.ensure_cursor_visible();
-                self.status = format!(
-                    "Pasted {} chars from system clipboard",
-                    text.chars().count()
-                );
-            }
+            Ok(text) => self.insert_system_clipboard_text(text),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 self.status = "System clipboard tool not found".to_string();
             }
@@ -6912,6 +6928,23 @@ impl App {
                 self.status = format!("System clipboard paste failed: {err}");
             }
         }
+    }
+
+    fn insert_system_clipboard_text(&mut self, text: String) {
+        if text.is_empty() {
+            self.status = "System clipboard is empty".to_string();
+            return;
+        }
+        self.clipboard.text.set_plain(text.clone());
+        self.delete_selection_if_any();
+        self.editor.current_mut().insert_str(&text);
+        self.on_current_buffer_changed();
+        self.ensure_cursor_visible();
+        self.refresh_completion_popup_if_visible();
+        self.status = format!(
+            "Pasted {} chars from system clipboard",
+            text.chars().count()
+        );
     }
 
     fn undo_edit(&mut self) {
