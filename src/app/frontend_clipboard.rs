@@ -63,6 +63,14 @@ impl App {
         }
     }
 
+    pub(super) fn shutdown_frontend_clipboard(&mut self) {
+        if let Some(state) = &self.frontend_clipboard {
+            let mut state = state.borrow_mut();
+            state.pending = None;
+            state.requests.clear();
+        }
+    }
+
     pub(super) fn request_frontend_clipboard_paste(&mut self) -> bool {
         let Some(state) = &self.frontend_clipboard else {
             return false;

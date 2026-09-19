@@ -126,7 +126,7 @@ platform results, and any blockers before expanding the interface.
 - [x] Integrate clipboard copy/paste through a frontend adapter while retaining
   the core's internal clipboard and selection semantics.
 - [x] Add line numbers, git gutter, theme mapping, and font-size controls.
-- [ ] Handle close requests with unsaved-buffer confirmation and orderly
+- [x] Handle close requests with unsaved-buffer confirmation and orderly
   shutdown of workers, LSP processes, and PTY sessions.
 
 Acceptance: the GUI can be used to edit and save real files with core-owned

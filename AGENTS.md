@@ -63,6 +63,10 @@ an existing terminal frontend. The architecture is split into:
   asynchronous paste replies by request ID and origin editor state. New core
   commands/keys cancel pending reads. The terminal frontend retains its process clipboard
   backend, and internal clipboard/multi-cursor paste semantics remain shared.
+- Confirmed quit is finalized at the shared `App` boundary. The next service step
+  clears pending frontend clipboard work, stops LSP and PTY children, joins PTY
+  reader and syntax worker threads, and returns `running = false`; `App::drop`
+  invokes the same idempotent teardown for abnormal frontend exits.
 - Cigar deliberately has no daemon/client or client/server mode. Frontends share
   Rust library state and commands in-process.
 

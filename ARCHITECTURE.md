@@ -55,6 +55,11 @@ Native GUI clipboard effects are drained after command/service updates and run
 through Iced tasks. Asynchronous paste replies are guarded by request ID and
 origin buffer/revision/cursor/selection; later input cancels pending reads.
 The internal clipboard and terminal process backend remain in the core.
+Confirmed quit is also owned by the shared `App` boundary. The service step
+performs idempotent teardown: pending frontend clipboard work is discarded, LSP
+is shut down, PTY children are reaped and reader threads joined, and the syntax
+worker is cancelled and joined. `App::drop` repeats this safely as a fallback
+when a frontend exits without another service tick.
 The default workspace member remains the terminal package. See the
 [Iced GUI implementation plan](docs/iced-gui-plan.md) and
 [prototype status](docs/iced-gui-status.md) for remaining implementation and

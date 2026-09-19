@@ -651,6 +651,12 @@ impl LspManager {
     }
 }
 
+impl Drop for LspManager {
+    fn drop(&mut self) {
+        self.stop_session();
+    }
+}
+
 pub fn health_report() -> String {
     let manager = LspManager::default();
     manager.health_check()

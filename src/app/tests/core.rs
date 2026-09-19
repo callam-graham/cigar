@@ -2688,6 +2688,56 @@ fn quit_prompts_before_closing_live_terminal() {
 }
 
 #[test]
+fn confirmed_quit_finalizes_shared_resources_once() {
+    let mut app = App::new().expect("app");
+    app.use_frontend_clipboard();
+    assert!(app.request_frontend_clipboard_paste());
+    assert!(!app.take_clipboard_requests().is_empty());
+    assert!(app.request_frontend_clipboard_paste());
+    app.syntax.request_buffer(app.editor.current(), Some("rs"));
+
+    app.request_quit();
+    assert!(!app.running);
+    assert!(!app.shutdown_complete);
+    let update = app.service_step();
+
+    assert!(!update.running);
+    assert!(app.shutdown_complete);
+    assert!(app.syntax.is_shutdown());
+    assert!(app.lsp.current_command().is_none());
+    assert!(app.take_clipboard_requests().is_empty());
+    assert!(app.project_search_inflight.is_none());
+    assert!(app.project_search_pending.is_none());
+    let second = app.service_step();
+    assert!(!second.running);
+    assert!(!second.needs_redraw);
+}
+
+#[test]
+fn cancelled_quit_keeps_services_running() {
+    let mut app = App::new().expect("app");
+    app.editor.current_mut().dirty = true;
+    app.request_quit();
+    app.resolve_quit_save_confirmation('c');
+    let update = app.service_step();
+    assert!(update.running);
+    assert!(!app.shutdown_complete);
+    assert!(!app.syntax.is_shutdown());
+}
+
+#[test]
+fn shutdown_stops_live_terminal_and_joins_reader() {
+    let mut app = App::new().expect("app");
+    app.open_terminal_from_command(crate::app::terminal::TerminalCommand::DefaultShell)
+        .expect("open terminal");
+    assert_eq!(app.terminal_sessions.len(), 1);
+    app.finalize_shutdown();
+    assert!(app.terminal_sessions.is_empty());
+    assert!(app.shutdown_complete);
+    app.finalize_shutdown();
+}
+
+#[test]
 fn kill_buffer_flow_prompts_before_closing_live_terminal() {
     let mut app = App::new().expect("app");
     app.open_terminal_from_command(crate::app::terminal::TerminalCommand::DefaultShell)

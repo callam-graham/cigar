@@ -966,6 +966,7 @@ pub struct App {
     pub theme: Theme,
     line_number_mode: LineNumberMode,
     running: bool,
+    shutdown_complete: bool,
     clipboard: ClipboardState,
     pub root_dir: PathBuf,
     dired_show_dotfiles: bool,
@@ -1070,6 +1071,7 @@ impl App {
             theme,
             line_number_mode: LineNumberMode::None,
             running: true,
+            shutdown_complete: false,
             clipboard: ClipboardState::default(),
             root_dir,
             dired_show_dotfiles: false,
@@ -1211,15 +1213,33 @@ impl App {
         &mut self,
         first: Option<AppEvent>,
     ) -> crate::frontend::ServiceUpdate {
+        if self.shutdown_complete {
+            return crate::frontend::ServiceUpdate {
+                needs_redraw: false,
+                poll_after: Duration::from_millis(self.event_poll_ms()),
+                running: false,
+            };
+        }
         let consumed = usize::from(first.is_some());
         let mut needs_redraw = first
             .map(|event| self.apply_app_event(event))
             .unwrap_or(false);
         for _ in consumed..MAX_EVENTS_PER_FRAME {
+            if !self.running {
+                break;
+            }
             match self.app_event_rx.try_recv() {
                 Ok(event) => needs_redraw |= self.apply_app_event(event),
                 Err(_) => break,
             }
+        }
+        if !self.running {
+            self.finalize_shutdown();
+            return crate::frontend::ServiceUpdate {
+                needs_redraw,
+                poll_after: Duration::from_millis(self.event_poll_ms()),
+                running: false,
+            };
         }
         let terminal_changed = self.poll_terminal_sessions();
         self.flush_pending_lsp_changes(false);
@@ -1246,6 +1266,33 @@ impl App {
             poll_after: Duration::from_millis(self.event_poll_ms()),
             running: self.running,
         }
+    }
+
+    /// Release frontend-independent process/thread resources after quit has been
+    /// confirmed. `Drop` calls this as a fallback for abnormal frontend exits.
+    fn finalize_shutdown(&mut self) {
+        if self.shutdown_complete {
+            return;
+        }
+        self.shutdown_complete = true;
+        self.running = false;
+        self.shutdown_frontend_clipboard();
+        self.pending_lsp_change = None;
+        self.pending_completion = None;
+        self.project_search_inflight = None;
+        self.project_search_pending = None;
+        self.git_status_loading = false;
+        self.git_status_request = None;
+        self.queued_git_status_request = None;
+        self.git_gutter_inflight.clear();
+        for session in self.terminal_sessions.values_mut() {
+            session.shutdown();
+        }
+        self.terminal_sessions.clear();
+        self.terminal_scrollback = None;
+        let _ = self.lsp.stop();
+        self.syntax.shutdown();
+        while self.app_event_rx.try_recv().is_ok() {}
     }
 
     /// Returns whether the event changed anything the user can see.
@@ -7655,6 +7702,12 @@ fn restore_terminal(mut session: UiTerminalSession) -> Result<()> {
     }
 
     first_error.map_or(Ok(()), |error| Err(error.into()))
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.finalize_shutdown();
+    }
 }
 
 #[cfg(test)]

@@ -27,7 +27,11 @@ release job has been added.
   status events now describe actual revision, buffer, and status changes.
 - Initial-path opening, a custom widget over the authoritative Rope, keyboard editing,
   status, and a basic minibuffer candidate list.
-- Close requests use the shared quit/unsaved confirmation flow.
+- Close requests use the shared quit/unsaved/live-terminal confirmation flow.
+  Once confirmed, the next core service step clears pending native clipboard
+  work, gracefully stops LSP, kills and reaps PTY children while joining their
+  readers, and cancels and joins the syntax worker. Teardown is idempotent, and
+  `App::drop` provides the same fallback if a frontend exits before another tick.
 - Drawing seeks directly into each visible Rope line and caps output at 512
   rows and 1024 characters per row. Each buffer remembers its GUI viewport;
   closed-buffer viewport entries are removed.

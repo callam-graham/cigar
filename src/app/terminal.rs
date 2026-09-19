@@ -115,6 +115,7 @@ impl Default for ParseState {
 struct TerminalReaderState {
     output: VecDeque<u8>,
     exited: bool,
+    shutdown: bool,
     wake_pending: bool,
     reader_error: Option<String>,
 }
@@ -151,6 +152,7 @@ pub struct TerminalSession {
     child: Box<dyn Child + Send>,
     screen: TerminalScreen,
     reader_state: Arc<(Mutex<TerminalReaderState>, Condvar)>,
+    reader_thread: Option<std::thread::JoinHandle<()>>,
     wake_tx: Sender<AppEvent>,
     last_view: TerminalView,
     exited: bool,
@@ -1055,6 +1057,7 @@ impl TerminalSession {
             Mutex::new(TerminalReaderState {
                 output: VecDeque::with_capacity(8192),
                 exited: false,
+                shutdown: false,
                 wake_pending: false,
                 reader_error: None,
             }),
@@ -1062,7 +1065,7 @@ impl TerminalSession {
         ));
         let shared_state = Arc::clone(&reader_state);
         let reader_wake_tx = wake_tx.clone();
-        std::thread::spawn(move || {
+        let reader_thread = std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
             loop {
                 match reader.read(&mut buf) {
@@ -1084,9 +1087,13 @@ impl TerminalSession {
                             let Ok(state) = lock.lock() else { return };
                             let Ok(mut state) = space_available.wait_while(state, |state| {
                                 state.output.len() >= TERMINAL_OUTPUT_QUEUE_CAPACITY
+                                    && !state.shutdown
                             }) else {
                                 return;
                             };
+                            if state.shutdown {
+                                return;
+                            }
                             let (count, should_wake) = queue_output(
                                 &mut state,
                                 &buf[offset..n],
@@ -1122,6 +1129,7 @@ impl TerminalSession {
             child,
             screen,
             reader_state,
+            reader_thread: Some(reader_thread),
             wake_tx,
             last_view,
             exited: false,
@@ -1283,15 +1291,31 @@ impl TerminalSession {
             }
         }
     }
+
+    /// Stop the child and join its reader. Safe to call before `Drop`.
+    pub fn shutdown(&mut self) {
+        {
+            let (lock, space_available) = &*self.reader_state;
+            if let Ok(mut state) = lock.lock() {
+                state.shutdown = true;
+                space_available.notify_all();
+            }
+        }
+        if !self.reaped {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.reaped = true;
+            self.exited = true;
+        }
+        if let Some(reader) = self.reader_thread.take() {
+            let _ = reader.join();
+        }
+    }
 }
 
 impl Drop for TerminalSession {
     fn drop(&mut self) {
-        if self.reaped {
-            return;
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.shutdown();
     }
 }
 
@@ -1829,6 +1853,7 @@ mod tests {
         let mut state = TerminalReaderState {
             output: (0..10).collect(),
             exited: false,
+            shutdown: false,
             wake_pending: true,
             reader_error: None,
         };

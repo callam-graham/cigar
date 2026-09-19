@@ -75,9 +75,11 @@ pub struct SyntaxEngine {
     /// different buffers does not re-highlight both files on every frame.
     cache: Vec<(HighlightCacheKey, HighlightData)>,
     revision: u64,
-    job_tx: Sender<HighlightJob>,
+    job_tx: Option<Sender<HighlightJob>>,
     result_rx: Receiver<HighlightResult>,
     running: RunningJob,
+    shutdown: Arc<AtomicUsize>,
+    worker: Option<std::thread::JoinHandle<()>>,
     /// Keys handed to the worker but not yet reported back, so a pending parse is
     /// not re-queued on every frame.
     in_flight: Vec<HighlightCacheKey>,
@@ -89,18 +91,22 @@ impl SyntaxEngine {
         let (result_tx, result_rx) = channel::<HighlightResult>();
         let running: RunningJob = Arc::new(Mutex::new(None));
         let worker_running = Arc::clone(&running);
-        std::thread::Builder::new()
+        let shutdown = Arc::new(AtomicUsize::new(0));
+        let worker_shutdown = Arc::clone(&shutdown);
+        let worker = std::thread::Builder::new()
             .name("cigar-highlight".to_string())
-            .spawn(move || highlight_worker(job_rx, result_tx, worker_running))
+            .spawn(move || highlight_worker(job_rx, result_tx, worker_running, worker_shutdown))
             .expect("failed to spawn syntax highlighting thread");
 
         Self {
             theme,
             cache: Vec::new(),
             revision: 0,
-            job_tx,
+            job_tx: Some(job_tx),
             result_rx,
             running,
+            shutdown,
+            worker: Some(worker),
             in_flight: Vec::new(),
         }
     }
@@ -129,6 +135,9 @@ impl SyntaxEngine {
     /// Queue a structurally shared snapshot; document serialization and parsing
     /// happen on the worker. This does not build any display text.
     pub fn request_buffer(&mut self, buffer: &Buffer, extension: Option<&str>) {
+        if self.job_tx.is_none() {
+            return;
+        }
         let key = self.buffer_key(buffer, extension);
         if key.language_key.is_some() && !self.cache.iter().any(|(cached, _)| cached == &key) {
             self.request_highlight(buffer, &key);
@@ -237,6 +246,29 @@ impl SyntaxEngine {
         }
     }
 
+    /// Cancel parsing, reject future work, and join the worker. Safe to repeat.
+    pub fn shutdown(&mut self) {
+        if self.worker.is_none() {
+            return;
+        }
+        self.shutdown.store(1, Ordering::Release);
+        if let Ok(running) = self.running.lock()
+            && let Some((_, cancel)) = running.as_ref()
+        {
+            cancel.store(1, Ordering::Release);
+        }
+        self.job_tx.take();
+        self.in_flight.clear();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_shutdown(&self) -> bool {
+        self.worker.is_none()
+    }
+
     fn store_result(&mut self, result: HighlightResult) {
         if !self.in_flight.contains(&result.key) || result.key.theme_name != self.theme.name {
             return;
@@ -270,7 +302,7 @@ impl SyntaxEngine {
             source: buffer.text.clone(),
             theme: self.theme,
         };
-        if self.job_tx.send(job).is_ok() {
+        if self.job_tx.as_ref().is_some_and(|tx| tx.send(job).is_ok()) {
             self.in_flight.push(key.clone());
         }
     }
@@ -390,6 +422,7 @@ fn highlight_worker(
     job_rx: Receiver<HighlightJob>,
     result_tx: Sender<HighlightResult>,
     running: RunningJob,
+    shutdown: Arc<AtomicUsize>,
 ) {
     // Grammars and their queries are expensive to compile, so build them here
     // rather than on the main thread during startup.
@@ -397,6 +430,9 @@ fn highlight_worker(
     let mut queue: VecDeque<HighlightJob> = VecDeque::new();
 
     loop {
+        if shutdown.load(Ordering::Acquire) != 0 {
+            return;
+        }
         if queue.is_empty() {
             match job_rx.recv() {
                 Ok(job) => queue.push_back(job),
@@ -405,6 +441,9 @@ fn highlight_worker(
         }
         while let Ok(job) = job_rx.try_recv() {
             queue.push_back(job);
+        }
+        if shutdown.load(Ordering::Acquire) != 0 {
+            return;
         }
         drop_superseded(&mut queue);
 
@@ -415,6 +454,15 @@ fn highlight_worker(
         let cancel = Arc::new(AtomicUsize::new(0));
         if let Ok(mut slot) = running.lock() {
             *slot = Some((job.key.clone(), Arc::clone(&cancel)));
+        }
+        // Cover shutdown racing between the queue check and publishing the
+        // current job's cancellation token.
+        if shutdown.load(Ordering::Acquire) != 0 {
+            cancel.store(1, Ordering::Release);
+            if let Ok(mut slot) = running.lock() {
+                *slot = None;
+            }
+            return;
         }
         let highlighted = highlight_source(
             &configs,
@@ -435,6 +483,12 @@ fn highlight_worker(
         {
             return;
         }
+    }
+}
+
+impl Drop for SyntaxEngine {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -987,6 +1041,20 @@ mod tests {
             },
         });
         assert!(syntax.cache.is_empty());
+    }
+
+    #[test]
+    fn shutdown_cancels_and_joins_the_worker_idempotently() {
+        let mut syntax = SyntaxEngine::new(default_theme());
+        let mut buffer = Buffer::empty_for_path(83, PathBuf::from("shutdown.rs"));
+        buffer.text = Rope::from_str(&format!("fn value() {{}}\n{}", "// work\n".repeat(100_000)));
+        syntax.request_buffer(&buffer, Some("rs"));
+        syntax.shutdown();
+        assert!(syntax.is_shutdown());
+        assert!(syntax.in_flight.is_empty());
+        syntax.shutdown();
+        syntax.request_buffer(&buffer, Some("rs"));
+        assert!(syntax.in_flight.is_empty());
     }
 
     #[test]
