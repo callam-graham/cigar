@@ -62,17 +62,11 @@ pub(super) fn classify(
         }
         (Key::Char('n'), m) if m.contains(KeyModifiers::ALT) => EditorAction::LspDiagNext,
         (Key::Char('p'), m) if m.contains(KeyModifiers::ALT) => EditorAction::LspDiagPrev,
-        (Key::Char(';'), m) if m.contains(KeyModifiers::ALT) => {
-            EditorAction::OpenJumpCharPrompt
-        }
-        (Key::Left, m)
-            if m.contains(KeyModifiers::ALT) && !m.contains(KeyModifiers::CONTROL) =>
-        {
+        (Key::Char(';'), m) if m.contains(KeyModifiers::ALT) => EditorAction::OpenJumpCharPrompt,
+        (Key::Left, m) if m.contains(KeyModifiers::ALT) && !m.contains(KeyModifiers::CONTROL) => {
             EditorAction::OpenMoveToCharBackwardPrompt
         }
-        (Key::Right, m)
-            if m.contains(KeyModifiers::ALT) && !m.contains(KeyModifiers::CONTROL) =>
-        {
+        (Key::Right, m) if m.contains(KeyModifiers::ALT) && !m.contains(KeyModifiers::CONTROL) => {
             EditorAction::OpenMoveToCharForwardPrompt
         }
         (Key::Char(' '), KeyModifiers::CONTROL) => EditorAction::PushMark,
@@ -84,19 +78,13 @@ pub(super) fn classify(
         (Key::Up, m) if m.contains(KeyModifiers::ALT) && !m.contains(KeyModifiers::CONTROL) => {
             EditorAction::AddCursorAbove
         }
-        (Key::Down, m)
-            if m.contains(KeyModifiers::ALT) && !m.contains(KeyModifiers::CONTROL) =>
-        {
+        (Key::Down, m) if m.contains(KeyModifiers::ALT) && !m.contains(KeyModifiers::CONTROL) => {
             EditorAction::AddCursorBelow
         }
-        (Key::Left, m)
-            if m.contains(KeyModifiers::CONTROL) && m.contains(KeyModifiers::ALT) =>
-        {
+        (Key::Left, m) if m.contains(KeyModifiers::CONTROL) && m.contains(KeyModifiers::ALT) => {
             EditorAction::MoveWordEndLeft { selecting }
         }
-        (Key::Right, m)
-            if m.contains(KeyModifiers::CONTROL) && m.contains(KeyModifiers::ALT) =>
-        {
+        (Key::Right, m) if m.contains(KeyModifiers::CONTROL) && m.contains(KeyModifiers::ALT) => {
             EditorAction::MoveWordEndRight { selecting }
         }
         (Key::Left, m) if m.contains(KeyModifiers::CONTROL) => {

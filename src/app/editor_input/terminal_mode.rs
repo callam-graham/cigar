@@ -36,9 +36,7 @@ pub(super) fn classify_passthrough(key: KeyPress) -> Option<EditorAction> {
         {
             Some(EditorAction::TerminalCopySelection)
         }
-        (Key::Up, m)
-            if m.contains(KeyModifiers::CONTROL) && m.contains(KeyModifiers::SHIFT) =>
-        {
+        (Key::Up, m) if m.contains(KeyModifiers::CONTROL) && m.contains(KeyModifiers::SHIFT) => {
             Some(EditorAction::TerminalScrollbackEnter)
         }
         _ => None,

@@ -1,7 +1,7 @@
 use super::*;
 use crate::editor::DiredEntry;
-use crate::lsp::{CompletionEdit, CompletionItemData, DiagnosticItem, GotoLocation};
 use crate::keys::{Key, KeyModifiers, KeyPress};
+use crate::lsp::{CompletionEdit, CompletionItemData, DiagnosticItem, GotoLocation};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 

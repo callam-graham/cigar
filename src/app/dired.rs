@@ -4,8 +4,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use anyhow::Result;
 use crate::keys::{Key, KeyModifiers, KeyPress};
+use anyhow::Result;
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -383,15 +383,11 @@ pub fn goto_destination_from_key(key: KeyPress) -> Option<Option<PathBuf>> {
         #[cfg(not(windows))]
         (Key::Char('n'), _) => Some(home.map(|p| p.join("Documents").join("Notes"))),
         #[cfg(not(windows))]
-        (Key::Char(ch), m)
-            if m.contains(KeyModifiers::SHIFT) && ch.eq_ignore_ascii_case(&'n') =>
-        {
+        (Key::Char(ch), m) if m.contains(KeyModifiers::SHIFT) && ch.eq_ignore_ascii_case(&'n') => {
             Some(Some(PathBuf::from("/mnt/data1")))
         }
         #[cfg(not(windows))]
-        (Key::Char(ch), m)
-            if m.contains(KeyModifiers::SHIFT) && ch.eq_ignore_ascii_case(&'d') =>
-        {
+        (Key::Char(ch), m) if m.contains(KeyModifiers::SHIFT) && ch.eq_ignore_ascii_case(&'d') => {
             Some(home.map(|p| p.join("Downloads")))
         }
         #[cfg(not(windows))]
@@ -922,10 +918,7 @@ impl App {
             return Some(preview.join("\n"));
         }
         if !should_preview_file(entry) {
-            return Some(format!(
-                "{}\n\n(preview skipped)",
-                entry.path.display()
-            ));
+            return Some(format!("{}\n\n(preview skipped)", entry.path.display()));
         }
         let bytes = fs::read(&entry.path).ok()?;
         if bytes.iter().take(4096).any(|byte| *byte == 0) {
@@ -1597,14 +1590,12 @@ mod tests {
     #[cfg(not(windows))]
     fn goto_destination_mapping_uses_notes_and_shift_n_on_linux() {
         let home = std::env::var_os("HOME").map(PathBuf::from).expect("home");
-        let notes =
-            goto_destination_from_key(KeyPress::new(Key::Char('n'), KeyModifiers::NONE))
-                .expect("notes key")
-                .expect("notes path");
-        let nvme =
-            goto_destination_from_key(KeyPress::new(Key::Char('N'), KeyModifiers::SHIFT))
-                .expect("nvme key")
-                .expect("nvme path");
+        let notes = goto_destination_from_key(KeyPress::new(Key::Char('n'), KeyModifiers::NONE))
+            .expect("notes key")
+            .expect("notes path");
+        let nvme = goto_destination_from_key(KeyPress::new(Key::Char('N'), KeyModifiers::SHIFT))
+            .expect("nvme key")
+            .expect("nvme path");
 
         assert_eq!(notes, home.join("Documents").join("Notes"));
         assert_eq!(nvme, PathBuf::from("/mnt/data1"));

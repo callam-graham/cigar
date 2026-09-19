@@ -33,9 +33,7 @@ pub(super) fn classify(key: KeyPress, viewport_rows: usize) -> Option<EditorActi
         (Key::Char('t'), KeyModifiers::NONE) => EditorAction::DiredToggleDetails,
         (Key::Char('g'), KeyModifiers::NONE) => EditorAction::DiredGotoLeader,
         (Key::Char('c'), KeyModifiers::NONE) => EditorAction::DiredCopyNames,
-        (Key::Char(ch), m)
-            if m.contains(KeyModifiers::SHIFT) && ch.eq_ignore_ascii_case(&'c') =>
-        {
+        (Key::Char(ch), m) if m.contains(KeyModifiers::SHIFT) && ch.eq_ignore_ascii_case(&'c') => {
             EditorAction::DiredCopyPaths
         }
         (Key::Char('c'), KeyModifiers::CONTROL) => EditorAction::DiredCopyEntries,
@@ -46,14 +44,10 @@ pub(super) fn classify(key: KeyPress, viewport_rows: usize) -> Option<EditorActi
         (Key::Char('f'), KeyModifiers::NONE) => EditorAction::DiredFilter,
         (Key::Char('s'), KeyModifiers::NONE) => EditorAction::DiredToggleSort,
         (Key::Char('z'), KeyModifiers::NONE) => EditorAction::DiredArchiveZip,
-        (Key::Char(ch), m)
-            if m.contains(KeyModifiers::SHIFT) && ch.eq_ignore_ascii_case(&'z') =>
-        {
+        (Key::Char(ch), m) if m.contains(KeyModifiers::SHIFT) && ch.eq_ignore_ascii_case(&'z') => {
             EditorAction::DiredArchiveTarGz
         }
-        (Key::Char(ch), m)
-            if m.contains(KeyModifiers::SHIFT) && ch.eq_ignore_ascii_case(&'d') =>
-        {
+        (Key::Char(ch), m) if m.contains(KeyModifiers::SHIFT) && ch.eq_ignore_ascii_case(&'d') => {
             EditorAction::DiredDeleteEntries
         }
         _ => return None,
