@@ -24,16 +24,24 @@ jobs:
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
           . "$HOME/.cargo/env"
           rustup target add x86_64-pc-windows-gnu
-      - name: Test and build
+      - name: Test and build terminal app
         run: |
           . "$HOME/.cargo/env"
-          cargo check --locked --all-targets
+          cargo check --locked -p cigar --all-targets
           cargo check --locked --no-default-features --lib
-          cargo test --locked
-          cargo build --locked --release --bin cigar
-          cargo build --locked --release --bin cigar --target x86_64-pc-windows-gnu
+          cargo test --locked -p cigar
+          cargo build --locked --release -p cigar --bin cigar
+          cargo build --locked --release -p cigar --bin cigar --target x86_64-pc-windows-gnu
           mkdir -p dist/windows
           cp target/x86_64-pc-windows-gnu/release/cigar.exe dist/windows/cigar.exe
+      - name: Test and build GUI prototype
+        run: |
+          . "$HOME/.cargo/env"
+          cargo check --locked -p cigar-gui --all-targets
+          cargo test --locked -p cigar-gui
+          cargo build --locked -p cigar-gui
+          cargo build --locked -p cigar-gui --target x86_64-pc-windows-gnu
+          test -f target/x86_64-pc-windows-gnu/debug/cigar-gui.exe
       - name: Build Debian package for validation
         run: |
           . "$HOME/.cargo/env"

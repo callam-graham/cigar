@@ -1,7 +1,7 @@
 //! Custom Iced widget: the same shaped paragraphs are drawn and hit-tested.
 use cigar_core::syntax::{SyntaxEngine, SyntaxSpan};
 use cigar_core::{
-    EditorState,
+    EditorState, MajorMode,
     app::{GutterMark, GutterMarks, LineNumberMode},
     frontend::FrontendCommand,
 };
@@ -28,11 +28,17 @@ pub struct EditorView<'a> {
     pub window_focused: bool,
     pub syntax: &'a SyntaxEngine,
     pub editor: &'a EditorState,
+    pub pane_index: usize,
     pub enabled: bool,
     pub metrics: TextMetrics,
     pub theme: cigar_core::theme::Theme,
     pub line_numbers: LineNumberMode,
     pub git_marks: Option<&'a GutterMarks>,
+    pub diagnostics: &'a [cigar_core::lsp::DiagnosticItem],
+    pub completion: Option<&'a [cigar_core::lsp::CompletionItemData]>,
+    pub completion_selected: usize,
+    pub hover: Option<&'a [String]>,
+    pub inlay_hints: &'a [cigar_core::lsp::InlayHintItem],
 }
 
 impl EditorView<'_> {
@@ -48,6 +54,232 @@ impl EditorView<'_> {
 }
 const PADDING: f32 = 4.0;
 const DRAG_INTERVAL: Duration = Duration::from_millis(50);
+
+fn mode_marker(
+    buffer: &cigar_core::Buffer,
+    line: usize,
+) -> Option<(&'static str, cigar_core::style::Color)> {
+    use cigar_core::style::Color as C;
+    match &buffer.major_mode {
+        MajorMode::Dired(state) => state.entries.get(line).map(|entry| {
+            if entry.marked {
+                ("*", C::LightYellow)
+            } else if entry.is_dir {
+                ("▸", C::LightBlue)
+            } else {
+                ("·", C::Gray)
+            }
+        }),
+        MajorMode::Agenda(state) => state.rows.get(line).map(|row| match row {
+            cigar_core::editor::AgendaRow::Header(_) => ("§", C::LightCyan),
+            cigar_core::editor::AgendaRow::Task(task) if task.done => ("✓", C::LightGreen),
+            cigar_core::editor::AgendaRow::Task(_) => ("○", C::Yellow),
+        }),
+        MajorMode::GitStatus(state) => state.rows.get(line).map(|row| match row {
+            cigar_core::editor::GitStatusRow::Header(_) => ("G", C::LightMagenta),
+            cigar_core::editor::GitStatusRow::Section { .. } => ("▾", C::LightCyan),
+            cigar_core::editor::GitStatusRow::File { staged: true, .. } => ("+", C::LightGreen),
+            cigar_core::editor::GitStatusRow::File { .. } => ("●", C::Yellow),
+            cigar_core::editor::GitStatusRow::Error(_) => ("!", C::LightRed),
+            _ => ("·", C::Gray),
+        }),
+        MajorMode::GitDiff(_) => {
+            let ch = buffer.text.line(line).chars().next()?;
+            match ch {
+                '+' => Some(("+", C::LightGreen)),
+                '-' => Some(("−", C::LightRed)),
+                _ => Some(("│", C::Gray)),
+            }
+        }
+        MajorMode::GitBlame(state) => state.rows.get(line).map(|_| ("│", C::DarkGray)),
+        MajorMode::Keybindings(state) => state.rows.get(line).map(|row| match row {
+            cigar_core::editor::KeybindingsRow::Title(_) => ("K", C::LightCyan),
+            cigar_core::editor::KeybindingsRow::Section(_) => ("§", C::LightMagenta),
+            cigar_core::editor::KeybindingsRow::Entry { .. } => ("⌘", C::Yellow),
+            _ => ("·", C::Gray),
+        }),
+        MajorMode::Text | MajorMode::Terminal(_) => None,
+    }
+}
+
+fn mode_styles(
+    buffer: &cigar_core::Buffer,
+    line: usize,
+    source_start: usize,
+    source: &str,
+) -> Vec<SyntaxSpan> {
+    use cigar_core::{
+        MajorMode,
+        editor::{AgendaPriority, AgendaRow, GitStatusRow, KeybindingsRow},
+        style::{Color as C, Style},
+    };
+    let source_end = source_start.saturating_add(source.chars().count());
+    let mut spans = Vec::new();
+    let mut add = |start: usize, end: usize, fg: C| {
+        let start = start.max(source_start);
+        let end = end.min(source_end);
+        if start < end {
+            spans.push(SyntaxSpan {
+                start,
+                end,
+                style: Style {
+                    fg: Some(fg),
+                    ..Style::default()
+                },
+            });
+        }
+    };
+    match &buffer.major_mode {
+        MajorMode::Dired(state) => {
+            if let Some(entry) = state.entries.get(line) {
+                let fg = if entry.marked {
+                    C::LightYellow
+                } else if entry.is_dir {
+                    C::LightBlue
+                } else {
+                    C::Gray
+                };
+                add(source_start, source_end, fg);
+            }
+        }
+        MajorMode::Agenda(state) => match state.rows.get(line) {
+            Some(AgendaRow::Header(_)) => add(source_start, source_end, C::LightCyan),
+            Some(AgendaRow::Task(task)) => {
+                let fg = if task.done {
+                    C::LightGreen
+                } else {
+                    match task.priority {
+                        AgendaPriority::High => C::LightRed,
+                        AgendaPriority::Low => C::Gray,
+                        AgendaPriority::Neutral => C::White,
+                    }
+                };
+                add(source_start, source_end, fg);
+            }
+            None => {}
+        },
+        MajorMode::GitStatus(state) => match state.rows.get(line) {
+            Some(GitStatusRow::Header(_) | GitStatusRow::Section { .. }) => {
+                add(source_start, source_end, C::LightCyan)
+            }
+            Some(GitStatusRow::File { kind, staged, .. }) => {
+                let fg = if *staged {
+                    C::LightGreen
+                } else {
+                    match kind {
+                        cigar_core::editor::GitChangeKind::Added => C::LightGreen,
+                        cigar_core::editor::GitChangeKind::Deleted
+                        | cigar_core::editor::GitChangeKind::Conflicted => C::LightRed,
+                        _ => C::Yellow,
+                    }
+                };
+                add(source_start, source_end, fg);
+            }
+            Some(GitStatusRow::Error(_)) => add(source_start, source_end, C::LightRed),
+            Some(GitStatusRow::Branch { current: true, .. }) => {
+                add(source_start, source_end, C::LightGreen)
+            }
+            _ => {}
+        },
+        MajorMode::GitDiff(_) => match source.chars().next() {
+            Some('+') => add(source_start, source_end, C::LightGreen),
+            Some('-') => add(source_start, source_end, C::LightRed),
+            _ => {}
+        },
+        MajorMode::GitBlame(state) => {
+            if state.rows.get(line).is_some() {
+                add(
+                    source_start,
+                    source_start + source.chars().count().min(53),
+                    C::DarkGray,
+                );
+            }
+        }
+        MajorMode::Keybindings(state) => match state.rows.get(line) {
+            Some(KeybindingsRow::Title(_)) => add(source_start, source_end, C::LightCyan),
+            Some(KeybindingsRow::Section(_)) => add(source_start, source_end, C::LightMagenta),
+            Some(KeybindingsRow::Entry { keys, .. }) => {
+                if let Some(key_start) = source.find(keys.as_str()) {
+                    let start = source_start + source[..key_start].chars().count();
+                    add(start, start + keys.chars().count(), C::LightYellow);
+                }
+            }
+            _ => {}
+        },
+        MajorMode::Text | MajorMode::Terminal(_) => {}
+    }
+    spans
+}
+
+fn pane_cursor_command(command: FrontendCommand, pane: usize) -> FrontendCommand {
+    match command {
+        FrontendCommand::PlaceCursor {
+            buffer_id,
+            revision,
+            position,
+            selecting,
+        } => FrontendCommand::PlaceCursorInPane {
+            pane,
+            buffer_id,
+            revision,
+            position,
+            selecting,
+        },
+        other => other,
+    }
+}
+
+fn cursor_overlay_anchor(
+    state: &SurfaceState,
+    buffer: &cigar_core::Buffer,
+    window: Window,
+    bounds: Rectangle,
+    metrics: TextMetrics,
+) -> Option<Point> {
+    let (line_index, _) = buffer.line_col();
+    let line = state.lines.get(&line_index)?;
+    Some(Point::new(
+        bounds.x + PADDING + line.layout.x(buffer.cursor) - line.offset(window, metrics),
+        bounds.y + line_index.saturating_sub(window.top) as f32 * metrics.row_height(),
+    ))
+}
+
+fn popup_bounds(
+    bounds: Rectangle,
+    anchor: Point,
+    rows: usize,
+    max_width: f32,
+    row_height: f32,
+) -> Rectangle {
+    let width = max_width.min(bounds.width.max(1.0));
+    let height = (rows as f32 * row_height + 8.0).min(bounds.height.max(1.0));
+    let x = anchor
+        .x
+        .clamp(bounds.x, (bounds.x + bounds.width - width).max(bounds.x));
+    let y = (anchor.y + row_height).min((bounds.y + bounds.height - height).max(bounds.y));
+    Rectangle::new(Point::new(x, y), Size::new(width, height))
+}
+
+fn completion_target(
+    bounds: Rectangle,
+    anchor: Point,
+    point: Point,
+    count: usize,
+    selected: usize,
+    row_height: f32,
+) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    let first = selected.saturating_sub(3);
+    let visible = count.saturating_sub(first).min(7);
+    let popup = popup_bounds(bounds, anchor, visible, 360.0, row_height);
+    if !popup.contains(point) {
+        return None;
+    }
+    let row = ((point.y - popup.y - 4.0) / row_height).floor().max(0.0) as usize;
+    Some(first + row.min(visible.saturating_sub(1)))
+}
 
 #[derive(Clone, Debug, PartialEq)]
 struct RenderKey {
@@ -88,6 +320,7 @@ struct SurfaceState {
     drag_point: Option<Point>,
     drag_deadline: Option<Instant>,
     metrics: TextMetrics,
+    reported_viewport: Option<(usize, usize, u64, Window)>,
 }
 
 impl SurfaceState {
@@ -151,11 +384,16 @@ impl SurfaceState {
         syntax: Option<&SyntaxEngine>,
     ) -> Window {
         let reveal_after_resize = self.key.as_ref().is_some_and(|old| {
-            old.buffer_id == editor.current().id && old.size != bounds.size()
-                && self.lines.get(&editor.current().line_col().0).is_some_and(|line| {
-                    let x = line.layout.x(editor.current().cursor) - line.offset(old.window, self.metrics);
-                    line.complete && x >= 0.0 && x + PADDING < old.size.width
-                })
+            old.buffer_id == editor.current().id
+                && old.size != bounds.size()
+                && self
+                    .lines
+                    .get(&editor.current().line_col().0)
+                    .is_some_and(|line| {
+                        let x = line.layout.x(editor.current().cursor)
+                            - line.offset(old.window, self.metrics);
+                        line.complete && x >= 0.0 && x + PADDING < old.size.width
+                    })
         });
         let rows = (bounds.height / self.metrics.row_height()) as usize;
         let columns = ((bounds.width - PADDING).max(0.0) / self.metrics.column_width()) as usize;
@@ -246,7 +484,7 @@ impl SurfaceState {
                     syntax.styles_for_range(buffer, extension, start, source.chars().count())
                 })
             } else {
-                Vec::new()
+                mode_styles(buffer, line, start, &source)
             };
             // Cache relative ranges so unchanged lines can be relocated after edits.
             let styles: Vec<_> = styles
@@ -417,7 +655,10 @@ impl Widget<Message, Theme, Renderer> for EditorView<'_> {
                     *now,
                     Some(self.syntax),
                 ) {
-                    shell.publish(Message::Command(command));
+                    shell.publish(Message::Command(pane_cursor_command(
+                        command,
+                        self.pane_index,
+                    )));
                 }
                 if state.ime_reset_seen != self.ime_reset {
                     state.ime_reset_seen = self.ime_reset;
@@ -431,7 +672,8 @@ impl Widget<Message, Theme, Renderer> for EditorView<'_> {
                     let buffer = self.editor.current();
                     let line_index = buffer.line_col().0;
                     if let Some(line) = state.lines.get(&line_index)
-                        && (line.layout.source_start..=line.layout.source_end).contains(&buffer.cursor)
+                        && (line.layout.source_start..=line.layout.source_end)
+                            .contains(&buffer.cursor)
                     {
                         let caret = Rectangle::new(
                             Point::new(
@@ -453,6 +695,21 @@ impl Widget<Message, Theme, Renderer> for EditorView<'_> {
                             });
                         }
                     }
+                }
+                let window = state.sync_styled(self.editor, bounds, Some(self.syntax));
+                let buffer = self.editor.current();
+                let report = (self.pane_index, buffer.id, buffer.text_revision, window);
+                if state.reported_viewport != Some(report) {
+                    state.reported_viewport = Some(report);
+                    shell.publish(Message::Viewport {
+                        pane: self.pane_index,
+                        buffer_id: buffer.id,
+                        revision: buffer.text_revision,
+                        top: window.top,
+                        left: window.left,
+                        rows: window.rows,
+                        columns: window.columns,
+                    });
                 }
             }
             iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(modifiers)) => {
@@ -483,19 +740,79 @@ impl Widget<Message, Theme, Renderer> for EditorView<'_> {
             }
             iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
                 if self.enabled
-                    && self.editor.current().is_text_mode()
+                    && !self.editor.current().is_terminal_mode()
                     && cursor.is_over(bounds) =>
             {
                 let window = state.sync_styled(self.editor, bounds, Some(self.syntax));
+                let buffer = self.editor.current();
+                if buffer.is_text_mode()
+                    && let Some(local_point) = cursor.position_in(bounds)
+                {
+                    let point = Point::new(bounds.x + local_point.x, bounds.y + local_point.y);
+                    if let Some(anchor) =
+                        cursor_overlay_anchor(&state, buffer, window, bounds, self.metrics)
+                    {
+                        if let Some(items) = self.completion.filter(|items| !items.is_empty()) {
+                            if let Some(target) = completion_target(
+                                bounds,
+                                anchor,
+                                point,
+                                items.len(),
+                                self.completion_selected,
+                                self.metrics.row_height(),
+                            ) {
+                                let selected = self.completion_selected.min(items.len() - 1);
+                                let key = if target < selected {
+                                    cigar_core::keys::Key::Up
+                                } else {
+                                    cigar_core::keys::Key::Down
+                                };
+                                for _ in 0..target.abs_diff(selected) {
+                                    shell.publish(Message::Command(FrontendCommand::Key(
+                                        cigar_core::keys::KeyPress::new(
+                                            key,
+                                            cigar_core::keys::KeyModifiers::NONE,
+                                        ),
+                                    )));
+                                }
+                                shell.publish(Message::Command(FrontendCommand::Key(
+                                    cigar_core::keys::KeyPress::new(
+                                        cigar_core::keys::Key::Enter,
+                                        cigar_core::keys::KeyModifiers::NONE,
+                                    ),
+                                )));
+                                shell.capture_event();
+                                return;
+                            }
+                        }
+                        if let Some(lines) = self.hover
+                            && !lines.is_empty()
+                            && popup_bounds(
+                                bounds,
+                                anchor,
+                                lines.len().min(6),
+                                400.0,
+                                self.metrics.row_height(),
+                            )
+                            .contains(point)
+                        {
+                            shell.capture_event();
+                            return;
+                        }
+                    }
+                }
                 if let Some(position) = cursor
                     .position_in(bounds)
                     .and_then(|point| state.hit(window, point))
                 {
                     let buffer = self.editor.current();
-                    state.drag = Some((buffer.id, buffer.text_revision));
-                    state.drag_point = cursor.position_in(bounds);
-                    state.drag_deadline = None;
-                    shell.publish(Message::Command(FrontendCommand::PlaceCursor {
+                    if buffer.is_text_mode() {
+                        state.drag = Some((buffer.id, buffer.text_revision));
+                        state.drag_point = cursor.position_in(bounds);
+                        state.drag_deadline = None;
+                    }
+                    shell.publish(Message::Command(FrontendCommand::PlaceCursorInPane {
+                        pane: self.pane_index,
                         buffer_id: buffer.id,
                         revision: buffer.text_revision,
                         position,
@@ -517,7 +834,10 @@ impl Widget<Message, Theme, Renderer> for EditorView<'_> {
                     Point::new(position.x - bounds.x, position.y - bounds.y),
                     Some(self.syntax),
                 ) {
-                    shell.publish(Message::Command(command));
+                    shell.publish(Message::Command(pane_cursor_command(
+                        command,
+                        self.pane_index,
+                    )));
                     shell.capture_event();
                 }
             }
@@ -568,6 +888,29 @@ impl Widget<Message, Theme, Renderer> for EditorView<'_> {
                 },
                 color(self.theme.ui.editor_bg, Color::BLACK),
             );
+            if self.enabled {
+                let focus = color(self.theme.ui.gutter_current, foreground);
+                for edge in [
+                    Rectangle::new(surface.position(), Size::new(surface.width, 1.0)),
+                    Rectangle::new(
+                        Point::new(surface.x, surface.y + surface.height - 1.0),
+                        Size::new(surface.width, 1.0),
+                    ),
+                    Rectangle::new(surface.position(), Size::new(1.0, surface.height)),
+                    Rectangle::new(
+                        Point::new(surface.x + surface.width - 1.0, surface.y),
+                        Size::new(1.0, surface.height),
+                    ),
+                ] {
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: edge,
+                            ..Default::default()
+                        },
+                        focus,
+                    );
+                }
+            }
             for row in 0..window.rows {
                 let Some(cached) = state.lines.get(&(window.top + row)) else {
                     break;
@@ -578,6 +921,18 @@ impl Widget<Message, Theme, Renderer> for EditorView<'_> {
                     bounds.y + row as f32 * row_height,
                 );
                 let line_index = window.top + row;
+                if !buffer.is_text_mode() && line_index == buffer.line_col().0 {
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: Rectangle::new(
+                                Point::new(surface.x, origin.y),
+                                Size::new(surface.width, row_height),
+                            ),
+                            ..Default::default()
+                        },
+                        color(self.theme.ui.selection_bg, foreground),
+                    );
+                }
                 if gutters.numbers > 0.0 {
                     let cursor_line = buffer.line_col().0;
                     if let Some(number) = line_number(self.line_numbers, line_index, cursor_line) {
@@ -595,7 +950,10 @@ impl Widget<Message, Theme, Renderer> for EditorView<'_> {
                                 shaping: iced::advanced::text::Shaping::Basic,
                                 wrapping: iced::advanced::text::Wrapping::None,
                             },
-                            Point::new(surface.x + gutters.numbers - PADDING, origin.y),
+                            Point::new(
+                                surface.x + gutters.mode + gutters.numbers - PADDING,
+                                origin.y,
+                            ),
                             color(
                                 if line_index == cursor_line {
                                     self.theme.ui.gutter_current
@@ -607,6 +965,28 @@ impl Widget<Message, Theme, Renderer> for EditorView<'_> {
                             clip,
                         );
                     }
+                }
+                if gutters.mode > 0.0
+                    && let Some((marker, marker_color)) = mode_marker(buffer, line_index)
+                {
+                    renderer.fill_text(
+                        iced::advanced::text::Text {
+                            content: marker.to_string(),
+                            bounds: Size::new(gutters.mode, row_height),
+                            size: self.metrics.font_size.into(),
+                            line_height: iced::advanced::text::LineHeight::Absolute(
+                                row_height.into(),
+                            ),
+                            font: iced::Font::MONOSPACE,
+                            align_x: iced::advanced::text::Alignment::Center,
+                            align_y: iced::alignment::Vertical::Top,
+                            shaping: iced::advanced::text::Shaping::Basic,
+                            wrapping: iced::advanced::text::Wrapping::None,
+                        },
+                        Point::new(surface.x, origin.y),
+                        color(marker_color, foreground),
+                        clip,
+                    );
                 }
                 if gutters.git > 0.0
                     && let Some(mark) = self.git_marks.and_then(|marks| marks.get(&line_index))
@@ -621,7 +1001,7 @@ impl Widget<Message, Theme, Renderer> for EditorView<'_> {
                     renderer.fill_quad(
                         renderer::Quad {
                             bounds: Rectangle::new(
-                                Point::new(surface.x + gutters.numbers + 2.0, y),
+                                Point::new(surface.x + gutters.mode + gutters.numbers + 2.0, y),
                                 Size::new(3.0, height),
                             ),
                             ..Default::default()
@@ -648,6 +1028,78 @@ impl Widget<Message, Theme, Renderer> for EditorView<'_> {
                         }
                     }
                     renderer.fill_paragraph(&line.paragraph, origin, foreground, text_clip);
+                    for hint in self
+                        .inlay_hints
+                        .iter()
+                        .filter(|hint| hint.line == line_index)
+                    {
+                        let line_start = buffer.text.line_to_char(line_index);
+                        let line_len = buffer.text.line(line_index).len_chars().saturating_sub(1);
+                        let position = line_start + hint.col.min(line_len);
+                        if (line.source_start..=line.source_end).contains(&position) {
+                            let mut label = String::new();
+                            if hint.padding_left {
+                                label.push(' ');
+                            }
+                            label.push_str(&hint.label);
+                            if hint.padding_right {
+                                label.push(' ');
+                            }
+                            let x = origin.x + line.x(position);
+                            let width = (label.chars().count() as f32
+                                * self.metrics.column_width())
+                            .min((bounds.x + bounds.width - x).max(0.0));
+                            if width > 0.0 {
+                                renderer.fill_text(
+                                    iced::advanced::text::Text {
+                                        content: label,
+                                        bounds: Size::new(width, row_height),
+                                        size: (self.metrics.font_size * 0.75).into(),
+                                        line_height: iced::advanced::text::LineHeight::Absolute(
+                                            row_height.into(),
+                                        ),
+                                        font: iced::Font::MONOSPACE,
+                                        align_x: iced::advanced::text::Alignment::Left,
+                                        align_y: iced::alignment::Vertical::Top,
+                                        shaping: iced::advanced::text::Shaping::Basic,
+                                        wrapping: iced::advanced::text::Wrapping::None,
+                                    },
+                                    Point::new(x, origin.y),
+                                    color(self.theme.ui.gutter_other, foreground),
+                                    text_clip,
+                                );
+                            }
+                        }
+                    }
+                    for diagnostic in self
+                        .diagnostics
+                        .iter()
+                        .filter(|item| item.line == line_index)
+                    {
+                        let line_start = buffer.text.line_to_char(line_index);
+                        let line_len = buffer.text.line(line_index).len_chars().saturating_sub(1);
+                        let position = line_start + diagnostic.col.min(line_len);
+                        if (line.source_start..=line.source_end).contains(&position) {
+                            let severity = match diagnostic.severity {
+                                1 => self.theme.syntax.keyword,
+                                2 => self.theme.syntax.number,
+                                _ => self.theme.ui.gutter_other,
+                            };
+                            renderer.fill_quad(
+                                renderer::Quad {
+                                    bounds: Rectangle::new(
+                                        Point::new(
+                                            origin.x + line.x(position),
+                                            origin.y + row_height - 2.0,
+                                        ),
+                                        Size::new(self.metrics.column_width().max(2.0), 1.5),
+                                    ),
+                                    ..Default::default()
+                                },
+                                color(severity, foreground),
+                            );
+                        }
+                    }
                     for &caret in std::iter::once(&buffer.cursor).chain(buffer.secondary_cursors())
                     {
                         if self.enabled
@@ -676,6 +1128,108 @@ impl Widget<Message, Theme, Renderer> for EditorView<'_> {
                     }
                 });
             }
+            if self.enabled {
+                let anchor = cursor_overlay_anchor(&state, buffer, window, bounds, self.metrics);
+                if let (Some(items), Some(anchor)) = (self.completion, anchor)
+                    && !items.is_empty()
+                {
+                    let first = self.completion_selected.saturating_sub(3);
+                    let visible = items.len().saturating_sub(first).min(7);
+                    let popup = popup_bounds(bounds, anchor, visible, 360.0, row_height);
+                    let x = popup.x;
+                    let y = popup.y;
+                    let width = popup.width;
+                    let height = popup.height;
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: Rectangle::new(Point::new(x, y), Size::new(width, height)),
+                            ..Default::default()
+                        },
+                        color(self.theme.ui.editor_bg, Color::BLACK),
+                    );
+                    for (index, item) in items.iter().enumerate().skip(first).take(visible) {
+                        let item_y = y + 4.0 + (index - first) as f32 * row_height;
+                        if index == self.completion_selected {
+                            renderer.fill_quad(
+                                renderer::Quad {
+                                    bounds: Rectangle::new(
+                                        Point::new(x + 2.0, item_y),
+                                        Size::new(width - 4.0, row_height),
+                                    ),
+                                    ..Default::default()
+                                },
+                                color(self.theme.ui.minibuffer_selected_bg, Color::BLACK),
+                            );
+                        }
+                        renderer.fill_text(
+                            iced::advanced::text::Text {
+                                content: format!(
+                                    "{}{}",
+                                    item.label,
+                                    if item.detail.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(" — {}", item.detail)
+                                    }
+                                ),
+                                bounds: Size::new(width - 12.0, row_height),
+                                size: (self.metrics.font_size * 0.85).into(),
+                                line_height: iced::advanced::text::LineHeight::Absolute(
+                                    row_height.into(),
+                                ),
+                                font: iced::Font::MONOSPACE,
+                                align_x: iced::advanced::text::Alignment::Left,
+                                align_y: iced::alignment::Vertical::Top,
+                                shaping: iced::advanced::text::Shaping::Basic,
+                                wrapping: iced::advanced::text::Wrapping::None,
+                            },
+                            Point::new(x + 6.0, item_y),
+                            if index == self.completion_selected {
+                                color(self.theme.ui.minibuffer_selected_fg, foreground)
+                            } else {
+                                foreground
+                            },
+                            clip,
+                        );
+                    }
+                } else if let (Some(lines), Some(anchor)) = (self.hover, anchor)
+                    && !lines.is_empty()
+                {
+                    let visible = lines.len().min(6);
+                    let popup = popup_bounds(bounds, anchor, visible, 400.0, row_height);
+                    let width = popup.width;
+                    let height = popup.height;
+                    let x = popup.x;
+                    let y = popup.y;
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: Rectangle::new(Point::new(x, y), Size::new(width, height)),
+                            ..Default::default()
+                        },
+                        color(self.theme.ui.editor_bg, Color::BLACK),
+                    );
+                    for (index, line_text) in lines.iter().take(visible).enumerate() {
+                        renderer.fill_text(
+                            iced::advanced::text::Text {
+                                content: line_text.clone(),
+                                bounds: Size::new(width - 12.0, row_height),
+                                size: (self.metrics.font_size * 0.85).into(),
+                                line_height: iced::advanced::text::LineHeight::Absolute(
+                                    row_height.into(),
+                                ),
+                                font: iced::Font::MONOSPACE,
+                                align_x: iced::advanced::text::Alignment::Left,
+                                align_y: iced::alignment::Vertical::Top,
+                                shaping: iced::advanced::text::Shaping::Basic,
+                                wrapping: iced::advanced::text::Wrapping::None,
+                            },
+                            Point::new(x + 6.0, y + 4.0 + index as f32 * row_height),
+                            foreground,
+                            clip,
+                        );
+                    }
+                }
+            }
         });
     }
 
@@ -688,7 +1242,7 @@ impl Widget<Message, Theme, Renderer> for EditorView<'_> {
         _: &Renderer,
     ) -> mouse::Interaction {
         if self.enabled
-            && self.editor.current().is_text_mode()
+            && !self.editor.current().is_terminal_mode()
             && cursor.is_over(self.gutters().text_bounds(layout.bounds()))
         {
             mouse::Interaction::Text
@@ -707,6 +1261,75 @@ impl<'a> From<EditorView<'a>> for Element<'a, Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn major_mode_markers_reflect_dired_and_keybindings_rows() {
+        let dired = cigar_core::Buffer::dired(
+            10,
+            "/tmp".into(),
+            vec![cigar_core::editor::DiredEntry {
+                path: "/tmp/folder".into(),
+                name: "folder".into(),
+                is_dir: true,
+                marked: false,
+                extension: None,
+                size_bytes: 0,
+                modified_unix_secs: None,
+            }],
+            "folder/\n".into(),
+        );
+        assert_eq!(mode_marker(&dired, 0).map(|(marker, _)| marker), Some("▸"));
+        assert_eq!(
+            mode_styles(&dired, 0, 0, "folder/")[0].style.fg,
+            Some(cigar_core::style::Color::LightBlue)
+        );
+
+        let mut manual = cigar_core::Buffer::scratch(11);
+        manual.major_mode = MajorMode::Keybindings(cigar_core::editor::KeybindingsState {
+            rows: vec![cigar_core::editor::KeybindingsRow::Section(
+                "Editing".into(),
+            )],
+            section_lines: vec![0],
+            origin_buffer_id: None,
+        });
+        assert_eq!(mode_marker(&manual, 0).map(|(marker, _)| marker), Some("§"));
+        assert_eq!(
+            mode_styles(&manual, 0, 0, "Editing")[0].style.fg,
+            Some(cigar_core::style::Color::LightMagenta)
+        );
+
+        let diff = cigar_core::Buffer::git_diff(
+            12,
+            "*git-diff*".into(),
+            "+added".into(),
+            "/tmp".into(),
+            cigar_core::editor::GitTarget::Section {
+                title: "Files".into(),
+            },
+            None,
+        );
+        assert_eq!(
+            mode_styles(&diff, 0, 0, "+added")[0].style.fg,
+            Some(cigar_core::style::Color::LightGreen)
+        );
+    }
+
+    #[test]
+    fn completion_popup_hit_maps_visible_rows_back_to_candidate_indices() {
+        let bounds = Rectangle::new(Point::new(10.0, 20.0), Size::new(500.0, 300.0));
+        let anchor = Point::new(80.0, 60.0);
+        let row_height = 20.0;
+        let popup = popup_bounds(bounds, anchor, 7, 360.0, row_height);
+        let point = Point::new(popup.x + 20.0, popup.y + 4.0 + row_height * 2.2);
+        assert_eq!(
+            completion_target(bounds, anchor, point, 20, 8, row_height),
+            Some(7)
+        );
+        assert_eq!(
+            completion_target(bounds, anchor, Point::new(499.0, 319.0), 20, 8, row_height),
+            None
+        );
+    }
 
     #[test]
     fn syntax_results_restyle_cached_lines_and_edits_keep_current_text() {

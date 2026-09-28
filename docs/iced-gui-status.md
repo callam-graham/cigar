@@ -8,6 +8,7 @@ cargo test --locked
 cargo check --locked --no-default-features --lib
 cargo test --locked -p cigar-gui
 cargo build --locked -p cigar-gui
+cargo build --locked -p cigar-gui --target x86_64-pc-windows-gnu
 ```
 
 The default workspace member is the original terminal package. GUI dependencies
@@ -15,7 +16,10 @@ are isolated in the explicitly selected GUI package. Iced is pinned to 0.14.0
 with advanced widgets, Tokio timers, X11, Wayland, and the tiny-skia software renderer.
 A Linux desktop with a working X11 or Wayland session and system fonts is needed
 to launch. The prototype requests the system monospace font. No GPU renderer or
-release job has been added.
+GUI release artifact has been added. Forgejo CI and the terminal release workflow
+validate the GUI package separately (Linux tests/build and Windows GNU cross-build),
+but only the terminal executable is packaged and published. Cross-building does
+not establish that the GUI launches or behaves correctly on Windows.
 
 ## Implemented
 
@@ -111,6 +115,64 @@ release job has been added.
 - Layout reuse checks bounded source text and relative styles; buffer path/mode,
   syntax revision, viewport and font/scale changes invalidate the relevant cache.
 
+## GUI workflow controls (2026-09-26)
+
+- The toolbar now exposes shared Open, Buffers, Save, M-x, Dired, Agenda, Git,
+  Terminal and Keybindings actions. These dispatch
+  through the same `FrontendCommand`/mode-aware key path as keyboard input.
+- Candidate rows include annotations and selection position. Shared LSP completion,
+  hover, diagnostic and inlay-hint data is surfaced in bounded GUI panels.
+- Shared leader/help popups now render in the GUI, and minibuffer prompts include
+  Accept/Cancel controls wired to the normal key dispatcher.
+- This is an initial accessibility/workflow slice, not mode parity: major modes
+  still use the shared text surface with mode-specific row markers, LSP panels
+  are not caret-anchored, and complete mode interactions remain open.
+- `App::frontend_panes` now exposes stable frontend-neutral pane identities,
+  active state, split orientation, and last logical viewport values. A regression
+  test covers split snapshots. The GUI has Split H/V, Close split, and Focus other
+  pane controls wired through shared core operations, reports the active pane,
+  and lays out two surfaces in the shared split orientation. Each pane uses an
+  isolated presentation snapshot with a structurally shared Rope and no duplicate
+  undo history; pointer placement focuses that pane atomically. Pixel-derived
+  logical viewport rows/columns are reported per pane and stale buffer revisions
+  are rejected. Interactive resize/focus behavior still needs platform validation.
+- Terminal buffers now use a bounded Iced terminal widget backed by the shared
+  terminal cell model. It paints per-cell foreground/background and text-attribute runs, shows the
+  terminal cursor and scrollback selection, follows live output, and reports the
+  measured GUI grid so the core resizes the PTY. Scrollback wheel/click-drag is
+  wired to core selection. DEC mouse tracking modes 1000/1002/1003 and SGR 1006
+  now forward button, motion, modifier and wheel events from the GUI. Interactive
+  terminal apps and platform acceptance still need testing.
+- Text panes now paint LSP diagnostic underlines and show completion, hover, and
+  inlay-hint content at shaped buffer positions. Popup placement follows the active
+  pane's cached line layout and viewport. Minibuffer candidates and completion rows
+  are clickable through shared navigation/acceptance; hover-card clicks are consumed
+  without moving the text cursor. Rich inlay layout/reflow and interactive focus
+  behavior remain open.
+- Non-text major modes reserve a dedicated mode gutter. Dired folder/mark state,
+  agenda header/task/done state, Git status row kinds, Git diff signs, blame rows,
+  and keybinding section/entry kinds have distinct markers; clicking a row moves
+  the shared core selection. Visible row text is also styled from bounded cached
+  metadata: directory/mark state, agenda priority/done, Git change/stage/error,
+  diff add/delete, blame columns, and keybinding headings/key columns. Full custom
+  layouts and operation coverage are still needed.
+- Contextual toolbar actions now appear for dired, agenda, Git status/diff, and
+  keybindings, Git blame, and terminal buffers. They dispatch existing shared key
+  bindings, so destructive actions still use the core's confirmation gates. Rich
+  mode-specific panels, previews and complete operation coverage remain future work. A bounded context
+  card shows the selected dired entry, agenda task, Git row/target, blame record,
+  or keybindings section without filesystem or Git work during drawing.
+- Dired/Git/agenda selected-file detail cards now show up to five nearby lines
+  from a matching already-open text buffer, with each line clipped to 120
+  characters. Closed files and directories do not trigger synchronous reads.
+- When no open buffer is available, dired, agenda links, Git status/diff, and blame
+  preview the selected path on a background worker. File reads are capped at 64 KiB
+  and rendered to at most eight 120-character lines; directory previews take at
+  most 24 entries. Generation/path checks discard stale results.
+- The common/contextual toolbar now scrolls horizontally when its controls exceed
+  window width. Active editor and terminal panes have a visible focus outline;
+  full screen-reader semantics for custom widgets remain open.
+
 ## Native clipboard slice
 
 The GUI uses Iced's standard OS clipboard. `Ctrl+C` and `Ctrl+X` retain their
@@ -183,10 +245,17 @@ This is an early prototype, not a GUI MVP or a parity claim.
   font-size controls and line/Git gutters are implemented. Shaped
   visible-line reuse is implemented, but the full
   shaped-layout acceptance gate remains open.
-- Splits, terminal screen presentation, mode-specific rendering, LSP overlays,
-  leader help and accessibility remain pending. Native GUI clipboard integration
-  is implemented, with interactive platform checks still pending.
-  Core commands are available but their full UI is not yet represented.
+- Split surfaces, pane-aware focus/viewport reporting, terminal cell rendering,
+  mode markers/actions/context cards, leader help, and visual LSP annotations are
+  implemented. Remaining UI work includes draggable split dividers, full tailored
+  mode layouts/previews, terminal mouse reporting and attributes, popup pointer
+  focus/dismissal, inlay text reflow, and accessibility semantics.
+- Font-family selection, scrollbars, dual-affinity carets, visual-order arrows,
+  arbitrary-long-line bidi context indexing, worker wakeups, and the audit/removal
+  of remaining synchronous project/Git work are still open.
+- Native clipboard integration remains interactive-platform unverified. Linux
+  X11/Wayland and Windows startup, IME, clipboard, focus, close, terminal sizing,
+  clean-machine dependencies, performance, and idle CPU checks have not been done.
 - Pixel viewport reporting, asynchronous cold project discovery, remaining
   synchronous filesystem/Git auditing, and worker wake integration remain pending.
 - Linux X11/Wayland and Windows interactive execution, IME/clipboard/focus/close
@@ -205,6 +274,108 @@ Do not advance packaging or release gates until both platforms pass execution.
   including IME commit/cancel/stale-origin behavior, one-step selection replacement,
   grapheme-safe long-line clipping and RTL visual scrolling/reveal.
 - `cargo build --locked -p cigar-gui`: passed on this Linux development host.
+- `cargo test --locked -p cigar-gui`: 37 passed after adding toolbar split-dispatch
+  coverage.
 - The session has neither `DISPLAY` nor `WAYLAND_DISPLAY`; interactive launch
   and platform behavior remain unverified. Windows execution is also unverified.
 - Existing unused-code warnings remain in the core-only configuration.
+
+## Pipeline review (2026-09-26)
+
+- Forgejo CI and terminal release validation now run explicit terminal and GUI
+  package checks. The GUI runs Linux all-target checks, 36 unit tests, a Linux
+  build, and a Windows GNU cross-build; terminal package tests, release builds,
+  Debian validation and published artifacts retain their existing scope.
+- Local Linux checks/builds passed for both packages (427 terminal tests passed,
+  12 ignored; 36 GUI tests passed). Windows cross-build could not be reproduced
+  on this host: the Rust target installed, but `x86_64-w64-mingw32-gcc` is absent.
+  Forgejo installs `gcc-mingw-w64-x86-64` for that build. Windows execution and
+  graphical interaction remain unverified.
+
+## Split and mode presentation pass (2026-09-26)
+
+- The GUI now renders both pane buffers simultaneously for horizontal and vertical
+  splits, caches presentation-only single-buffer editor snapshots (shared Rope,
+  no duplicate undo history), routes pointer focus/placement to the owning pane,
+  and reports visible logical viewport geometry. Stale viewport reports are
+  rejected by buffer revision and pane identity.
+- Dired, agenda, Git status/diff/blame, and keybindings rows have dedicated mode
+  gutter markers and active-row highlighting. They still need full tailored views
+  and UI coverage for all their operations.
+- Validation: `cargo test --locked -p cigar` passed (428 passed, 12 ignored),
+  `cargo test --locked -p cigar-gui` passed (39 tests), GUI all-target checks and
+  `git diff --check` passed. Platform interaction remains unverified.
+
+## Contextual mode actions (2026-09-26)
+
+- Added mode-specific action buttons for dired, agenda, Git status/diff, and the
+  keybindings manual. Buttons route neutral key commands through the normal
+  mode-aware dispatcher; the toolbar does not duplicate domain operation logic.
+- Validation: `cargo test --locked -p cigar-gui` passed (40 tests).
+- Added selected-row context cards for dired, agenda, Git status/diff/blame and
+  keybindings. These read cached buffer metadata only; they do not perform I/O.
+
+## GUI terminal view (2026-09-26)
+
+- Replaced the plain terminal text preview with bounded styled cell rendering.
+  The view uses the shared terminal emulator cells, live cursor position and
+  scrollback selection, and its measured viewport updates the matching core pane
+  and PTY. Scrollback navigation and copy continue through shared key commands.
+- PTY resize behavior is now covered by the same frontend viewport update path;
+  wheel input enters shared scrollback mode, and click/drag moves the core
+  scrollback selection. Interactive Linux/Windows terminal checks remain pending.
+
+## LSP editor annotations (2026-09-26)
+
+- Diagnostic locations are underlined against shaped source positions. Completion
+  and hover are drawn as caret-adjacent popup cards in the active text pane; inlay
+  hints are painted at their reported source locations. Shared core data and
+  stale-response checks remain authoritative.
+- Full interactive overlay focus/click behavior and inlay-induced text reflow are
+  still not implemented or platform-verified.
+
+## Terminal and LSP continuation (2026-09-26)
+
+- Terminal cells now expose a bounded frontend API and render with shared ANSI
+  foreground/background, bold, italic, underline, and dim attributes. The GUI reports its measured pane grid to resize
+  the PTY, enters scrollback on wheel-up, and routes pointer click/drag to the
+  core's scrollback selection state. Terminal copy remains on the shared key path.
+- Completion/hover cards are positioned at the active shaped caret; diagnostic
+  underlines and source-positioned inlay hints are drawn in the text surface.
+- Validation: `cargo test --locked -p cigar` passed (429 passed, 12 ignored),
+  `cargo test --locked -p cigar-gui` passed (40 tests), GUI all-target checks,
+  core-only check, and `git diff --check` passed.
+
+## Popup interaction pass (2026-09-26)
+
+- Minibuffer candidate buttons move through candidates using shared Up/Down
+  dispatch before accepting. Completion popup hit-testing uses the same bounded
+  geometry as drawing; clicks select and accept the matching item. Hover-card
+  clicks are consumed instead of moving the editor cursor.
+- Validation: `cargo test --locked -p cigar-gui` passed (42 tests), GUI all-target
+  checks and `git diff --check` passed.
+
+## Confirmation actions (2026-09-26)
+
+- Confirmation minibuffers now show choices appropriate to the active core mode
+  (including save/discard/cancel and save-all cases). Each button sends the same
+  confirmation character as keyboard input; no confirmation logic is duplicated.
+- Validation: `cargo test --locked -p cigar-gui` passed (43 tests).
+
+## Mode toolbar completion (2026-09-26)
+
+- Filled in contextual actions for remaining common dired archive/copy, Git log
+  and section navigation, Git blame visit/navigation, and terminal scrollback/copy
+  workflows. All are neutral key commands routed to the existing mode handlers.
+- Validation: GUI tests pass (44 tests), GUI all-target checks and diff checks pass.
+
+## Terminal mouse protocol (2026-09-26)
+
+- The terminal parser now tracks DECSET/DECRST mouse modes 1000 (button), 1002
+  (button-motion), 1003 (any-motion), and 1006 (SGR coordinates). The GUI forwards
+  button, release, motion, modifier and wheel events only for modes requested by
+  the running terminal program. Core tests cover SGR encoding, mode reset, and
+  button-motion gating.
+- Latest validation: `cargo test --locked -p cigar` passed (431 passed, 12 ignored),
+  `cargo test --locked -p cigar-gui` passed (44 tests), GUI all-target checks and
+  `git diff --check` passed. Interactive mouse terminal apps/platform checks remain.

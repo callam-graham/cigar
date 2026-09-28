@@ -18,6 +18,21 @@ pub struct ServiceUpdate {
     pub running: bool,
 }
 
+/// Frontend-neutral logical description of one visible pane. Pixel geometry is
+/// deliberately left to the frontend; `rows` and `columns` are the last
+/// reported logical viewport and may be zero before the first measurement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PaneSnapshot {
+    pub index: usize,
+    pub buffer_id: usize,
+    pub active: bool,
+    pub horizontal_split: Option<bool>,
+    pub top: usize,
+    pub left: usize,
+    pub rows: usize,
+    pub columns: usize,
+}
+
 /// Inputs a frontend can deliver to shared application/domain code.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FrontendCommand {
@@ -31,6 +46,27 @@ pub enum FrontendCommand {
         revision: u64,
         position: usize,
         selecting: bool,
+    },
+    /// Place a cursor in a rendered pane, atomically focusing that pane first.
+    PlaceCursorInPane {
+        pane: usize,
+        buffer_id: usize,
+        revision: u64,
+        position: usize,
+        selecting: bool,
+    },
+    /// Focus a core-owned pane before rendering its active buffer.
+    FocusPane(usize),
+    TerminalScrollbackMove {
+        buffer_id: usize,
+        revision: u64,
+        row: usize,
+        selecting: bool,
+    },
+    TerminalMouse {
+        buffer_id: usize,
+        revision: u64,
+        event: crate::app::TerminalMouseEvent,
     },
     OpenPath(PathBuf),
     Save,
@@ -98,5 +134,36 @@ mod tests {
 
         FrontendController::dispatch(&mut app, FrontendCommand::Undo);
         assert_eq!(app.editor.current().text.to_string(), initial);
+    }
+
+    #[test]
+    fn pane_snapshots_expose_split_identity_and_active_selection() {
+        let mut app = App::new().expect("app");
+        FrontendController::dispatch(
+            &mut app,
+            FrontendCommand::Key(crate::keys::KeyPress::new(
+                crate::keys::Key::Char('c'),
+                crate::keys::KeyModifiers::CONTROL | crate::keys::KeyModifiers::ALT,
+            )),
+        );
+        FrontendController::dispatch(
+            &mut app,
+            FrontendCommand::Key(crate::keys::KeyPress::new(
+                crate::keys::Key::Char('v'),
+                crate::keys::KeyModifiers::NONE,
+            )),
+        );
+        let panes = app.frontend_panes();
+        assert_eq!(panes.len(), 2);
+        assert!(panes.iter().any(|pane| pane.active));
+        assert!(panes.iter().all(|pane| pane.horizontal_split == Some(false)));
+        FrontendController::dispatch(&mut app, FrontendCommand::FocusPane(0));
+        assert!(app.frontend_panes()[0].active);
+        let buffer = app.editor.current();
+        let buffer_id = buffer.id;
+        let revision = buffer.text_revision;
+        assert!(app.report_frontend_viewport(0, buffer_id, revision, 0, 2, 4, 40));
+        assert_eq!(app.frontend_panes()[0].columns, 40);
+        assert!(!app.report_frontend_viewport(0, buffer_id, revision.wrapping_add(1), 0, 0, 4, 40));
     }
 }

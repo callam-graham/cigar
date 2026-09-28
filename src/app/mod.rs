@@ -56,6 +56,7 @@ use self::agenda::{
 use self::commands::run as run_command;
 use self::dired::{DiredCrumb, FileSystem, PendingInput, RealFileSystem};
 pub use self::git_gutter::{GutterMark, GutterMarks};
+pub use self::terminal::{TerminalMouseEvent, TerminalMouseTracking, VisibleCell};
 use self::git_status::{
     checkout_branch_repo as git_checkout_branch_repo,
     checkout_previous_branch_repo as git_checkout_previous_branch_repo,
@@ -5014,9 +5015,77 @@ impl App {
             .unwrap_or_default()
     }
 
+    /// Return a bounded terminal cell grid for native frontend rendering.
+    pub fn terminal_cells_for_frontend(
+        &self,
+        buffer_id: usize,
+        width: usize,
+        height: usize,
+        start: usize,
+        left: usize,
+    ) -> Vec<Vec<Option<VisibleCell>>> {
+        self.terminal_visible_cells(buffer_id, width.min(512), height.min(256), start, left)
+    }
+
+    /// Bounded, frontend-neutral text projection of the current terminal
+    /// viewport. GUI frontends use their measured cell grid for production
+    /// rendering; this convenience API is intended for bounded previews.
+    pub fn terminal_preview_lines(
+        &self,
+        buffer_id: usize,
+        width: usize,
+        height: usize,
+    ) -> Vec<String> {
+        self.terminal_visible_cells(buffer_id, width.min(512), height.min(256), 0, 0)
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|cell| cell.map_or(' ', |cell| cell.ch))
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    }
+
     pub(crate) fn terminal_cursor_for_buffer(&self, buffer_id: usize) -> Option<(usize, usize)> {
         self.terminal_view_for_buffer(buffer_id)
             .map(|view| (view.cursor_row, view.cursor_col))
+    }
+
+    pub fn terminal_cursor_for_frontend(&self, buffer_id: usize) -> Option<(usize, usize)> {
+        self.terminal_cursor_for_buffer(buffer_id)
+    }
+
+    pub fn terminal_mouse_tracking_for_frontend(
+        &self,
+        buffer_id: usize,
+    ) -> Option<TerminalMouseTracking> {
+        self.terminal_view_for_buffer(buffer_id)
+            .map(|view| view.mouse_tracking)
+    }
+
+    pub fn forward_terminal_mouse_event(
+        &mut self,
+        buffer_id: usize,
+        revision: u64,
+        event: TerminalMouseEvent,
+    ) -> bool {
+        let buffer = self.editor.current();
+        if !matches!(self.focus, Focus::Editor)
+            || !buffer.is_terminal_mode()
+            || buffer.id != buffer_id
+            || buffer.text_revision != revision
+        {
+            return false;
+        }
+        let Some(session) = self.terminal_sessions.get_mut(&buffer_id) else {
+            return false;
+        };
+        if let Err(error) = session.send_mouse_event(event) {
+            self.status = format!("Terminal mouse input failed: {error}");
+        }
+        true
     }
 
     pub(crate) fn terminal_line_count_for_buffer(&self, buffer_id: usize) -> Option<usize> {
@@ -5038,6 +5107,60 @@ impl App {
     pub(crate) fn terminal_scrollback_selection(&self, buffer_id: usize) -> Option<(usize, usize)> {
         let state = self.terminal_scrollback?;
         (state.buffer_id == buffer_id).then(|| state.selection())
+    }
+
+    pub fn terminal_scrollback_selection_for_frontend(
+        &self,
+        buffer_id: usize,
+    ) -> Option<(usize, usize)> {
+        self.terminal_scrollback_selection(buffer_id)
+    }
+
+    pub fn terminal_scrollback_active_for_frontend(&self) -> bool {
+        self.terminal_scrollback_is_active()
+    }
+
+    pub fn place_terminal_scrollback_cursor(
+        &mut self,
+        buffer_id: usize,
+        revision: u64,
+        row: usize,
+        selecting: bool,
+    ) -> bool {
+        let buffer = self.editor.current();
+        if !matches!(self.focus, Focus::Editor)
+            || !buffer.is_terminal_mode()
+            || buffer.id != buffer_id
+            || buffer.text_revision != revision
+            || !self.terminal_scrollback_is_active()
+        {
+            return false;
+        }
+        let last = self.terminal_scrollback_last_line();
+        let Some(state) = self.terminal_scrollback.as_mut() else {
+            return false;
+        };
+        if selecting {
+            state.anchor_line.get_or_insert(state.cursor_line);
+        } else {
+            state.anchor_line = None;
+        }
+        state.cursor_line = row.min(last);
+        self.ensure_terminal_scrollback_visible();
+        true
+    }
+
+    /// Absolute row at the top of the GUI terminal viewport. Follow live output
+    /// by default; center an active scrollback selection when one is present.
+    pub fn terminal_viewport_start_for_frontend(&self, buffer_id: usize, height: usize) -> usize {
+        let height = height.max(1);
+        let last_start = self
+            .terminal_line_count_for_buffer(buffer_id)
+            .unwrap_or(height)
+            .saturating_sub(height);
+        self.terminal_scrollback_selection(buffer_id)
+            .map(|(start, _)| start.saturating_sub(height / 2).min(last_start))
+            .unwrap_or(last_start)
     }
 
     fn enter_terminal_scrollback(&mut self) {

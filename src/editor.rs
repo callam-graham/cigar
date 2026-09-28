@@ -283,6 +283,30 @@ pub struct Buffer {
 }
 
 impl Buffer {
+    /// Create a presentation-only buffer snapshot. Rope storage is structurally
+    /// shared, while undo history is intentionally omitted so frontends can
+    /// render multiple panes without duplicating editing history.
+    pub fn frontend_view_snapshot(&self) -> Self {
+        Self {
+            id: self.id,
+            name: self.name.clone(),
+            path: self.path.clone(),
+            major_mode: self.major_mode.clone(),
+            text: self.text.clone(),
+            cursor: self.cursor,
+            secondary_cursors: self.secondary_cursors.clone(),
+            selection_anchor: self.selection_anchor,
+            secondary_selection_anchors: self.secondary_selection_anchors.clone(),
+            mark_ring: self.mark_ring.clone(),
+            dirty: self.dirty,
+            lsp_version: self.lsp_version,
+            text_revision: self.text_revision,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            goal_col: self.goal_col,
+        }
+    }
+
     pub fn scratch(id: usize) -> Self {
         Self {
             id,
@@ -2157,6 +2181,17 @@ pub struct EditorState {
 }
 
 impl EditorState {
+    /// Build a one-buffer presentation snapshot for drawing a non-active pane.
+    /// Editing must always be dispatched to the owning `App`, never to this view.
+    pub fn frontend_view_for_buffer(&self, buffer_id: usize) -> Option<Self> {
+        let buffer = self.buffers.iter().find(|buffer| buffer.id == buffer_id)?;
+        Some(Self {
+            buffers: vec![buffer.frontend_view_snapshot()],
+            current_buffer: 0,
+            next_id: self.next_id,
+        })
+    }
+
     pub fn new() -> Self {
         Self {
             buffers: vec![Buffer::scratch(0)],

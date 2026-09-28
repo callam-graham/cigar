@@ -36,6 +36,7 @@ impl TextMetrics {
 
 #[derive(Clone, Copy)]
 pub struct Gutters {
+    pub mode: f32,
     pub numbers: f32,
     pub git: f32,
 }
@@ -54,12 +55,13 @@ impl Gutters {
             0.0
         };
         Self {
+            mode: if text_mode { 0.0 } else { 24.0 },
             numbers,
             git: if text_mode && git { 8.0 } else { 0.0 },
         }
     }
     pub fn text_bounds(self, bounds: Rectangle) -> Rectangle {
-        let width = (self.numbers + self.git).min(bounds.width);
+        let width = (self.mode + self.numbers + self.git).min(bounds.width);
         Rectangle {
             x: bounds.x + width,
             width: (bounds.width - width).max(0.0),
@@ -172,7 +174,7 @@ mod tests {
         assert_eq!(text.y, bounds.y);
         assert_eq!(
             Gutters::new(false, LineNumberMode::Absolute, 100, true, metrics).text_bounds(bounds),
-            bounds
+            Rectangle { x: 34.0, width: 176.0, ..bounds }
         );
         assert_eq!(
             Gutters::new(true, LineNumberMode::None, 100, false, metrics).text_bounds(bounds),

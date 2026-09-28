@@ -16,6 +16,83 @@ pub(super) struct PaneState {
 }
 
 impl App {
+    /// Accept a measured frontend viewport for one pane. GUI values are logical
+    /// display rows/columns derived from its pixel layout, not terminal cell
+    /// dimensions copied from the TUI.
+    pub fn report_frontend_viewport(
+        &mut self,
+        pane: usize,
+        buffer_id: usize,
+        revision: u64,
+        top: usize,
+        left: usize,
+        rows: usize,
+        columns: usize,
+    ) -> bool {
+        let Some(index) = self.editor.find_buffer_index_by_id(buffer_id) else {
+            return false;
+        };
+        if self.editor.buffers[index].text_revision != revision {
+            return false;
+        }
+        let rows = rows.clamp(1, 512);
+        let columns = columns.clamp(1, 1024);
+        let max_top = self.editor.buffers[index].line_count().saturating_sub(rows);
+        let Some(state) = self.pane_state_mut(pane) else {
+            return false;
+        };
+        if state.buffer_id != buffer_id {
+            return false;
+        }
+        state.viewport_top = top.min(max_top);
+        state.viewport_left = left;
+        state.viewport_rows = rows;
+        state.viewport_cols = columns;
+        if pane == self.active_pane {
+            self.viewport_rows = rows;
+        }
+        if let Some(session) = self.terminal_sessions.get_mut(&buffer_id) {
+            session.resize(rows as u16, columns as u16);
+        }
+        true
+    }
+
+    pub fn focus_pane(&mut self, pane: usize) -> bool {
+        let Some(buffer_id) = self.pane_state(pane).map(|state| state.buffer_id) else {
+            return false;
+        };
+        let Some(index) = self.editor.find_buffer_index_by_id(buffer_id) else {
+            return false;
+        };
+        self.active_pane = pane;
+        self.switch_current_buffer(index, false);
+        self.ensure_cursor_visible();
+        true
+    }
+
+    /// Read-only pane data for non-terminal frontends. Measurements are logical
+    /// editor rows/columns; GUI frontends must report their pixel geometry
+    /// separately rather than interpreting these values as pixels.
+    pub fn frontend_panes(&self) -> Vec<crate::frontend::PaneSnapshot> {
+        (0..self.pane_count())
+            .filter_map(|index| {
+                let pane = self.pane_state(index)?;
+                Some(crate::frontend::PaneSnapshot {
+                    index,
+                    buffer_id: pane.buffer_id,
+                    active: index == self.active_pane,
+                    horizontal_split: self.split_orientation.map(|orientation| {
+                        orientation == SplitOrientation::Horizontal
+                    }),
+                    top: pane.viewport_top,
+                    left: pane.viewport_left,
+                    rows: pane.viewport_rows,
+                    columns: pane.viewport_cols,
+                })
+            })
+            .collect()
+    }
+
     pub(super) fn invalidate_pane_geometry(&mut self) {
         self.viewport_rows = 1;
         self.primary_pane.viewport_rows = 0;

@@ -73,6 +73,12 @@ and subscription APIs before committing to adapters.
   Return accurate change/status events, including buffer switches and errors.
 - [ ] Separate terminal cell geometry from shared pane state. GUI viewport
   reporting must not reuse terminal cell widths as pixel measurements.
+- [x] Add a frontend-neutral pane snapshot containing logical buffer identity,
+  active state, split orientation, and last logical viewport.
+- [x] Lay out separate pane surfaces, focus them through shared commands, and
+  report logical viewport dimensions derived from each GUI surface.
+- [ ] Complete interactive split resizing and verify pixel-derived viewport
+  reporting on Linux and Windows.
 - [ ] Identify remaining synchronous filesystem or Git work reachable from
   the GUI, including cold `consult-find`, and move it behind background events.
 
@@ -116,13 +122,17 @@ platform results, and any blockers before expanding the interface.
 
 ## Phase 3: Usable text-editor MVP
 
-- [ ] Open, edit, save, undo, redo, and switch buffers through core commands.
+- [ ] Complete Open, edit, save, undo, redo, and buffer switching through core
+  commands. Open/Save/Buffers controls now dispatch shared commands; interactive
+  workflow acceptance and full buffer-list navigation remain pending.
 - [x] Implement keyboard navigation, selection, multi-cursor display/editing,
   pointer placement, drag selection, and selection autoscroll.
 - [x] Distinguish shortcut key events from committed text to prevent duplicate
   insertion. Preserve shared keybindings and mode-aware input dispatch.
-- [ ] Add status line, minibuffer, command selection, leader help, and shared
-  confirmation flows. Show errors and unsaved state clearly.
+- [ ] Complete status line, minibuffer, command selection, leader help, and shared
+  confirmation flows. Status, candidate annotations/position, leader/help popup,
+  prompt Accept/Cancel controls, clickable candidates, and confirmation-specific
+  choices are present; full workflow acceptance remains pending.
 - [x] Integrate clipboard copy/paste through a frontend adapter while retaining
   the core's internal clipboard and selection semantics.
 - [x] Add line numbers, git gutter, theme mapping, and font-size controls.
@@ -135,17 +145,32 @@ checks cover IME, clipboard, focus, and close handling.
 
 ## Phase 4: Shared feature parity
 
-- [ ] Render splits from shared pane state and support pane focus/resize.
-- [ ] Add LSP completion, diagnostics, hover, and inlay hints. Report the GUI
-  viewport for debounced hint requests and anchor overlays using pixel layout.
-- [ ] Present dired, agenda, keybindings, Git status, and Git diff using shared
-  mode metadata. Reuse existing operations and confirmation gates.
-- [ ] Render the existing terminal screen model, resize its PTY from the
-  measured cell grid, and preserve reserved keys and scrollback behavior.
+- [x] Render both panes from shared state with pane focus and per-surface viewport
+  reporting. Interactive divider resizing and platform verification remain open.
+- [ ] Complete LSP completion, diagnostics, hover, and inlay hints. Diagnostic
+  underlines and caret-adjacent completion/hover plus source-positioned inlay
+  hints and click-to-accept completion are implemented; hover focus and inlay
+  reflow remain open.
+- [ ] Complete dedicated dired, agenda, keybindings, Git status, and Git diff
+  views using shared mode metadata and operations. Initial mode row markers and
+  metadata-based visible-row styling, active-row pointer selection plus contextual actions for dired, agenda, Git
+  status/diff/blame, keybindings and terminal modes are implemented;
+  bounded open-buffer and background closed-file previews are implemented; full
+  mode layouts and complete operation coverage remain.
+- [x] Initial mode-specific row markers and active-row pointer navigation are
+  implemented for these shared buffers; dedicated view layouts and complete
+  mode interactions remain open.
+- [ ] Validate the terminal mouse protocol with real apps/platforms. DEC
+  1000/1002/1003, SGR 1006, ANSI colors, bold, italic, underline and dim are
+  implemented; scrollback selection and live mouse reporting need interactive checks.
+- [x] Render bounded styled terminal cells, cursor and scrollback selection, and
+  report measured cell geometry to resize the PTY. Scrollback wheel and pointer
+  selection use the shared core mode; platform validation remains open.
 - [ ] Exercise project search, macros, buffer switching, and background Git
   operations while multiple panes are visible.
 - [ ] Provide keyboard focus indication and accessibility semantics for the
-  custom surface; verify current Iced/platform support and record limitations.
+  custom surface; a visible active-pane focus outline is implemented, while
+  screen-reader semantics and platform verification remain open.
 
 Acceptance: maintain a feature matrix for each major mode and shared command,
 marking implemented, intentionally deferred, and blocked behavior. Do not claim
@@ -157,8 +182,9 @@ TUI parity while entries remain unverified.
   policy, fonts, and tested platform configurations.
 - [ ] Audit enabled Cargo features and native dependencies; keep optional GUI
   services narrowly scoped and avoid adding a web runtime.
-- [ ] After Linux and Windows execution is verified, add GUI CI builds and
-  automated checks alongside core-only and existing TUI checks.
+- [x] Add GUI Linux tests/build and Windows GNU cross-build to CI and the
+  terminal release validation, alongside core-only and existing TUI checks.
+  Interactive Linux and Windows execution is still required for GUI acceptance.
 - [ ] Add release packaging only after clean-machine launch, clipboard, file
   opening, unsaved-close behavior, and process cleanup pass on both platforms.
 

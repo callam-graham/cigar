@@ -2843,6 +2843,23 @@ fn terminal_scrollback_and_copy_require_a_terminal_buffer() {
     assert_eq!(app.status, "Current buffer is not a terminal buffer");
 }
 
+#[test]
+fn frontend_terminal_pointer_updates_scrollback_and_rejects_stale_state() {
+    let mut app = App::new().expect("app");
+    app.open_terminal_from_command(crate::app::terminal::TerminalCommand::DefaultShell)
+        .expect("open terminal");
+    let buffer_id = app.editor.current().id;
+    let revision = app.editor.current().text_revision;
+    assert!(app.report_frontend_viewport(0, buffer_id, revision, 0, 0, 12, 40));
+    app.enter_terminal_scrollback();
+
+    assert!(app.place_terminal_scrollback_cursor(buffer_id, revision, 0, false));
+    assert_eq!(app.terminal_scrollback_selection_for_frontend(buffer_id), Some((0, 0)));
+    assert!(app.place_terminal_scrollback_cursor(buffer_id, revision, 0, true));
+    assert_eq!(app.terminal_scrollback_selection_for_frontend(buffer_id), Some((0, 0)));
+    assert!(!app.place_terminal_scrollback_cursor(buffer_id, revision.wrapping_add(1), 0, false));
+}
+
 /// Opens a terminal that prints `l1`, `l2`, `l3` and waits for the output,
 /// with a stub OS clipboard installed. Returns the terminal buffer id.
 #[cfg(not(windows))]

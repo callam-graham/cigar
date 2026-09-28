@@ -24,8 +24,9 @@ an existing terminal frontend. The architecture is split into:
 - The terminal frontend is the production frontend. `crates/cigar-gui` is an
   isolated Iced 0.14.0 custom-widget prototype; see `docs/iced-gui-plan.md` and
   `docs/iced-gui-status.md` for implemented behavior and remaining gates.
-  Do not add a GUI release job until a real Linux and Windows GUI
-  target is implemented and verified.
+  Forgejo CI and terminal release validation test/build the GUI on Linux and
+  cross-build it for Windows GNU, but do not publish it. Do not add GUI release
+  artifacts until a real Linux and Windows GUI target is implemented and verified.
 - GUI viewport state lives in `crates/cigar-gui/src/viewport.rs`: per-buffer
   logical windows, bounded visible-line limits, fractional wheel scrolling, and
   cursor reveal. It does not reuse terminal pane geometry. `editor_view.rs`

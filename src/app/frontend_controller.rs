@@ -27,13 +27,52 @@ impl FrontendController for App {
             } => {
                 let buffer = self.editor.current();
                 if matches!(self.focus, super::Focus::Editor)
-                    && buffer.is_text_mode()
+                    && !buffer.is_terminal_mode()
                     && buffer.id == buffer_id
                     && buffer.text_revision == revision
                 {
                     self.editor.current_mut().place_cursor(position, selecting);
                     self.ensure_cursor_visible();
                 }
+                Ok(())
+            }
+            FrontendCommand::PlaceCursorInPane {
+                pane,
+                buffer_id,
+                revision,
+                position,
+                selecting,
+            } => {
+                if self.focus_pane(pane) {
+                    let buffer = self.editor.current();
+                    if matches!(self.focus, super::Focus::Editor)
+                        && !buffer.is_terminal_mode()
+                        && buffer.id == buffer_id
+                        && buffer.text_revision == revision
+                    {
+                        self.editor.current_mut().place_cursor(position, selecting);
+                        self.ensure_cursor_visible();
+                    }
+                }
+                Ok(())
+            }
+            FrontendCommand::FocusPane(pane) => {
+                if !self.focus_pane(pane) {
+                    self.status = "Pane is not available".to_string();
+                }
+                Ok(())
+            }
+            FrontendCommand::TerminalScrollbackMove {
+                buffer_id,
+                revision,
+                row,
+                selecting,
+            } => {
+                self.place_terminal_scrollback_cursor(buffer_id, revision, row, selecting);
+                Ok(())
+            }
+            FrontendCommand::TerminalMouse { buffer_id, revision, event } => {
+                self.forward_terminal_mouse_event(buffer_id, revision, event);
                 Ok(())
             }
             FrontendCommand::Key(key) => {

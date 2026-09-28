@@ -38,6 +38,7 @@ pub struct TerminalView {
     pub cursor_row: usize,
     pub cursor_col: usize,
     pub line_count: usize,
+    pub mouse_tracking: TerminalMouseTracking,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -74,6 +75,28 @@ pub struct VisibleCell {
     pub style: Style,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TerminalMouseTracking {
+    pub button_events: bool,
+    pub button_motion: bool,
+    pub any_motion: bool,
+    pub sgr: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalMouseEvent {
+    /// X10 button code: 0 left, 1 middle, 2 right, 64/65 wheel up/down.
+    pub button: u8,
+    pub column: usize,
+    pub row: usize,
+    pub pressed: bool,
+    pub motion: bool,
+    pub button_down: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub ctrl: bool,
+}
+
 struct TerminalScreen {
     rows: u16,
     cols: u16,
@@ -85,6 +108,7 @@ struct TerminalScreen {
     pen: TerminalStyleState,
     parse_state: ParseState,
     pending_text: Vec<u8>,
+    mouse_tracking: TerminalMouseTracking,
 }
 
 struct ScreenState {
@@ -273,6 +297,7 @@ impl TerminalScreen {
             pen: TerminalStyleState::default(),
             parse_state: ParseState::Ground,
             pending_text: Vec::new(),
+            mouse_tracking: TerminalMouseTracking::default(),
         }
     }
 
@@ -441,6 +466,7 @@ impl TerminalScreen {
             cursor_row,
             cursor_col: self.current().cursor_col,
             line_count,
+            mouse_tracking: self.mouse_tracking,
         }
     }
 
@@ -766,8 +792,16 @@ impl TerminalScreen {
     }
 
     fn handle_private_mode(&mut self, params: &str, enabled: bool) {
-        match params {
-            "?1048" => {
+        if !params.starts_with('?') {
+            return;
+        }
+        for mode in params.trim_start_matches('?').split(';') {
+            match mode {
+            "1000" => self.mouse_tracking.button_events = enabled,
+            "1002" => self.mouse_tracking.button_motion = enabled,
+            "1003" => self.mouse_tracking.any_motion = enabled,
+            "1006" => self.mouse_tracking.sgr = enabled,
+            "1048" => {
                 if enabled {
                     let current = self.current();
                     self.saved_cursor = (current.cursor_row, current.cursor_col);
@@ -778,7 +812,7 @@ impl TerminalScreen {
                     current.cursor_col = col;
                 }
             }
-            "?1049" => {
+            "1049" => {
                 if enabled {
                     let current = self.current();
                     self.saved_cursor = (current.cursor_row, current.cursor_col);
@@ -791,13 +825,58 @@ impl TerminalScreen {
                     self.main.cursor_col = col;
                 }
             }
-            "?1047" => {
+            "1047" => {
                 self.alternate_active = enabled;
                 if enabled {
                     self.alternate = ScreenState::new(self.rows, self.cols);
                 }
             }
             _ => {}
+            }
+        }
+    }
+
+    fn encode_mouse_event(&self, event: TerminalMouseEvent) -> Option<Vec<u8>> {
+        let tracking = self.mouse_tracking;
+        if !tracking.button_events && !tracking.button_motion && !tracking.any_motion {
+            return None;
+        }
+        if event.motion
+            && !tracking.any_motion
+            && !(tracking.button_motion && event.button_down)
+        {
+            return None;
+        }
+        let mut button = event.button;
+        if event.motion {
+            button |= 32;
+        }
+        if event.shift { button |= 4; }
+        if event.alt { button |= 8; }
+        if event.ctrl { button |= 16; }
+        let column = event.column.saturating_add(1);
+        let row = event.row.saturating_add(1);
+        if tracking.sgr {
+            Some(
+                format!(
+                    "\x1b[<{};{};{}{}",
+                    button,
+                    column,
+                    row,
+                    if event.pressed { 'M' } else { 'm' }
+                )
+                .into_bytes(),
+            )
+        } else {
+            let button = if event.pressed { button } else { 3 | (button & 28) };
+            Some(vec![
+                0x1b,
+                b'[',
+                b'M',
+                button.saturating_add(32),
+                column.saturating_add(32).min(255) as u8,
+                row.saturating_add(32).min(255) as u8,
+            ])
         }
     }
 
@@ -1162,6 +1241,16 @@ impl TerminalSession {
         self.writer
             .write_all(&bytes)
             .context("failed to write to terminal")?;
+        Ok(())
+    }
+
+    pub fn send_mouse_event(&mut self, event: TerminalMouseEvent) -> Result<()> {
+        let Some(bytes) = self.screen.encode_mouse_event(event) else {
+            return Ok(());
+        };
+        self.writer
+            .write_all(&bytes)
+            .context("failed to forward mouse event to terminal")?;
         Ok(())
     }
 
@@ -1686,6 +1775,56 @@ mod tests {
     fn ctrl_c_encodes_sigint() {
         let bytes = encode_key(KeyPress::new(Key::Char('c'), KeyModifiers::CONTROL));
         assert_eq!(bytes, vec![0x03]);
+    }
+
+    #[test]
+    fn terminal_mouse_modes_and_sgr_events_are_forwarded_in_standard_encoding() {
+        let mut screen = TerminalScreen::new(24, 80);
+        screen.process(b"\x1b[?1000;1006h");
+        assert!(screen.mouse_tracking.button_events);
+        assert!(screen.mouse_tracking.sgr);
+        let event = TerminalMouseEvent {
+            button: 0,
+            column: 2,
+            row: 1,
+            pressed: true,
+            motion: false,
+            button_down: true,
+            shift: true,
+            alt: true,
+            ctrl: true,
+        };
+        assert_eq!(screen.encode_mouse_event(event), Some(b"\x1b[<28;3;2M".to_vec()));
+        assert_eq!(
+            screen.encode_mouse_event(TerminalMouseEvent { pressed: false, ..event }),
+            Some(b"\x1b[<28;3;2m".to_vec())
+        );
+
+        screen.process(b"\x1b[?1000;1006l");
+        assert_eq!(screen.encode_mouse_event(event), None);
+    }
+
+    #[test]
+    fn button_motion_requires_a_pressed_button_unless_any_motion_is_enabled() {
+        let mut screen = TerminalScreen::new(24, 80);
+        screen.process(b"\x1b[?1002h");
+        let motion = TerminalMouseEvent {
+            button: 0,
+            column: 0,
+            row: 0,
+            pressed: true,
+            motion: true,
+            button_down: false,
+            shift: false,
+            alt: false,
+            ctrl: false,
+        };
+        assert_eq!(screen.encode_mouse_event(motion), None);
+        assert!(screen
+            .encode_mouse_event(TerminalMouseEvent { button_down: true, ..motion })
+            .is_some());
+        screen.process(b"\x1b[?1003h");
+        assert!(screen.encode_mouse_event(motion).is_some());
     }
 
     #[test]
