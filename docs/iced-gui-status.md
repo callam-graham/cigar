@@ -166,11 +166,13 @@ not establish that the GUI launches or behaves correctly on Windows.
   now forward button, motion, modifier and wheel events from the GUI. Interactive
   terminal apps and platform acceptance still need testing.
 - Text panes now paint LSP diagnostic underlines and show completion, hover, and
-  inlay-hint content at shaped buffer positions. Popup placement follows the active
-  pane's cached line layout and viewport. Minibuffer candidates and completion rows
-  are clickable through shared navigation/acceptance; hover-card clicks are consumed
-  without moving the text cursor. Rich inlay layout/reflow and interactive focus
-  behavior remain open.
+  inlay-hint content in shaped buffer paragraphs. Inlay labels reserve visual width;
+  pointer hits inside them map back to the hint's source position, and source carets
+  and selections use the reflowed geometry. Popup placement follows the active pane's
+  cached line layout and viewport. Minibuffer candidates and completion rows are
+  clickable through shared navigation/acceptance; hover-card clicks are consumed
+  without moving the text cursor. Hover keyboard focus and platform overlay behavior
+  remain open.
 - Non-text major modes reserve a dedicated mode gutter. Dired folder/mark state,
   agenda header/task/done state, Git status row kinds, Git diff signs, blame rows,
   and keybinding section/entry kinds have distinct markers; clicking a row moves
@@ -233,7 +235,7 @@ that paste; internal clipboard paste remains synchronous.
 
 | Surface | Implemented behavior | Remaining acceptance / gaps |
 | --- | --- | --- |
-| Text editor | Shared editing, selection, multi-cursor, undo/redo, async open, save, syntax, LSP annotations, IME, clipboard | Interactive save/open, inlay reflow, bidi affinity/navigation, platform checks |
+| Text editor | Shared editing, selection, multi-cursor, undo/redo, async open, save, syntax, LSP annotations, reflowed inlay hints, IME, clipboard | Interactive save/open, bidi affinity/navigation, platform checks |
 | Dired | Shared navigation and operations, async directory enumeration and recursive file jobs, row/context previews | Platform acceptance, operation progress/cancel affordances |
 | Agenda | Shared task actions, row metadata, link previews and contextual controls | Full tailored layout and platform acceptance |
 | Git status | Background status/history/branch operations, staged-state styling and actions | Exercise all workflows in GUI; synchronous single-path metadata probes |
@@ -291,11 +293,12 @@ This is an early prototype, not a GUI MVP or a parity claim.
   font-size controls and line/Git gutters are implemented. Shaped
   visible-line reuse is implemented, but the full
   shaped-layout acceptance gate remains open.
-- Split surfaces, pane-aware focus/viewport reporting, styled terminal cells and
+- Split surfaces, pane-aware focus/viewport reporting, reflowed source-positioned
+  inlay hints, styled terminal cells and
   mouse protocol forwarding, mode-specific row styling/context cards/common actions,
   leader help, and visual LSP annotations are implemented. Remaining UI work
-  includes draggable split dividers, specialized per-mode interactions beyond the
-  shared controls, completion popup dismissal/focus, inlay text reflow, and
+  includes specialized per-mode interactions beyond the
+  shared controls, completion popup focus/keyboard interaction, and
   screen-reader semantics.
 - Font-family selection, scrollbars, dual-affinity carets, visual-order arrows,
   arbitrary-long-line bidi context indexing, worker wakeups, and the audit/removal
@@ -377,10 +380,10 @@ Do not advance packaging or release gates until both platforms pass execution.
 
 - Diagnostic locations are underlined against shaped source positions. Completion
   and hover are drawn as caret-adjacent popup cards in the active text pane; inlay
-  hints are painted at their reported source locations. Shared core data and
-  stale-response checks remain authoritative.
-- Full interactive overlay focus/click behavior and inlay-induced text reflow are
-  still not implemented or platform-verified.
+  labels are now runs in the shaped source paragraph and reserve visual width.
+  Shared core data and stale-response checks remain authoritative.
+- Hover keyboard focus and interactive overlay focus behavior remain incomplete;
+  inlay text now reflows but still needs platform verification.
 
 ## Terminal and LSP continuation (2026-09-26)
 

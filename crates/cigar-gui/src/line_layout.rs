@@ -17,8 +17,11 @@ pub struct LineLayout {
     pub source_start: usize,
     pub source_end: usize,
     // Display byte offsets for each source character boundary. Tabs expand to
-    // four spaces, but remain exactly one character in the authoritative Rope.
+    // four spaces and inlay labels occupy layout space, but remain outside the
+    // authoritative Rope.
     boundaries: Vec<usize>,
+    inlay_ranges: Vec<(usize, usize, usize)>,
+    source_ranges: Vec<(usize, usize, usize)>,
     cells: Vec<VisualCell>,
 }
 
@@ -168,47 +171,127 @@ impl LineLayout {
     }
 
     /// Styles use character offsets relative to this bounded source window.
+    #[cfg(test)]
     pub fn with_styles(
         source_start: usize,
         source: &str,
         metrics: crate::presentation::TextMetrics,
         styles: &[cigar_core::syntax::SyntaxSpan],
     ) -> Self {
+        Self::with_styles_and_inlays(
+            source_start,
+            source,
+            metrics,
+            styles,
+            &[],
+            cigar_core::style::Color::Reset,
+        )
+    }
+
+    /// Build one shaped paragraph with source-mapped inline hints. Hint labels
+    /// take layout width but map hit tests back to their anchored source offset.
+    pub fn with_styles_and_inlays(
+        source_start: usize,
+        source: &str,
+        metrics: crate::presentation::TextMetrics,
+        styles: &[cigar_core::syntax::SyntaxSpan],
+        inlays: &[cigar_core::lsp::InlayHintItem],
+        inlay_color: cigar_core::style::Color,
+    ) -> Self {
+        let source_chars = source.chars().collect::<Vec<_>>();
         let mut content = String::new();
-        let mut boundaries = vec![0];
-        for ch in source.chars() {
-            if ch == '\t' {
-                content.extend(std::iter::repeat_n(' ', TAB_SPACES));
-            } else {
-                content.push(ch);
+        let mut boundaries = vec![0; source_chars.len() + 1];
+        let mut before_inlays = vec![0; source_chars.len() + 1];
+        let mut inlay_ranges = Vec::new();
+        let mut source_ranges = Vec::with_capacity(source_chars.len());
+        let mut sorted_inlays = inlays.iter().collect::<Vec<_>>();
+        sorted_inlays.sort_by_key(|hint| hint.col);
+        let mut next_inlay = 0;
+        for position in 0..=source_chars.len() {
+            before_inlays[position] = content.len();
+            while let Some(hint) = sorted_inlays.get(next_inlay)
+                && hint.col.min(source_chars.len()) == position
+            {
+                let start = content.len();
+                if hint.padding_left {
+                    content.push(' ');
+                }
+                content.push_str(&hint.label);
+                if hint.padding_right {
+                    content.push(' ');
+                }
+                let end = content.len();
+                if start < end {
+                    inlay_ranges.push((start, end, position));
+                }
+                next_inlay += 1;
             }
-            boundaries.push(content.len());
+            boundaries[position] = content.len();
+            if let Some(ch) = source_chars.get(position) {
+                let display_start = content.len();
+                if *ch == '\t' {
+                    content.extend(std::iter::repeat_n(' ', TAB_SPACES));
+                } else {
+                    content.push(*ch);
+                }
+                source_ranges.push((
+                    display_start,
+                    content.len(),
+                    position,
+                ));
+            }
         }
+
+        let mut colored_ranges = Vec::new();
+        let inlay_color = if inlay_color == cigar_core::style::Color::Reset {
+            None
+        } else {
+            Some(crate::presentation::color(inlay_color, iced::Color::WHITE))
+        };
+        colored_ranges.extend(
+            inlay_ranges
+                .iter()
+                .map(|&(start, end, _)| (start, end, inlay_color)),
+        );
         let mut spans: Vec<text::Span<'_, ()>> = Vec::new();
-        let mut consumed = 0;
         for style in styles {
-            let start = style.start.max(consumed).min(boundaries.len() - 1);
+            let start = style.start.min(boundaries.len() - 1);
             let end = style.end.min(boundaries.len() - 1);
             if start >= end {
                 continue;
-            }
-            if consumed < start {
-                spans.push(text::Span::new(
-                    &content[boundaries[consumed]..boundaries[start]],
-                ));
             }
             let fg = style
                 .style
                 .fg
                 .filter(|color| *color != cigar_core::style::Color::Reset)
                 .map(|color| crate::presentation::color(color, iced::Color::WHITE));
-            spans.push(
-                text::Span::new(&content[boundaries[start]..boundaries[end]]).color_maybe(fg),
-            );
-            consumed = end;
+            let display_start = boundaries[start];
+            let display_end = before_inlays[end];
+            if display_start < display_end {
+                colored_ranges.push((display_start, display_end, fg));
+            }
         }
-        if consumed < boundaries.len() - 1 || spans.is_empty() {
-            spans.push(text::Span::new(&content[boundaries[consumed]..]));
+
+        let mut cuts = vec![0, content.len()];
+        for (start, end, _) in &colored_ranges {
+            cuts.push(*start);
+            cuts.push(*end);
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        for pair in cuts.windows(2) {
+            let (start, end) = (pair[0], pair[1]);
+            if start == end {
+                continue;
+            }
+            let fg = colored_ranges
+                .iter()
+                .find(|(range_start, range_end, _)| *range_start <= start && end <= *range_end)
+                .and_then(|(_, _, fg)| *fg);
+            spans.push(text::Span::new(&content[start..end]).color_maybe(fg));
+        }
+        if spans.is_empty() {
+            spans.push(text::Span::new(&content));
         }
         let mut paragraph = Paragraph::with_spans(text::Text {
             content: &spans,
@@ -232,6 +315,8 @@ impl LineLayout {
             content,
             paragraph,
             boundaries,
+            inlay_ranges,
+            source_ranges,
             cells,
         }
     }
@@ -251,6 +336,13 @@ impl LineLayout {
         else {
             return self.source_start;
         };
+        if let Some((_, _, source_position)) = self
+            .inlay_ranges
+            .iter()
+            .find(|(start, end, _)| cell.start < *end && cell.end > *start)
+        {
+            return self.source_start + source_position;
+        }
         let left_half = x < (cell.left + cell.right) / 2.0;
         self.source_offset(if left_half != cell.rtl {
             cell.start
@@ -261,18 +353,21 @@ impl LineLayout {
 
     fn source_offset(&self, byte: usize) -> usize {
         let byte = byte.min(self.content.len());
-        let index = match self.boundaries.binary_search(&byte) {
-            Ok(index) => index,
-            Err(after) => {
-                let before = after.saturating_sub(1);
-                if byte - self.boundaries[before] < self.boundaries[after] - byte {
-                    before
-                } else {
-                    after
-                }
-            }
+        let index = self
+            .source_ranges
+            .partition_point(|(_, end, _)| *end <= byte);
+        let Some(&(start, end, source_index)) = self.source_ranges.get(index) else {
+            return self.source_end;
         };
-        self.source_start + index
+        if byte <= start {
+            self.source_start + source_index
+        } else if byte >= end {
+            self.source_start + source_index + 1
+        } else if byte - start < end - byte {
+            self.source_start + source_index
+        } else {
+            self.source_start + source_index + 1
+        }
     }
 
     pub fn x(&self, position: usize) -> f32 {
@@ -307,7 +402,17 @@ impl LineLayout {
         let mut segments: Vec<_> = self
             .cells
             .iter()
-            .filter(|cell| cell.start < end && cell.end > start && cell.right > cell.left)
+            .filter(|cell| {
+                cell.start < end
+                    && cell.end > start
+                    && cell.right > cell.left
+                    && !self
+                        .inlay_ranges
+                        .iter()
+                        .any(|(inlay_start, inlay_end, _)| {
+                            cell.start < *inlay_end && cell.end > *inlay_start
+                        })
+            })
             .map(|cell| (cell.left, cell.right))
             .collect();
         segments.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -371,6 +476,58 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn inlay_hints_occupy_shaped_width_and_map_hits_back_to_source() {
+        let metrics = crate::presentation::TextMetrics::default();
+        let source = "let x=1";
+        let plain = LineLayout::with_metrics(100, source, metrics);
+        let inlay = cigar_core::lsp::InlayHintItem {
+            line: 0,
+            col: 5,
+            label: ": i32".into(),
+            padding_left: true,
+            padding_right: true,
+        };
+        let layout = LineLayout::with_styles_and_inlays(
+            100,
+            source,
+            metrics,
+            &[],
+            &[inlay],
+            cigar_core::style::Color::DarkGray,
+        );
+
+        assert_eq!(layout.content, "let x : i32 =1");
+        assert!(layout.x(105) > plain.x(105));
+        let (inlay_start, inlay_end, source_position) = layout.inlay_ranges[0];
+        assert_eq!(source_position, 5);
+        let hint_glyphs = layout
+            .paragraph
+            .buffer()
+            .layout_runs()
+            .flat_map(|run| run.glyphs)
+            .filter(|glyph| glyph.start < inlay_end && glyph.end > inlay_start)
+            .collect::<Vec<_>>();
+        let glyph = hint_glyphs.first().expect("hint glyph");
+        assert_eq!(layout.hit(glyph.x + glyph.w / 2.0), 105);
+
+        let hint_left = hint_glyphs
+            .iter()
+            .map(|glyph| glyph.x)
+            .reduce(f32::min)
+            .unwrap();
+        let hint_right = hint_glyphs
+            .iter()
+            .map(|glyph| glyph.x + glyph.w)
+            .reduce(f32::max)
+            .unwrap();
+        let selected = layout.selection_segments(104, 106);
+        assert!(!selected.is_empty());
+        assert!(selected.iter().all(|(left, right)| {
+            *right <= hint_left || *left >= hint_right
+        }));
     }
 
     #[test]

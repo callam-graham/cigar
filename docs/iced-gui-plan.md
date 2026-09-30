@@ -163,9 +163,10 @@ checks cover IME, clipboard, focus, and close handling.
   reporting. Interactive divider resizing and platform verification remain open.
 - [ ] Complete LSP completion, diagnostics, hover, and inlay hints. Diagnostic
   underlines and caret-adjacent completion/hover plus source-positioned inlay
-  hints and click-to-accept completion are implemented. Pointer placement outside
-  completion dismisses the popup and cancels stale requests; hover focus and inlay
-  reflow remain open.
+  hints and click-to-accept completion are implemented. Inlay labels now occupy
+  shaped paragraph width and preserve source hit/caret mapping; pointer placement
+  outside completion dismisses stale popups. Hover keyboard focus and platform
+  overlay acceptance remain open.
 - [x] Present dired, agenda, keybindings, Git status/diff/blame, and terminal modes
   from shared mode metadata. Mode styling, active-row pointer selection, per-pane
   context cards, bounded cached/background previews, and contextual actions for

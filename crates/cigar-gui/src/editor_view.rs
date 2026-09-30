@@ -54,6 +54,8 @@ impl EditorView<'_> {
 }
 const PADDING: f32 = 4.0;
 const DRAG_INTERVAL: Duration = Duration::from_millis(50);
+const MAX_INLINE_HINTS_PER_LINE: usize = 8;
+const MAX_INLINE_HINT_LABEL_CHARS: usize = 64;
 
 fn mode_marker(
     buffer: &cigar_core::Buffer,
@@ -290,12 +292,14 @@ struct RenderKey {
     revision: u64,
     window: Window,
     size: Size,
+    inlay_hints: Vec<cigar_core::lsp::InlayHintItem>,
 }
 
 struct CachedLine {
     complete: bool,
     source: String,
     styles: Vec<SyntaxSpan>,
+    inlays: Vec<cigar_core::lsp::InlayHintItem>,
     layout: LineLayout,
 }
 
@@ -315,6 +319,7 @@ struct SurfaceState {
     viewports: Viewports,
     key: Option<RenderKey>,
     lines: HashMap<usize, CachedLine>,
+    inlay_hints: Vec<cigar_core::lsp::InlayHintItem>,
     modifiers: iced::keyboard::Modifiers,
     drag: Option<(usize, u64)>,
     drag_point: Option<Point>,
@@ -324,6 +329,13 @@ struct SurfaceState {
 }
 
 impl SurfaceState {
+    fn set_inlay_hints(&mut self, hints: &[cigar_core::lsp::InlayHintItem]) {
+        if self.inlay_hints != hints {
+            self.inlay_hints = hints.to_vec();
+            self.key = None;
+        }
+    }
+
     fn set_metrics(&mut self, metrics: TextMetrics) {
         if self.metrics != metrics {
             self.metrics = metrics;
@@ -453,6 +465,7 @@ impl SurfaceState {
             revision: buffer.text_revision,
             window,
             size,
+            inlay_hints: self.inlay_hints.clone(),
         };
         if self.key.as_ref() == Some(&key) {
             return;
@@ -495,8 +508,34 @@ impl SurfaceState {
                     span
                 })
                 .collect();
+            let line_start = buffer.text.line_to_char(line);
+            let source_column_start = start.saturating_sub(line_start);
+            let source_column_end = source_column_start.saturating_add(source.chars().count());
+            let inlays = self
+                .inlay_hints
+                .iter()
+                .filter(|hint| {
+                    hint.line == line
+                        && (source_column_start..=source_column_end).contains(&hint.col)
+                })
+                .take(MAX_INLINE_HINTS_PER_LINE)
+                .cloned()
+                .map(|mut hint| {
+                    hint.col -= source_column_start;
+                    hint.label = hint
+                        .label
+                        .chars()
+                        .take(MAX_INLINE_HINT_LABEL_CHARS)
+                        .collect();
+                    hint
+                })
+                .collect::<Vec<_>>();
             let cached = match previous.remove(&line) {
-                Some(mut cached) if cached.source == source && cached.styles == styles => {
+                Some(mut cached)
+                    if cached.source == source
+                        && cached.styles == styles
+                        && cached.inlays == inlays =>
+                {
                     cached.complete =
                         buffer.text.line(line).len_chars() <= crate::viewport::MAX_COLUMNS;
                     let length = cached.layout.source_end - cached.layout.source_start;
@@ -506,9 +545,17 @@ impl SurfaceState {
                 }
                 _ => CachedLine {
                     complete: buffer.text.line(line).len_chars() <= crate::viewport::MAX_COLUMNS,
-                    layout: LineLayout::with_styles(start, &source, self.metrics, &styles),
+                    layout: LineLayout::with_styles_and_inlays(
+                        start,
+                        &source,
+                        self.metrics,
+                        &styles,
+                        &inlays,
+                        cigar_core::style::Color::Gray,
+                    ),
                     source,
                     styles,
+                    inlays,
                 },
             };
             self.lines.insert(line, cached);
@@ -635,6 +682,7 @@ impl Widget<Message, Theme, Renderer> for EditorView<'_> {
             .downcast_ref::<RefCell<SurfaceState>>()
             .borrow_mut();
         state.set_metrics(self.metrics);
+        state.set_inlay_hints(self.inlay_hints);
         if !self.enabled
             || state.drag.is_some_and(|origin| {
                 origin
@@ -875,6 +923,7 @@ impl Widget<Message, Theme, Renderer> for EditorView<'_> {
             .downcast_ref::<RefCell<SurfaceState>>()
             .borrow_mut();
         state.set_metrics(self.metrics);
+        state.set_inlay_hints(self.inlay_hints);
         let window = state.sync_styled(self.editor, bounds, Some(self.syntax));
         let buffer = self.editor.current();
         let selections = buffer.selection_ranges();
@@ -1028,49 +1077,6 @@ impl Widget<Message, Theme, Renderer> for EditorView<'_> {
                         }
                     }
                     renderer.fill_paragraph(&line.paragraph, origin, foreground, text_clip);
-                    for hint in self
-                        .inlay_hints
-                        .iter()
-                        .filter(|hint| hint.line == line_index)
-                    {
-                        let line_start = buffer.text.line_to_char(line_index);
-                        let line_len = buffer.text.line(line_index).len_chars().saturating_sub(1);
-                        let position = line_start + hint.col.min(line_len);
-                        if (line.source_start..=line.source_end).contains(&position) {
-                            let mut label = String::new();
-                            if hint.padding_left {
-                                label.push(' ');
-                            }
-                            label.push_str(&hint.label);
-                            if hint.padding_right {
-                                label.push(' ');
-                            }
-                            let x = origin.x + line.x(position);
-                            let width = (label.chars().count() as f32
-                                * self.metrics.column_width())
-                            .min((bounds.x + bounds.width - x).max(0.0));
-                            if width > 0.0 {
-                                renderer.fill_text(
-                                    iced::advanced::text::Text {
-                                        content: label,
-                                        bounds: Size::new(width, row_height),
-                                        size: (self.metrics.font_size * 0.75).into(),
-                                        line_height: iced::advanced::text::LineHeight::Absolute(
-                                            row_height.into(),
-                                        ),
-                                        font: iced::Font::MONOSPACE,
-                                        align_x: iced::advanced::text::Alignment::Left,
-                                        align_y: iced::alignment::Vertical::Top,
-                                        shaping: iced::advanced::text::Shaping::Basic,
-                                        wrapping: iced::advanced::text::Wrapping::None,
-                                    },
-                                    Point::new(x, origin.y),
-                                    color(self.theme.ui.gutter_other, foreground),
-                                    text_clip,
-                                );
-                            }
-                        }
-                    }
                     for diagnostic in self
                         .diagnostics
                         .iter()
@@ -1371,6 +1377,37 @@ mod tests {
             state.lines[&0].styles.is_empty(),
             "path changes invalidate style lookup"
         );
+    }
+
+    #[test]
+    fn inline_hint_changes_rebuild_paragraph_width_and_source_caret_geometry() {
+        let mut editor = EditorState::new();
+        editor.current_mut().replace_text("let value = 1\n", false);
+        editor.current_mut().place_cursor(5, false);
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(800.0, 440.0));
+        let mut state = SurfaceState::default();
+        let before = state.sync_styled(&editor, bounds, None);
+        let before_x = state.lines[&0].layout.x(5);
+
+        state.set_inlay_hints(&[cigar_core::lsp::InlayHintItem {
+            line: 0,
+            col: 5,
+            label: ": String".into(),
+            padding_left: true,
+            padding_right: true,
+        }]);
+        let after = state.sync_styled(&editor, bounds, None);
+        let layout = &state.lines[&0].layout;
+
+        assert_eq!(before.columns, after.columns);
+        assert!(layout.paragraph.min_width() > before_x);
+        assert!(layout.x(5) > before_x);
+        assert_eq!(state.lines[&0].inlays.len(), 1);
+
+        state.set_inlay_hints(&[]);
+        state.sync_styled(&editor, bounds, None);
+        assert!(state.lines[&0].inlays.is_empty());
+        assert!((state.lines[&0].layout.x(5) - before_x).abs() < 0.01);
     }
 
     impl SurfaceState {
