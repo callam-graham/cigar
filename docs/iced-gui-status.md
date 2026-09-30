@@ -48,6 +48,10 @@ not establish that the GUI launches or behaves correctly on Windows.
 - New GUI file opens are scheduled off-thread; results install via the service event
   path, and out-of-date requests cannot replace a newer selection. File-picker
   previews are bounded and asynchronous in the GUI.
+- Buffer switching and close pickers expose the complete candidate list in a
+  scrollable panel; direct row selection dispatches one neutral command rather than
+  synthesizing a long sequence of navigation keystrokes. Keyboard candidate
+  navigation and click selection both use shared minibuffer state.
 - Close requests use the shared quit/unsaved/live-terminal confirmation flow.
   Once confirmed, the next core service step clears pending native clipboard
   work, gracefully stops LSP, kills and reaps PTY children while joining their

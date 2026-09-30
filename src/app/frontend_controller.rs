@@ -174,6 +174,16 @@ impl FrontendController for App {
                 self.handle_key(key);
                 Ok(())
             }
+            FrontendCommand::SelectMinibufferCandidate(target) => {
+                if let super::Focus::Minibuffer(mode) | super::Focus::Calendar(mode) = self.focus
+                    && !self.minibuffer.candidates.is_empty()
+                {
+                    self.minibuffer.selected =
+                        target.min(self.minibuffer.candidates.len().saturating_sub(1));
+                    self.apply_minibuffer_preview(mode);
+                }
+                Ok(())
+            }
             FrontendCommand::MoveCursor {
                 movement,
                 selecting,

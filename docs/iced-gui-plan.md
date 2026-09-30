@@ -136,8 +136,9 @@ platform results, and any blockers before expanding the interface.
 
 - [ ] Complete Open, edit, save, undo, redo, and buffer switching through core
   commands. GUI file reads now run on a worker and reject stale results; Open/Save/
-  Buffers controls dispatch shared commands. Interactive workflow acceptance and
-  full buffer-list navigation remain pending.
+  Buffers controls dispatch shared commands. Buffer picker and close-picker rows
+  are now fully scrollable and directly selectable; interactive workflow
+  acceptance remains pending.
 - [x] Implement keyboard navigation, selection, multi-cursor display/editing,
   pointer placement, drag selection, and selection autoscroll.
 - [x] Distinguish shortcut key events from committed text to prevent duplicate

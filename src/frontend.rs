@@ -116,6 +116,8 @@ pub enum FrontendCommand {
     Execute(CommandId),
     /// A neutral key routed through the shared mode-aware input dispatcher.
     Key(crate::keys::KeyPress),
+    /// Select a visible minibuffer row without synthesizing a run of key events.
+    SelectMinibufferCandidate(usize),
     /// Logical editor movement, independent of frontend key encoding.
     MoveCursor {
         movement: LogicalMovement,
@@ -263,6 +265,36 @@ mod tests {
         assert_eq!(minibuffer.input, "save");
         assert_eq!(minibuffer.cursor, 4);
         assert!(snapshot.overlays.hover);
+    }
+
+    #[test]
+    fn direct_candidate_selection_switches_buffers_and_clamps_to_the_list() {
+        let mut app = App::new().expect("app");
+        let second_index = app
+            .editor
+            .add_buffer(crate::editor::Buffer::scratch(900));
+        app.focus = crate::app::Focus::Minibuffer(MinibufferMode::BufferPicker);
+        app.minibuffer.candidates = vec![
+            crate::app::Candidate {
+                label: "first".into(),
+                annotation: String::new(),
+                action: crate::app::CandidateAction::Buffer(0),
+            },
+            crate::app::Candidate {
+                label: "second".into(),
+                annotation: String::new(),
+                action: crate::app::CandidateAction::Buffer(second_index),
+            },
+        ];
+
+        FrontendController::dispatch(
+            &mut app,
+            FrontendCommand::SelectMinibufferCandidate(usize::MAX),
+        );
+
+        assert_eq!(app.minibuffer.selected, 1);
+        assert_eq!(app.editor.current_buffer, second_index);
+        assert!(FrontendController::snapshot(&app).minibuffer.is_some());
     }
 
     #[test]

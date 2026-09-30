@@ -190,16 +190,9 @@ impl Desktop {
             }
             Message::ChooseCandidate(target) => {
                 if !matches!(self.core.focus, cigar_core::app::Focus::Editor) {
-                    let target =
-                        target.min(self.core.minibuffer.candidates.len().saturating_sub(1));
-                    let current = self.core.minibuffer.selected;
-                    for key in candidate_selection_keys(current, target) {
-                        self.core
-                            .dispatch(FrontendCommand::Key(cigar_core::keys::KeyPress::new(
-                                key,
-                                cigar_core::keys::KeyModifiers::NONE,
-                            )));
-                    }
+                    self.ime.cancel();
+                    self.core
+                        .dispatch(FrontendCommand::SelectMinibufferCandidate(target));
                 }
             }
             Message::Event(iced::Event::InputMethod(event)) => {
@@ -585,15 +578,26 @@ impl Desktop {
                     .padding(6),
                 );
             }
-            for (index, candidate) in self
-                .core
-                .minibuffer
-                .candidates
-                .iter()
-                .enumerate()
-                .skip(self.core.minibuffer.selected.saturating_sub(4))
-                .take(8)
-            {
+            let full_buffer_list = matches!(
+                self.core.focus,
+                cigar_core::app::Focus::Minibuffer(
+                    cigar_core::app::MinibufferMode::BufferPicker
+                        | cigar_core::app::MinibufferMode::BufferClosePicker
+                )
+            );
+            let start = if full_buffer_list {
+                0
+            } else {
+                self.core.minibuffer.selected.saturating_sub(4)
+            };
+            let end = if full_buffer_list {
+                self.core.minibuffer.candidates.len()
+            } else {
+                (start + 8).min(self.core.minibuffer.candidates.len())
+            };
+            let mut candidate_rows: Vec<Element<'_, Message>> = Vec::new();
+            for index in start..end {
+                let candidate = &self.core.minibuffer.candidates[index];
                 let selected = index == self.core.minibuffer.selected;
                 let ui = self.core.theme.ui;
                 let candidate_row = container(
@@ -629,8 +633,18 @@ impl Desktop {
                         container::Style::default()
                     }
                 });
-                content =
-                    content.push(button(candidate_row).on_press(Message::ChooseCandidate(index)));
+                candidate_rows
+                    .push(button(candidate_row).on_press(Message::ChooseCandidate(index)).into());
+            }
+            if full_buffer_list {
+                content = content.push(
+                    scrollable(iced::widget::Column::with_children(candidate_rows))
+                        .height(iced::Length::Fixed(240.0)),
+                );
+            } else {
+                for candidate_row in candidate_rows {
+                    content = content.push(candidate_row);
+                }
             }
             let prompt_controls = row![
                 button("Accept").on_press(Message::Command(FrontendCommand::Key(
@@ -1033,17 +1047,6 @@ fn mode_context(
     })
 }
 
-fn candidate_selection_keys(current: usize, target: usize) -> Vec<cigar_core::keys::Key> {
-    let direction = if target < current {
-        cigar_core::keys::Key::Up
-    } else {
-        cigar_core::keys::Key::Down
-    };
-    let mut keys = vec![direction; current.abs_diff(target)];
-    keys.push(cigar_core::keys::Key::Enter);
-    keys
-}
-
 fn confirmation_choices(mode: cigar_core::app::MinibufferMode) -> Vec<(&'static str, char)> {
     use cigar_core::app::MinibufferMode as M;
     match mode {
@@ -1318,28 +1321,6 @@ mod tests {
                         && modifiers.ctrl
                         && modifiers.shift
                 })
-        );
-    }
-
-    #[test]
-    fn candidate_click_navigation_uses_shared_move_then_accept_keys() {
-        assert_eq!(
-            candidate_selection_keys(2, 5),
-            vec![
-                cigar_core::keys::Key::Down,
-                cigar_core::keys::Key::Down,
-                cigar_core::keys::Key::Down,
-                cigar_core::keys::Key::Enter,
-            ]
-        );
-        assert_eq!(
-            candidate_selection_keys(4, 1),
-            vec![
-                cigar_core::keys::Key::Up,
-                cigar_core::keys::Key::Up,
-                cigar_core::keys::Key::Up,
-                cigar_core::keys::Key::Enter,
-            ]
         );
     }
 
