@@ -193,10 +193,12 @@ TUI parity while entries remain unverified.
 
 ## Phase 5: Packaging and release readiness
 
-- [ ] Document build/run commands, platform prerequisites, renderer fallback
-  policy, fonts, and tested platform configurations.
-- [ ] Audit enabled Cargo features and native dependencies; keep optional GUI
-  services narrowly scoped and avoid adding a web runtime.
+- [x] Document build/run commands, platform prerequisites, renderer choice, and
+  fonts in the prototype status. Linux/Windows interactive test configurations
+  remain explicitly unverified there.
+- [x] Audit enabled Cargo features and native dependencies. GUI dependencies stay
+  isolated to the explicitly selected GUI package; no web runtime or GPU renderer
+  is enabled.
 - [x] Add GUI Linux tests/build and Windows GNU cross-build to CI and the
   terminal release validation, alongside core-only and existing TUI checks.
   Interactive Linux and Windows execution is still required for GUI acceptance.

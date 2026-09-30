@@ -21,6 +21,14 @@ validate the GUI package separately (Linux tests/build and Windows GNU cross-bui
 but only the terminal executable is packaged and published. Cross-building does
 not establish that the GUI launches or behaves correctly on Windows.
 
+The dependency graph was checked with `cargo tree --locked -p cigar-gui -e normal`:
+the GUI's direct core dependency disables default features, and the resulting graph
+contains no Crossterm, Ratatui, WGPU, or web runtime. The selected native-facing
+features are Iced's X11/Wayland windowing and clipboard backends, tiny-skia/softbuffer
+software rendering, and Tokio for timers. Linux launch needs a desktop session and
+system fonts; Windows GNU cross-build needs MinGW tools (installed in CI). Native
+runtime and clean-machine behavior still need platform execution checks.
+
 ## Implemented
 
 - Core service step drains at most 64 events and advances PTY, LSP, completion,
