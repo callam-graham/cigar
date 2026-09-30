@@ -56,6 +56,13 @@ enum Message {
         rows: usize,
         columns: usize,
     },
+    TerminalGrid {
+        pane: usize,
+        buffer_id: usize,
+        revision: u64,
+        rows: usize,
+        columns: usize,
+    },
     TerminalPointer {
         buffer_id: usize,
         revision: u64,
@@ -192,6 +199,17 @@ impl Desktop {
                 self.core
                     .report_frontend_viewport(pane, buffer_id, revision, top, left, rows, columns);
             }
+            Message::TerminalGrid {
+                pane,
+                buffer_id,
+                revision,
+                rows,
+                columns,
+            } => {
+                self.core.report_frontend_terminal_grid(
+                    pane, buffer_id, revision, rows, columns,
+                );
+            }
             Message::TerminalPointer {
                 buffer_id,
                 revision,
@@ -267,8 +285,10 @@ impl Desktop {
             .map(|(pane, editor)| {
                 let view_buffer = editor.current();
                 if view_buffer.is_terminal_mode() {
-                    let rows = if pane.rows == 0 { 24 } else { pane.rows };
-                    let columns = if pane.columns == 0 { 80 } else { pane.columns };
+                    let (rows, columns) = self
+                        .core
+                        .terminal_grid_for_frontend(view_buffer.id)
+                        .unwrap_or((24, 80));
                     let start_line = self
                         .core
                         .terminal_viewport_start_for_frontend(view_buffer.id, rows);

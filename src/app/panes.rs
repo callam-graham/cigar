@@ -51,9 +51,33 @@ impl App {
         if pane == self.active_pane {
             self.viewport_rows = rows;
         }
-        if let Some(session) = self.terminal_sessions.get_mut(&buffer_id) {
-            session.resize(rows as u16, columns as u16);
+        true
+    }
+
+    /// Report the terminal widget's measured cell grid independently of editor
+    /// pane viewport dimensions. This updates only the matching live PTY.
+    pub fn report_frontend_terminal_grid(
+        &mut self,
+        pane: usize,
+        buffer_id: usize,
+        revision: u64,
+        rows: usize,
+        columns: usize,
+    ) -> bool {
+        let Some(index) = self.editor.find_buffer_index_by_id(buffer_id) else {
+            return false;
+        };
+        let buffer = &self.editor.buffers[index];
+        if buffer.text_revision != revision || !buffer.is_terminal_mode() {
+            return false;
         }
+        if self.pane_state(pane).map(|state| state.buffer_id) != Some(buffer_id) {
+            return false;
+        }
+        let Some(session) = self.terminal_sessions.get_mut(&buffer_id) else {
+            return false;
+        };
+        session.resize(rows.clamp(1, 512) as u16, columns.clamp(1, 1024) as u16);
         true
     }
 

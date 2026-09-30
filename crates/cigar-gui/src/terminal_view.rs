@@ -119,12 +119,10 @@ impl Widget<Message, Theme, Renderer> for TerminalView {
                 let signature = (self.pane, self.buffer_id, self.revision, rows, columns);
                 if state.reported != Some(signature) {
                     state.reported = Some(signature);
-                    shell.publish(Message::Viewport {
+                    shell.publish(Message::TerminalGrid {
                         pane: self.pane,
                         buffer_id: self.buffer_id,
                         revision: self.revision,
-                        top: 0,
-                        left: 0,
                         rows,
                         columns,
                     });

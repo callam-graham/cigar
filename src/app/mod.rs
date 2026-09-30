@@ -5027,6 +5027,14 @@ impl App {
         self.terminal_visible_cells(buffer_id, width.min(512), height.min(256), start, left)
     }
 
+    /// The live terminal's cell dimensions, independent of the pane's editor
+    /// viewport dimensions.
+    pub fn terminal_grid_for_frontend(&self, buffer_id: usize) -> Option<(usize, usize)> {
+        self.terminal_sessions
+            .get(&buffer_id)
+            .map(TerminalSession::grid_size)
+    }
+
     /// Bounded, frontend-neutral text projection of the current terminal
     /// viewport. GUI frontends use their measured cell grid for production
     /// rendering; this convenience API is intended for bounded previews.

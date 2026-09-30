@@ -2637,6 +2637,40 @@ fn terminal_command_opens_terminal_buffer() {
 }
 
 #[test]
+fn terminal_cell_grid_is_independent_from_editor_pane_viewport() {
+    let mut app = App::new().expect("app");
+    app.open_terminal(
+        crate::app::terminal::TerminalCommand::Program {
+            program: if cfg!(windows) { "cmd" } else { "sh" }.to_string(),
+            args: if cfg!(windows) {
+                vec!["/C".to_string(), "echo ready".to_string()]
+            } else {
+                vec!["-lc".to_string(), "printf ready".to_string()]
+            },
+        },
+        app.root_dir.clone(),
+    )
+    .expect("open terminal");
+
+    let buffer = app.editor.current();
+    let buffer_id = buffer.id;
+    let revision = buffer.text_revision;
+    let initial_grid = app
+        .terminal_grid_for_frontend(buffer_id)
+        .expect("terminal grid");
+
+    assert!(app.report_frontend_viewport(0, buffer_id, revision, 0, 0, 8, 20));
+    assert_eq!(app.frontend_panes()[0].rows, 8);
+    assert_eq!(app.frontend_panes()[0].columns, 20);
+    assert_eq!(app.terminal_grid_for_frontend(buffer_id), Some(initial_grid));
+
+    assert!(app.report_frontend_terminal_grid(0, buffer_id, revision, 7, 33));
+    assert_eq!(app.frontend_panes()[0].rows, 8);
+    assert_eq!(app.frontend_panes()[0].columns, 20);
+    assert_eq!(app.terminal_grid_for_frontend(buffer_id), Some((7, 33)));
+}
+
+#[test]
 fn terminal_command_uses_current_file_directory() {
     let tmp = unique_tmp_dir();
     let nested = tmp.join("nested");

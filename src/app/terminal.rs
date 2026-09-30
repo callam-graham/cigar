@@ -1233,6 +1233,10 @@ impl TerminalSession {
         self.last_view = self.screen.view();
     }
 
+    pub fn grid_size(&self) -> (usize, usize) {
+        (self.screen.rows as usize, self.screen.cols as usize)
+    }
+
     pub fn send_key(&mut self, key: KeyPress) -> Result<()> {
         let bytes = encode_key(key);
         if bytes.is_empty() {
