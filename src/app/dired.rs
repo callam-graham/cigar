@@ -53,6 +53,17 @@ fn sort_dired_entries(entries: &mut [DiredEntry], mode: DiredSortMode) {
     });
 }
 
+fn read_dired_entries_from(
+    fs: &dyn FileSystem,
+    cwd: &Path,
+    show_dotfiles: bool,
+    sort_mode: DiredSortMode,
+) -> io::Result<Vec<DiredEntry>> {
+    let mut entries = fs.read_dired_entries(cwd, show_dotfiles)?;
+    sort_dired_entries(&mut entries, sort_mode);
+    Ok(entries)
+}
+
 /// One step of dired's visit history: the directory that was left, plus the
 /// entry that was selected in it, so returning lands the cursor where it was.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -601,6 +612,9 @@ impl App {
         record_history: bool,
     ) -> Result<()> {
         let cwd = normalize_path(dir.as_ref(), &self.root_dir);
+        if !self.fs.path_exists(&cwd) || !cwd.is_dir() {
+            anyhow::bail!("directory does not exist: {}", cwd.display());
+        }
         self.dired_filter_query = None;
         self.dired_filter_preview_origin = None;
         let dired_ids = self
@@ -627,6 +641,7 @@ impl App {
             }
             self.normalize_panes_after_buffer_change();
             self.replace_current_with_dired(cwd.clone())?;
+            self.request_dired_directory_load(primary_id, cwd.clone(), None, Vec::new());
             // Only a navigation that actually happened belongs in the trail.
             if let Some(crumb) = crumb {
                 self.push_dired_crumb(crumb);
@@ -637,7 +652,14 @@ impl App {
             if focus_editor {
                 self.focus = Focus::Editor;
             }
-            self.status = format!("Dired {}", cwd.display());
+            #[cfg(test)]
+            {
+                self.status = format!("Dired {}", cwd.display());
+            }
+            #[cfg(not(test))]
+            {
+                self.status = format!("Loading {}…", cwd.display());
+            }
             return Ok(());
         }
 
@@ -645,24 +667,175 @@ impl App {
         let buffer = self.build_dired_buffer(id, cwd.clone())?;
         let idx = self.editor.add_buffer(buffer);
         self.switch_current_buffer(idx, true);
+        self.request_dired_directory_load(id, cwd.clone(), None, Vec::new());
         self.set_active_viewport_top(0);
         self.set_active_viewport_left(0);
         self.clear_selection();
         if focus_editor {
             self.focus = Focus::Editor;
         }
-        self.status = format!("Dired {}", cwd.display());
+        #[cfg(test)]
+        {
+            self.status = format!("Dired {}", cwd.display());
+        }
+        #[cfg(not(test))]
+        {
+            self.status = format!("Loading {}…", cwd.display());
+        }
         Ok(())
     }
 
     fn build_dired_buffer(&self, id: usize, cwd: PathBuf) -> Result<Buffer> {
-        let entries = self.read_dired_entries(&cwd)?;
-        let text = self.render_dired_text(&entries);
-        Ok(Buffer::dired(id, cwd, entries, text))
+        Ok(Buffer::dired(id, cwd, Vec::new(), String::new()))
     }
 
-    fn read_dired_entries(&self, cwd: &Path) -> Result<Vec<DiredEntry>> {
-        let mut entries = self.fs.read_dired_entries(cwd, self.dired_show_dotfiles)?;
+    fn request_dired_directory_load(
+        &mut self,
+        buffer_id: usize,
+        cwd: PathBuf,
+        selected: Option<PathBuf>,
+        marked_paths: Vec<PathBuf>,
+    ) {
+        self.dired_load_generation = self.dired_load_generation.wrapping_add(1);
+        let generation = self.dired_load_generation;
+        let show_dotfiles = self.dired_show_dotfiles;
+        let sort_mode = self.dired_sort_mode;
+
+        #[cfg(test)]
+        {
+            let result = read_dired_entries_from(
+                self.fs.as_ref(),
+                &cwd,
+                show_dotfiles,
+                sort_mode,
+            )
+            .map_err(|error| error.to_string());
+            self.apply_dired_directory_result(
+                generation,
+                buffer_id,
+                cwd,
+                selected,
+                marked_paths,
+                result,
+            );
+        }
+
+        #[cfg(not(test))]
+        {
+            let tx = self.app_event_tx.clone();
+            std::thread::spawn(move || {
+                let result = read_dired_entries_from(
+                    &RealFileSystem,
+                    &cwd,
+                    show_dotfiles,
+                    sort_mode,
+                )
+                .map_err(|error| error.to_string());
+                let _ = tx.send(AppEvent::DiredDirectoryReady {
+                    generation,
+                    buffer_id,
+                    cwd,
+                    selected,
+                    marked_paths,
+                    result,
+                });
+            });
+        }
+    }
+
+    fn launch_dired_operation<F>(
+        &mut self,
+        cwd: PathBuf,
+        selected: Option<PathBuf>,
+        operation: F,
+    )
+    where
+        F: FnOnce() -> std::result::Result<String, String> + Send + 'static,
+    {
+        self.dired_operation_generation = self.dired_operation_generation.wrapping_add(1);
+        let generation = self.dired_operation_generation;
+        self.status = "Working…".to_string();
+
+        #[cfg(test)]
+        {
+            let result = operation();
+            self.apply_dired_operation_result(generation, cwd, selected, result);
+        }
+
+        #[cfg(not(test))]
+        {
+            let tx = self.app_event_tx.clone();
+            std::thread::spawn(move || {
+                let result = operation();
+                let _ = tx.send(AppEvent::DiredOperationReady {
+                    generation,
+                    cwd,
+                    selected,
+                    result,
+                });
+            });
+        }
+    }
+
+    pub(super) fn apply_dired_operation_result(
+        &mut self,
+        generation: u64,
+        cwd: PathBuf,
+        selected: Option<PathBuf>,
+        result: std::result::Result<String, String>,
+    ) -> bool {
+        if generation != self.dired_operation_generation {
+            return false;
+        }
+        match result {
+            Ok(status) => {
+                self.invalidate_project_search_cache();
+                if self
+                    .current_dired_state()
+                    .is_some_and(|state| state.cwd == cwd)
+                {
+                    let _ = self.refresh_current_dired_buffer_with_selection(selected.as_deref());
+                }
+                self.status = status;
+            }
+            Err(error) => self.status = error,
+        }
+        true
+    }
+
+    pub(super) fn apply_dired_directory_result(
+        &mut self,
+        generation: u64,
+        buffer_id: usize,
+        cwd: PathBuf,
+        selected: Option<PathBuf>,
+        marked_paths: Vec<PathBuf>,
+        result: std::result::Result<Vec<DiredEntry>, String>,
+    ) -> bool {
+        if generation != self.dired_load_generation {
+            return false;
+        }
+        let Some(index) = self.editor.find_buffer_index_by_id(buffer_id) else {
+            return false;
+        };
+        if !matches!(
+            &self.editor.buffers[index].major_mode,
+            MajorMode::Dired(state) if state.cwd == cwd
+        ) {
+            return false;
+        }
+        let mut entries = match result {
+            Ok(entries) => entries,
+            Err(error) => {
+                self.status = format!("Dired {}: {error}", cwd.display());
+                return true;
+            }
+        };
+        sort_dired_entries(&mut entries, self.dired_sort_mode);
+        let marks = marked_paths.into_iter().collect::<HashSet<_>>();
+        for entry in &mut entries {
+            entry.marked = marks.contains(&entry.path);
+        }
         if let Some(pattern) = self
             .dired_filter_query
             .as_deref()
@@ -672,8 +845,29 @@ impl App {
         {
             entries.retain(|entry| regex.is_match(&entry.name));
         }
-        sort_dired_entries(&mut entries, self.dired_sort_mode);
-        Ok(entries)
+        let selected_index = selected
+            .as_ref()
+            .and_then(|path| entries.iter().position(|entry| &entry.path == path))
+            .unwrap_or(0);
+        let text = self.render_dired_text(&entries);
+        let buffer = &mut self.editor.buffers[index];
+        if let MajorMode::Dired(state) = &mut buffer.major_mode {
+            state.entries = entries;
+        }
+        buffer.text = Rope::from_str(&text);
+        let selected_row = Self::dired_entry_row_for_index(selected_index);
+        buffer.cursor = buffer
+            .text
+            .line_to_char(selected_row.min(buffer.text.len_lines().saturating_sub(1)));
+        buffer.clear_selection();
+        buffer.clear_secondary_cursors();
+        buffer.text_revision = buffer.text_revision.saturating_add(1);
+        buffer.dirty = false;
+        if self.editor.current().id == buffer_id {
+            self.ensure_cursor_visible();
+            self.status = format!("Dired {}", cwd.display());
+        }
+        true
     }
 
     pub(super) fn render_dired_text(&self, entries: &[DiredEntry]) -> String {
@@ -690,13 +884,12 @@ impl App {
     }
 
     fn replace_current_with_dired(&mut self, cwd: PathBuf) -> Result<()> {
-        let entries = self.read_dired_entries(&cwd)?;
-        let text = self.render_dired_text(&entries);
+        let entries = Vec::new();
         let buffer = self.editor.current_mut();
         buffer.name = format!("*dired:{}*", cwd.display());
         buffer.path = Some(cwd.clone());
         buffer.major_mode = MajorMode::Dired(DiredState { cwd, entries });
-        buffer.text = Rope::from_str(&text);
+        buffer.text = Rope::new();
         buffer.cursor = 0;
         buffer.clear_selection();
         buffer.clear_secondary_cursors();
@@ -773,32 +966,13 @@ impl App {
             .map(|entry| entry.path.clone())
             .collect::<HashSet<_>>();
 
-        let mut entries = self.read_dired_entries(&cwd)?;
-        for entry in &mut entries {
-            entry.marked = marks.contains(&entry.path);
-        }
-        let selected_idx = selected
-            .as_ref()
-            .and_then(|path| entries.iter().position(|entry| &entry.path == path))
-            .unwrap_or(0);
-        let row = Self::dired_entry_row_for_index(selected_idx);
-
-        let text = self.render_dired_text(&entries);
-        let buffer = self.editor.current_mut();
-        if let MajorMode::Dired(state) = &mut buffer.major_mode {
-            state.entries = entries;
-            state.cwd = cwd.clone();
-        }
-        buffer.name = format!("*dired:{}*", cwd.display());
-        buffer.path = Some(cwd);
-        buffer.text = Rope::from_str(&text);
-        let row = row.min(buffer.text.len_lines().saturating_sub(1));
-        buffer.cursor = buffer.text.line_to_char(row);
-        buffer.clear_selection();
-        buffer.clear_secondary_cursors();
-        buffer.dirty = false;
-        buffer.text_revision = buffer.text_revision.saturating_add(1);
-        self.ensure_cursor_visible();
+        let buffer_id = self.editor.current().id;
+        self.request_dired_directory_load(
+            buffer_id,
+            cwd,
+            selected,
+            marks.into_iter().collect(),
+        );
         Ok(())
     }
 
@@ -1194,39 +1368,42 @@ impl App {
             return;
         };
 
-        let mut ok = 0usize;
-        let mut skipped = 0usize;
-        for source in self.clipboard.files.paths.clone() {
-            let Some(name) = source.file_name() else {
-                skipped += 1;
-                continue;
-            };
-            let mut destination = target_dir.join(name);
-            if mode == FileClipboardMode::Copy && destination == source {
-                destination = duplicate_destination(self.fs.as_ref(), &source, &target_dir);
-            }
-            if !validate_transfer(&source, &destination) {
-                skipped += 1;
-                continue;
-            }
-            let result = match mode {
-                FileClipboardMode::Copy => self.fs.copy_path_recursive(&source, &destination),
-                FileClipboardMode::Cut => self.fs.move_path(&source, &destination),
-            };
-            if result.is_ok() {
-                ok += 1;
-            } else {
-                skipped += 1;
-            }
-        }
-        self.clipboard.files.paths.clear();
+        let sources = std::mem::take(&mut self.clipboard.files.paths);
         self.clipboard.files.mode = None;
-        self.invalidate_project_search_cache();
-        let _ = self.refresh_current_dired_buffer();
-        self.status = match mode {
-            FileClipboardMode::Copy => format!("Copied {ok} entries ({skipped} skipped)"),
-            FileClipboardMode::Cut => format!("Moved {ok} entries ({skipped} skipped)"),
-        };
+        self.launch_dired_operation(target_dir.clone(), None, move || {
+            let filesystem = RealFileSystem;
+            let mut ok = 0usize;
+            let mut skipped = 0usize;
+            for source in sources {
+                let Some(name) = source.file_name() else {
+                    skipped += 1;
+                    continue;
+                };
+                let mut destination = target_dir.join(name);
+                if mode == FileClipboardMode::Copy && destination == source {
+                    destination = duplicate_destination(&filesystem, &source, &target_dir);
+                }
+                if !validate_transfer(&source, &destination) {
+                    skipped += 1;
+                    continue;
+                }
+                let result = match mode {
+                    FileClipboardMode::Copy => {
+                        filesystem.copy_path_recursive(&source, &destination)
+                    }
+                    FileClipboardMode::Cut => filesystem.move_path(&source, &destination),
+                };
+                if result.is_ok() {
+                    ok += 1;
+                } else {
+                    skipped += 1;
+                }
+            }
+            Ok(match mode {
+                FileClipboardMode::Copy => format!("Copied {ok} entries ({skipped} skipped)"),
+                FileClipboardMode::Cut => format!("Moved {ok} entries ({skipped} skipped)"),
+            })
+        });
     }
 
     pub(super) fn dired_delete_entries(&mut self) {
@@ -1256,19 +1433,24 @@ impl App {
             self.status = "Delete cancelled".to_string();
             return;
         }
-        let mut deleted = 0usize;
-        let mut failed = 0usize;
-        for path in paths {
-            if self.fs.remove_path_recursive(&path).is_ok() {
-                deleted += 1;
-            } else {
-                failed += 1;
-            }
-        }
         self.focus = Focus::Editor;
-        self.invalidate_project_search_cache();
-        let _ = self.refresh_current_dired_buffer();
-        self.status = format!("Deleted {deleted} entries ({failed} failed)");
+        let cwd = self
+            .current_dired_state()
+            .map(|state| state.cwd.clone())
+            .unwrap_or_else(|| self.root_dir.clone());
+        self.launch_dired_operation(cwd, None, move || {
+            let filesystem = RealFileSystem;
+            let mut deleted = 0usize;
+            let mut failed = 0usize;
+            for path in paths {
+                if filesystem.remove_path_recursive(&path).is_ok() {
+                    deleted += 1;
+                } else {
+                    failed += 1;
+                }
+            }
+            Ok(format!("Deleted {deleted} entries ({failed} failed)"))
+        });
     }
 
     pub(super) fn dired_prompt_rename(&mut self) {
@@ -1325,18 +1507,15 @@ impl App {
             return;
         }
 
-        match self.fs.move_path(&source, &destination) {
-            Ok(()) => {
-                self.invalidate_project_search_cache();
-                let _ = self.refresh_current_dired_buffer_with_selection(Some(&destination));
-                self.focus = Focus::Editor;
-                self.status = format!("Renamed to {}", destination.display());
-            }
-            Err(err) => {
-                self.pending_dired = Some(PendingDiredAction::Rename { source });
-                self.status = format!("Rename failed: {err}");
-            }
-        }
+        self.focus = Focus::Editor;
+        let cwd = cwd.clone();
+        let selected = destination.clone();
+        self.launch_dired_operation(cwd, Some(selected), move || {
+            RealFileSystem
+                .move_path(&source, &destination)
+                .map(|()| format!("Renamed to {}", destination.display()))
+                .map_err(|error| format!("Rename failed: {error}"))
+        });
     }
 
     pub(super) fn dired_prompt_add(&mut self) {
@@ -1460,25 +1639,21 @@ impl App {
             return;
         }
 
-        let archive_result = match pending.format {
-            DiredArchiveFormat::Zip => {
-                create_zip_archive(&pending.output_path, &cwd, &archive_paths)
-            }
-            DiredArchiveFormat::TarGz => {
-                create_tar_gz_archive(&pending.output_path, &cwd, &archive_paths)
-            }
-        };
         self.focus = Focus::Editor;
-        match archive_result {
-            Ok(()) => {
-                self.invalidate_project_search_cache();
-                let _ = self.refresh_current_dired_buffer();
-                self.status = format!("Created {}", pending.output_path.display());
-            }
-            Err(err) => {
-                self.status = format!("Archive failed: {err}");
-            }
-        }
+        let output_path = pending.output_path;
+        let destination = output_path.clone();
+        let format = pending.format;
+        self.launch_dired_operation(cwd.clone(), None, move || {
+            let result = match format {
+                DiredArchiveFormat::Zip => create_zip_archive(&output_path, &cwd, &archive_paths),
+                DiredArchiveFormat::TarGz => {
+                    create_tar_gz_archive(&output_path, &cwd, &archive_paths)
+                }
+            };
+            result
+                .map(|()| format!("Created {}", destination.display()))
+                .map_err(|error| format!("Archive failed: {error}"))
+        });
     }
 
     pub(super) fn dired_prompt_extract_confirmation(
@@ -1524,25 +1699,23 @@ impl App {
             return;
         }
 
-        let result = match pending.format {
-            DiredExtractFormat::Zip => {
-                extract_zip_archive(&pending.archive_path, &pending.output_dir)
-            }
-            DiredExtractFormat::TarGz => {
-                extract_tar_gz_archive(&pending.archive_path, &pending.output_dir)
-            }
-        };
         self.focus = Focus::Editor;
-        match result {
-            Ok(()) => {
-                self.invalidate_project_search_cache();
-                let _ = self.refresh_current_dired_buffer();
-                self.status = format!("Extracted to {}", pending.output_dir.display());
-            }
-            Err(err) => {
-                self.status = format!("Extract failed: {err}");
-            }
-        }
+        let archive_path = pending.archive_path;
+        let output_dir = pending.output_dir;
+        let cwd = self
+            .current_dired_state()
+            .map(|state| state.cwd.clone())
+            .unwrap_or_else(|| self.root_dir.clone());
+        let format = pending.format;
+        self.launch_dired_operation(cwd, None, move || {
+            let result = match format {
+                DiredExtractFormat::Zip => extract_zip_archive(&archive_path, &output_dir),
+                DiredExtractFormat::TarGz => extract_tar_gz_archive(&archive_path, &output_dir),
+            };
+            result
+                .map(|()| format!("Extracted to {}", output_dir.display()))
+                .map_err(|error| format!("Extract failed: {error}"))
+        });
     }
 }
 

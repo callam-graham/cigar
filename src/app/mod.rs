@@ -209,8 +209,25 @@ pub(crate) enum AppEvent {
     #[cfg_attr(test, allow(dead_code))]
     ProjectFilesReady {
         generation: u64,
+        requested_root: PathBuf,
         root: PathBuf,
         files: Vec<PathBuf>,
+    },
+    #[cfg_attr(test, allow(dead_code))]
+    DiredDirectoryReady {
+        generation: u64,
+        buffer_id: usize,
+        cwd: PathBuf,
+        selected: Option<PathBuf>,
+        marked_paths: Vec<PathBuf>,
+        result: std::result::Result<Vec<crate::editor::DiredEntry>, String>,
+    },
+    #[cfg_attr(test, allow(dead_code))]
+    DiredOperationReady {
+        generation: u64,
+        cwd: PathBuf,
+        selected: Option<PathBuf>,
+        result: std::result::Result<String, String>,
     },
     #[cfg_attr(test, allow(dead_code))]
     GitGutterReady {
@@ -1036,6 +1053,9 @@ pub struct App {
     project_find_generation: u64,
     project_find_inflight: Option<PathBuf>,
     project_find_cache: Option<(PathBuf, Vec<PathBuf>)>,
+    repository_root_cache: HashMap<PathBuf, Option<PathBuf>>,
+    dired_load_generation: u64,
+    dired_operation_generation: u64,
     ripgrep_cache_query: Option<String>,
     ripgrep_cache_results: Vec<Candidate>,
     project_search_generation: u64,
@@ -1076,6 +1096,7 @@ pub struct App {
     external_launcher: Box<dyn ExternalLauncher>,
     system_clipboard: Box<dyn SystemClipboard>,
     frontend_clipboard: Option<std::cell::RefCell<frontend_clipboard::ClipboardState>>,
+    frontend_manages_file_previews: bool,
 }
 
 impl App {
@@ -1156,6 +1177,9 @@ impl App {
             project_find_generation: 0,
             project_find_inflight: None,
             project_find_cache: None,
+            repository_root_cache: HashMap::new(),
+            dired_load_generation: 0,
+            dired_operation_generation: 0,
             ripgrep_cache_query: None,
             ripgrep_cache_results: Vec::new(),
             project_search_generation: 0,
@@ -1196,6 +1220,7 @@ impl App {
             external_launcher: Box::new(ProcessExternalLauncher),
             system_clipboard: Box::new(ProcessSystemClipboard),
             frontend_clipboard: None,
+            frontend_manages_file_previews: false,
         };
         if let Some(path) = initial_path {
             app.open_path(path)?;
@@ -1452,9 +1477,31 @@ impl App {
             }
             AppEvent::ProjectFilesReady {
                 generation,
+                requested_root,
                 root,
                 files,
-            } => self.apply_project_files_result(generation, root, files),
+            } => self.apply_project_files_result(generation, requested_root, root, files),
+            AppEvent::DiredDirectoryReady {
+                generation,
+                buffer_id,
+                cwd,
+                selected,
+                marked_paths,
+                result,
+            } => self.apply_dired_directory_result(
+                generation,
+                buffer_id,
+                cwd,
+                selected,
+                marked_paths,
+                result,
+            ),
+            AppEvent::DiredOperationReady {
+                generation,
+                cwd,
+                selected,
+                result,
+            } => self.apply_dired_operation_result(generation, cwd, selected, result),
             AppEvent::GitGutterReady {
                 generation,
                 buffer_id,
@@ -5510,23 +5557,46 @@ impl App {
         if self.project_find_inflight.as_ref() == Some(&root) {
             return;
         }
+        let cached_root = self
+            .repository_root_cache
+            .get(&root)
+            .cloned()
+            .flatten()
+            .unwrap_or_else(|| root.clone());
+        if self
+            .project_find_cache
+            .as_ref()
+            .is_some_and(|(cached, _)| cached == &cached_root)
+            || (cached_root == self.root_dir && self.project_files_cache.is_some())
+        {
+            return;
+        }
         self.project_find_generation = self.project_find_generation.wrapping_add(1);
         let generation = self.project_find_generation;
-        self.project_find_inflight = Some(root.clone());
+        let requested_root = root.clone();
+        self.project_find_inflight = Some(requested_root.clone());
 
         #[cfg(test)]
         {
-            let files = walk_project_files(&root);
-            let _ = self.apply_project_files_result(generation, root, files);
+            let project_root = git_repository_root(&requested_root).unwrap_or(requested_root.clone());
+            let files = walk_project_files(&project_root);
+            let _ = self.apply_project_files_result(
+                generation,
+                requested_root,
+                project_root,
+                files,
+            );
         }
 
         #[cfg(not(test))]
         {
             let tx = self.app_event_tx.clone();
             std::thread::spawn(move || {
+                let root = git_repository_root(&requested_root).unwrap_or_else(|| requested_root.clone());
                 let files = walk_project_files(&root);
                 let _ = tx.send(AppEvent::ProjectFilesReady {
                     generation,
+                    requested_root,
                     root,
                     files,
                 });
@@ -5537,24 +5607,42 @@ impl App {
     fn apply_project_files_result(
         &mut self,
         generation: u64,
+        requested_root: PathBuf,
         root: PathBuf,
         files: Vec<PathBuf>,
     ) -> bool {
         if generation != self.project_find_generation
-            || self.project_find_inflight.as_ref() != Some(&root)
+            || self.project_find_inflight.as_ref() != Some(&requested_root)
         {
             return false;
         }
         self.project_find_inflight = None;
+        self.repository_root_cache.insert(
+            requested_root.clone(),
+            (root != requested_root).then(|| root.clone()),
+        );
         if root == self.root_dir {
             self.project_files_cache = Some(files.clone());
         }
         self.project_find_cache = Some((root.clone(), files));
+        if root != requested_root {
+            self.project_search_generation = self.project_search_generation.wrapping_add(1);
+            self.project_search_inflight = None;
+            self.project_search_pending = None;
+            self.ripgrep_cache_query = None;
+            self.ripgrep_cache_results.clear();
+        }
         if matches!(self.focus, Focus::Minibuffer(MinibufferMode::FindFile))
             && self.working_context().search_root == root
         {
             self.refresh_candidates(MinibufferMode::FindFile);
             self.apply_minibuffer_preview(MinibufferMode::FindFile);
+            true
+        } else if root != requested_root
+            && matches!(self.focus, Focus::Minibuffer(MinibufferMode::Ripgrep))
+        {
+            let query = self.minibuffer.input.trim().to_string();
+            self.request_project_search(query);
             true
         } else {
             false
@@ -5599,6 +5687,8 @@ impl App {
         if self.ripgrep_cache_query.as_deref() == Some(pattern.as_str()) {
             return self.ripgrep_cache_results.clone();
         }
+        let root = self.working_context().search_root;
+        self.request_project_file_walk(root);
         self.request_project_search(pattern);
         self.ripgrep_cache_results.clone()
     }
@@ -5871,9 +5961,18 @@ impl App {
         if let Some(path) = self.editor.current().path.as_deref()
             && let Some(directory) = path.parent()
         {
+            #[cfg(test)]
+            let search_root = git_repository_root(directory)
+                .unwrap_or_else(|| directory.to_path_buf());
+            #[cfg(not(test))]
+            let search_root = self
+                .repository_root_cache
+                .get(directory)
+                .cloned()
+                .flatten()
+                .unwrap_or_else(|| directory.to_path_buf());
             return WorkingContext {
-                search_root: git_repository_root(directory)
-                    .unwrap_or_else(|| directory.to_path_buf()),
+                search_root,
             };
         }
         WorkingContext {

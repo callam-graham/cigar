@@ -153,6 +153,44 @@ fn dired_reuses_single_dired_buffer() {
 }
 
 #[test]
+fn stale_dired_directory_results_cannot_replace_a_newer_location() {
+    let tmp = unique_tmp_dir();
+    let dir_a = tmp.join("a");
+    let dir_b = tmp.join("b");
+    fs::create_dir_all(&dir_a).expect("mkdir a");
+    fs::create_dir_all(&dir_b).expect("mkdir b");
+    fs::write(dir_b.join("current.txt"), "current\n").expect("write current");
+
+    let mut app = App::new_with_initial_path(Some(dir_a.clone())).expect("app");
+    let buffer_id = app.editor.current().id;
+    let stale_generation = app.dired_load_generation;
+    app.open_dired(dir_b.clone(), true).expect("open b");
+
+    let stale = DiredEntry {
+        path: dir_a.join("stale.txt"),
+        name: "stale.txt".into(),
+        is_dir: false,
+        marked: false,
+        extension: Some("txt".into()),
+        size_bytes: 0,
+        modified_unix_secs: None,
+    };
+    assert!(!app.apply_dired_directory_result(
+        stale_generation,
+        buffer_id,
+        dir_a.clone(),
+        None,
+        Vec::new(),
+        Ok(vec![stale]),
+    ));
+    assert_eq!(app.current_dired_state().unwrap().cwd, dir_b);
+    assert!(app.editor.current().text.to_string().contains("current.txt"));
+    assert!(!app.editor.current().text.to_string().contains("stale.txt"));
+
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
 fn dired_dotfiles_toggle_controls_visibility() {
     let tmp = unique_tmp_dir();
     let dir = tmp.join("dir");

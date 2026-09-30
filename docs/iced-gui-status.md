@@ -38,6 +38,11 @@ not establish that the GUI launches or behaves correctly on Windows.
   overlay visibility, and current major-mode row/location metadata. Pointer
   placement remains revision-checked; dispatch events distinguish text changes,
   buffer switches, status changes, and redraw-only movement.
+- Project file walks now discover the Git root on the worker, avoiding a
+  synchronous Git process launch during picker queries. Dired enumeration and
+  recursive copy/move/delete/archive/extract operations run as background work;
+  stale directory and operation results are rejected by generation. The GUI owns
+  bounded asynchronous previews for the selected file-picker candidate.
 - Initial-path opening, a custom widget over the authoritative Rope, keyboard editing,
   status, and a basic minibuffer candidate list.
 - Close requests use the shared quit/unsaved/live-terminal confirmation flow.

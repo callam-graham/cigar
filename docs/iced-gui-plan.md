@@ -88,8 +88,11 @@ and subscription APIs before committing to adapters.
   Platform execution and pointer-interaction acceptance remain outstanding.
 - [x] Move cold `consult-find` project discovery to a generation-checked worker
   event. Stale roots are discarded and matching candidates refresh the minibuffer.
-- [ ] Audit and move remaining synchronous filesystem or Git work reachable from
-  the GUI behind background events.
+- [x] Audit project-scale filesystem and Git work reachable from the GUI and move
+  it behind background events. Repository-root discovery and file walks, Dired
+  directory enumeration, and recursive Dired transfer/delete/archive/extract
+  operations now use worker results with generation checks. Explicit single-file
+  open/save and metadata probes remain direct operations.
 
 Acceptance: core builds with no default features; the TUI uses the extracted
 service path; integration tests show equivalent edits and side effects through

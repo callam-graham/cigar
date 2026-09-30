@@ -57,7 +57,11 @@ impl MinibufferController {
                             CandidateAction::File(path) => Some(path),
                             _ => None,
                         });
-                if let Some(path) = path {
+                if app.frontend_manages_file_previews {
+                    if path.is_none() {
+                        app.drop_find_preview_buffer();
+                    }
+                } else if let Some(path) = path {
                     let _ = app.preview_find_path(path);
                     app.center_cursor_in_view();
                 } else {

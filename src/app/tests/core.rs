@@ -2389,6 +2389,11 @@ fn consult_find_uses_the_current_files_git_repository_root() {
 
     let mut app = App::new_with_initial_path(Some(current)).expect("app");
     app.root_dir = tmp.clone();
+    app.request_project_file_walk(nested.clone());
+    assert_eq!(
+        app.repository_root_cache.get(&nested),
+        Some(&Some(repo.clone()))
+    );
     let paths = app.project_file_paths();
 
     assert!(paths.contains(&sibling));
@@ -2947,7 +2952,12 @@ fn cold_find_file_walk_populates_candidates_asynchronously_without_stale_roots()
     );
 
     let stale_generation = app.project_find_generation.wrapping_sub(1);
-    assert!(!app.apply_project_files_result(stale_generation, root.clone(), Vec::new()));
+    assert!(!app.apply_project_files_result(
+        stale_generation,
+        root.clone(),
+        root.clone(),
+        Vec::new(),
+    ));
     fs::remove_dir_all(root).expect("remove temp dir");
 }
 

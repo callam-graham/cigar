@@ -121,6 +121,7 @@ impl Desktop {
             core
         });
         core.use_frontend_clipboard();
+        core.use_frontend_file_previews();
         request_syntax(&mut core);
         let pane_views = build_pane_views(&core, Vec::new());
         let (preview_tx, preview_rx) = mpsc::channel();
@@ -323,7 +324,14 @@ impl Desktop {
     }
 
     fn schedule_preview(&mut self) {
-        let target = mode_preview_path(self.core.editor.current());
+        let target = if matches!(
+            self.core.focus,
+            cigar_core::app::Focus::Minibuffer(cigar_core::app::MinibufferMode::FindFile)
+        ) {
+            selected_find_file_path(&self.core)
+        } else {
+            mode_preview_path(self.core.editor.current())
+        };
         if target == self.preview_target {
             return;
         }
@@ -561,6 +569,22 @@ impl Desktop {
                 ))
                 .size(12),
             );
+            if matches!(
+                self.core.focus,
+                cigar_core::app::Focus::Minibuffer(cigar_core::app::MinibufferMode::FindFile)
+            ) && let Some((path, preview)) = self
+                .preview_text
+                .as_ref()
+                .filter(|(path, _)| selected_find_file_path(&self.core).as_ref() == Some(path))
+            {
+                content = content.push(
+                    container(column![
+                        text(path.display().to_string()).size(12),
+                        text(preview.clone()).size(12)
+                    ])
+                    .padding(6),
+                );
+            }
             for (index, candidate) in self
                 .core
                 .minibuffer
@@ -830,6 +854,16 @@ fn mode_preview_path(buffer: &cigar_core::Buffer) -> Option<PathBuf> {
     }
 }
 
+fn selected_find_file_path(core: &App) -> Option<PathBuf> {
+    core.minibuffer
+        .candidates
+        .get(core.minibuffer.selected)
+        .and_then(|candidate| match &candidate.action {
+            cigar_core::app::CandidateAction::File(path) => Some(path.clone()),
+            _ => None,
+        })
+}
+
 fn load_mode_preview(path: &std::path::Path) -> String {
     use std::io::Read;
     if std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
@@ -1080,6 +1114,8 @@ mod tests {
 
     fn desktop(core: App) -> Desktop {
         let (preview_tx, preview_rx) = mpsc::channel();
+        let mut core = core;
+        core.use_frontend_file_previews();
         let pane_views = build_pane_views(&core, Vec::new());
         let wake_receiver = WakeReceiver(core.frontend_wake_receiver());
         let mut desktop = Desktop {
@@ -1305,6 +1341,30 @@ mod tests {
                 cigar_core::keys::Key::Enter,
             ]
         );
+    }
+
+    #[test]
+    fn file_picker_preview_target_tracks_the_selected_candidate_path() {
+        let mut core = App::new().expect("app");
+        core.focus = cigar_core::app::Focus::Minibuffer(
+            cigar_core::app::MinibufferMode::FindFile,
+        );
+        core.minibuffer.candidates = vec![
+            cigar_core::app::Candidate {
+                label: "first.rs".into(),
+                annotation: String::new(),
+                action: cigar_core::app::CandidateAction::File("/tmp/first.rs".into()),
+            },
+            cigar_core::app::Candidate {
+                label: "second.rs".into(),
+                annotation: String::new(),
+                action: cigar_core::app::CandidateAction::File("/tmp/second.rs".into()),
+            },
+        ];
+
+        assert_eq!(selected_find_file_path(&core), Some("/tmp/first.rs".into()));
+        core.minibuffer.selected = 1;
+        assert_eq!(selected_find_file_path(&core), Some("/tmp/second.rs".into()));
     }
 
     #[test]

@@ -21,6 +21,12 @@ struct PasteTarget {
 }
 
 impl App {
+    /// Let a frontend provide bounded, asynchronous picker previews instead of
+    /// opening a preview buffer from the app thread for each candidate change.
+    pub fn use_frontend_file_previews(&mut self) {
+        self.frontend_manages_file_previews = true;
+    }
+
     /// Delegate OS clipboard access to the owning frontend. The internal text
     /// clipboard and its multi-cursor segments remain owned by the core.
     /// Calling this more than once does not reset outstanding request IDs.
