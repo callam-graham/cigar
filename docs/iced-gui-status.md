@@ -198,6 +198,10 @@ not establish that the GUI launches or behaves correctly on Windows.
   ordinary updates. Resizing changes each pane's measured bounds, which triggers
   the existing revision-checked editor viewport or terminal cell-grid reports;
   platform pointer acceptance remains pending.
+- Clicking in the editor outside an active completion card now dismisses the card
+  and cancels its pending request; revision-stale pointer hits do not dismiss it.
+- Shared project search, macro playback, buffer switching, and Git status refresh
+  are covered together with two panes to guard against pane-state drift.
 - The common/contextual toolbar now scrolls horizontally when its controls exceed
   window width. Active editor and terminal panes have a visible focus outline;
   full screen-reader semantics for custom widgets remain open.
@@ -224,6 +228,19 @@ success acknowledgement and returns `None` for unavailable/non-text reads;
 actual OS clipboard round trips still require platform verification. A macro
 that issues more commands before an asynchronous system paste arrives cancels
 that paste; internal clipboard paste remains synchronous.
+
+## Shared feature matrix
+
+| Surface | Implemented behavior | Remaining acceptance / gaps |
+| --- | --- | --- |
+| Text editor | Shared editing, selection, multi-cursor, undo/redo, async open, save, syntax, LSP annotations, IME, clipboard | Interactive save/open, inlay reflow, bidi affinity/navigation, platform checks |
+| Dired | Shared navigation and operations, async directory enumeration and recursive file jobs, row/context previews | Platform acceptance, operation progress/cancel affordances |
+| Agenda | Shared task actions, row metadata, link previews and contextual controls | Full tailored layout and platform acceptance |
+| Git status | Background status/history/branch operations, staged-state styling and actions | Exercise all workflows in GUI; synchronous single-path metadata probes |
+| Git diff/blame | Shared targets, background previews, navigation and contextual controls | Tailored layouts and interactive acceptance |
+| Terminal | Styled shared terminal cells, scrollback, mouse protocol forwarding, separate PTY grid reporting | Real terminal-app mouse/resize validation on Linux and Windows |
+| Keybindings | Shared manual rows, section navigation and context actions | Screen-reader semantics and interactive acceptance |
+| Shared shell | Open/buffer/command pickers, leader help, confirmations, split focus and draggable dividers | Full workflow acceptance and platform-specific focus behavior |
 
 ## Input method composition
 

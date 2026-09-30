@@ -3643,6 +3643,75 @@ fn macro_record_and_playback_replays_edits() {
 }
 
 #[test]
+fn shared_search_macros_and_git_status_keep_multiple_panes_coherent() {
+    let tmp = unique_tmp_dir();
+    Command::new("git")
+        .args(["init", "--quiet", tmp.to_str().expect("repo path")])
+        .status()
+        .expect("git init");
+    let first = tmp.join("first.rs");
+    let second = tmp.join("second.rs");
+    fs::write(&first, "needle in first\n").expect("write first");
+    fs::write(&second, "second\n").expect("write second");
+
+    let mut app = App::new().expect("app");
+    app.root_dir = tmp.clone();
+    app.open_path(&first).expect("open first");
+    let first_id = app.editor.current().id;
+    app.open_path(&second).expect("open second");
+    let second_id = app.editor.current().id;
+    for key in [
+        key(Key::Char('c'), KeyModifiers::CONTROL | KeyModifiers::ALT),
+        key(Key::Char('v'), KeyModifiers::NONE),
+    ] {
+        app.handle_key(key);
+    }
+    assert_eq!(app.frontend_panes().len(), 2);
+    assert!(app.frontend_panes().iter().any(|pane| pane.buffer_id == first_id));
+    assert!(app.frontend_panes().iter().any(|pane| pane.buffer_id == second_id));
+
+    app.focus = Focus::Minibuffer(MinibufferMode::Ripgrep);
+    app.minibuffer.input = "needle".into();
+    app.refresh_candidates(MinibufferMode::Ripgrep);
+    assert!(
+        app.minibuffer
+            .candidates
+            .iter()
+            .any(|candidate| candidate.label.contains("first.rs"))
+    );
+    app.focus = Focus::Editor;
+    app.handle_key(key(
+        Key::Char('v'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ));
+    app.handle_key(key(Key::Char('x'), KeyModifiers::NONE));
+    app.handle_key(key(
+        Key::Char('v'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ));
+    app.handle_key(key(
+        Key::Char('g'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ));
+    assert!(app.editor.buffers.iter().any(|buffer| {
+        buffer.path.as_deref() == Some(second.as_path()) && buffer.text.to_string().contains('x')
+    }));
+
+    app.start_git_status_refresh(tmp.clone(), true);
+    app.service_step();
+    let panes = app.frontend_panes();
+    assert_eq!(panes.len(), 2);
+    assert!(panes.iter().all(|pane| app.editor.find_buffer_index_by_id(pane.buffer_id).is_some()));
+    assert!(panes.iter().any(|pane| {
+        app.editor
+            .find_buffer_index_by_id(pane.buffer_id)
+            .is_some_and(|index| app.editor.buffers[index].is_git_status_mode())
+    }));
+
+    fs::remove_dir_all(tmp).expect("remove temporary repository");
+}
+
+#[test]
 fn macro_replay_applies_with_secondary_cursors() {
     let mut app = App::new().expect("app");
     app.editor.current_mut().text = Rope::from_str("xy\nxy\n");
@@ -4438,6 +4507,40 @@ fn frontend_cursor_movement_does_not_report_a_text_change() {
             .any(|event| matches!(event, FrontendEvent::BufferChanged { .. }))
     );
     assert!(events.contains(&FrontendEvent::RequestRedraw));
+}
+
+#[test]
+fn frontend_pointer_placement_dismisses_completion_overlays() {
+    use crate::frontend::{FrontendCommand, FrontendController};
+
+    let mut app = App::new().expect("app");
+    let buffer_id = app.editor.current().id;
+    let revision = app.editor.current().text_revision;
+    app.completion_popup = Some(CompletionPopupState {
+        items: Vec::new(),
+        selected: 0,
+    });
+    app.pending_completion = Some(PendingCompletion {
+        request_id: 42,
+        buffer_id,
+        text_revision: revision,
+        line: 0,
+        col: 0,
+        explicit: false,
+    });
+
+    FrontendController::dispatch(
+        &mut app,
+        FrontendCommand::PlaceCursor {
+            buffer_id,
+            revision,
+            position: 0,
+            selecting: false,
+        },
+    );
+
+    assert!(app.completion_popup.is_none());
+    assert!(app.pending_completion.is_none());
 }
 
 #[test]

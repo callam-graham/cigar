@@ -163,7 +163,8 @@ checks cover IME, clipboard, focus, and close handling.
   reporting. Interactive divider resizing and platform verification remain open.
 - [ ] Complete LSP completion, diagnostics, hover, and inlay hints. Diagnostic
   underlines and caret-adjacent completion/hover plus source-positioned inlay
-  hints and click-to-accept completion are implemented; hover focus and inlay
+  hints and click-to-accept completion are implemented. Pointer placement outside
+  completion dismisses the popup and cancels stale requests; hover focus and inlay
   reflow remain open.
 - [x] Present dired, agenda, keybindings, Git status/diff/blame, and terminal modes
   from shared mode metadata. Mode styling, active-row pointer selection, per-pane
@@ -179,8 +180,8 @@ checks cover IME, clipboard, focus, and close handling.
 - [x] Render bounded styled terminal cells, cursor and scrollback selection, and
   report measured cell geometry to resize the PTY. Scrollback wheel and pointer
   selection use the shared core mode; platform validation remains open.
-- [ ] Exercise project search, macros, buffer switching, and background Git
-  operations while multiple panes are visible.
+- [x] Exercise project search, macros, buffer switching, and background Git
+  status updates while multiple panes are visible in an integration regression test.
 - [ ] Provide keyboard focus indication and accessibility semantics for the
   custom surface; a visible active-pane focus outline is implemented, while
   screen-reader semantics and platform verification remain open.

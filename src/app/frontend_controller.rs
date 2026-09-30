@@ -126,6 +126,7 @@ impl FrontendController for App {
                     && buffer.id == buffer_id
                     && buffer.text_revision == revision
                 {
+                    self.close_completion_popup();
                     self.editor.current_mut().place_cursor(position, selecting);
                     self.ensure_cursor_visible();
                 }
@@ -145,6 +146,7 @@ impl FrontendController for App {
                         && buffer.id == buffer_id
                         && buffer.text_revision == revision
                     {
+                        self.close_completion_popup();
                         self.editor.current_mut().place_cursor(position, selecting);
                         self.ensure_cursor_visible();
                     }
