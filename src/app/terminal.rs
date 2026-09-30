@@ -5,14 +5,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 #[cfg(target_os = "linux")]
 use std::process::Stdio;
-use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
-use crate::app::AppEvent;
+use crate::app::{AppEvent, AppEventSender};
 use crate::keys::{Key, KeyEventKind, KeyModifiers, KeyPress};
 use crate::style::{Color, Style};
 #[cfg(test)]
@@ -177,7 +176,7 @@ pub struct TerminalSession {
     screen: TerminalScreen,
     reader_state: Arc<(Mutex<TerminalReaderState>, Condvar)>,
     reader_thread: Option<std::thread::JoinHandle<()>>,
-    wake_tx: Sender<AppEvent>,
+    wake_tx: AppEventSender,
     last_view: TerminalView,
     exited: bool,
     reaped: bool,
@@ -1094,7 +1093,7 @@ impl TerminalSession {
         cwd: &Path,
         rows: u16,
         cols: u16,
-        wake_tx: Sender<AppEvent>,
+        wake_tx: AppEventSender,
     ) -> Result<Self> {
         let rows = if rows == 0 {
             DEFAULT_TERMINAL_ROWS
@@ -2134,9 +2133,17 @@ mod tests {
             args: vec!["-lc".to_string(), "exit 0".to_string()],
         };
 
-        let (wake_tx, _wake_rx) = std::sync::mpsc::channel();
+        let (event_tx, _event_rx) = std::sync::mpsc::channel();
+        let (wake_tx, _wake_rx) = std::sync::mpsc::sync_channel(1);
         let mut session =
-            TerminalSession::spawn(command, &tmp, 4, 12, wake_tx).expect("spawn terminal");
+            TerminalSession::spawn(
+                command,
+                &tmp,
+                4,
+                12,
+                AppEventSender::with_wake(event_tx, wake_tx),
+            )
+            .expect("spawn terminal");
         for _ in 0..20 {
             session.poll(usize::MAX);
             if session.reaped {
@@ -2330,13 +2337,14 @@ mod tests {
         let payload_path = benchmark_temp_path(benchmark_label(workload));
         fs::write(&payload_path, &payload).expect("write benchmark payload");
 
-        let (wake_tx, _wake_rx) = std::sync::mpsc::channel();
+        let (event_tx, _event_rx) = std::sync::mpsc::channel();
+        let (wake_tx, _wake_rx) = std::sync::mpsc::sync_channel(1);
         let mut session = TerminalSession::spawn(
             benchmark_cat_command(&payload_path),
             payload_path.parent().expect("payload parent"),
             viewport_rows as u16,
             cols as u16,
-            wake_tx,
+            AppEventSender::with_wake(event_tx, wake_tx),
         )
         .expect("spawn benchmark terminal");
 

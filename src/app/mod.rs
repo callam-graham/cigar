@@ -3,7 +3,8 @@ use std::fs;
 use std::io::{self, Stdout};
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SendError, Sender, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::editor::{Buffer, EditorState, GitTarget, MajorMode};
@@ -56,7 +57,6 @@ use self::agenda::{
 use self::commands::run as run_command;
 use self::dired::{DiredCrumb, FileSystem, PendingInput, RealFileSystem};
 pub use self::git_gutter::{GutterMark, GutterMarks};
-pub use self::terminal::{TerminalMouseEvent, TerminalMouseTracking, VisibleCell};
 use self::git_status::{
     checkout_branch_repo as git_checkout_branch_repo,
     checkout_previous_branch_repo as git_checkout_previous_branch_repo,
@@ -85,6 +85,7 @@ pub use self::panes::SplitOrientation;
 use self::terminal::{
     TerminalCommand, TerminalSession, TerminalView, terminal_exited_state, terminal_launch_info,
 };
+pub use self::terminal::{TerminalMouseEvent, TerminalMouseTracking, VisibleCell};
 
 const POLL_MS: u64 = 16;
 /// Upper bound on events applied between draws, so a flood of input cannot
@@ -206,6 +207,12 @@ pub(crate) enum AppEvent {
         outcome: ProjectSearchOutcome,
     },
     #[cfg_attr(test, allow(dead_code))]
+    ProjectFilesReady {
+        generation: u64,
+        root: PathBuf,
+        files: Vec<PathBuf>,
+    },
+    #[cfg_attr(test, allow(dead_code))]
     GitGutterReady {
         generation: u64,
         buffer_id: usize,
@@ -213,6 +220,25 @@ pub(crate) enum AppEvent {
         repo_root: Option<PathBuf>,
         marks: Option<git_gutter::GutterMarks>,
     },
+}
+
+/// Event sender that also wakes frontends which can subscribe to notifications.
+#[derive(Clone)]
+pub(crate) struct AppEventSender {
+    events: Sender<AppEvent>,
+    wake: SyncSender<()>,
+}
+
+impl AppEventSender {
+    pub(crate) fn with_wake(events: Sender<AppEvent>, wake: SyncSender<()>) -> Self {
+        Self { events, wake }
+    }
+
+    pub(crate) fn send(&self, event: AppEvent) -> Result<(), SendError<AppEvent>> {
+        self.events.send(event)?;
+        let _ = self.wake.try_send(());
+        Ok(())
+    }
 }
 
 /// Result of one background project-search pass: the walked file list (so the
@@ -1007,6 +1033,9 @@ pub struct App {
     kill_closed_count: usize,
     buffer_close_tagged: HashSet<usize>,
     project_files_cache: Option<Vec<PathBuf>>,
+    project_find_generation: u64,
+    project_find_inflight: Option<PathBuf>,
+    project_find_cache: Option<(PathBuf, Vec<PathBuf>)>,
     ripgrep_cache_query: Option<String>,
     ripgrep_cache_results: Vec<Candidate>,
     project_search_generation: u64,
@@ -1039,8 +1068,9 @@ pub struct App {
     git_gutter_entries: HashMap<usize, GitGutterEntry>,
     git_gutter_inflight: HashMap<usize, u64>,
     git_gutter_last_request: Option<Instant>,
-    app_event_tx: Sender<AppEvent>,
+    app_event_tx: AppEventSender,
     app_event_rx: Receiver<AppEvent>,
+    frontend_wake_rx: Arc<Mutex<Receiver<()>>>,
     pending_resize: Option<(u16, u16)>,
     fs: Box<dyn FileSystem>,
     external_launcher: Box<dyn ExternalLauncher>,
@@ -1059,7 +1089,9 @@ impl App {
         let theme = default_theme();
         let editor = EditorState::new();
         let initial_buffer_id = editor.current().id;
-        let (app_event_tx, app_event_rx) = mpsc::channel();
+        let (event_tx, app_event_rx) = mpsc::channel();
+        let (wake_tx, wake_rx) = mpsc::sync_channel(1);
+        let app_event_tx = AppEventSender::with_wake(event_tx, wake_tx);
         let mut app = Self {
             editor,
             focus: Focus::Editor,
@@ -1121,6 +1153,9 @@ impl App {
             kill_closed_count: 0,
             buffer_close_tagged: HashSet::new(),
             project_files_cache: None,
+            project_find_generation: 0,
+            project_find_inflight: None,
+            project_find_cache: None,
             ripgrep_cache_query: None,
             ripgrep_cache_results: Vec::new(),
             project_search_generation: 0,
@@ -1155,6 +1190,7 @@ impl App {
             git_gutter_last_request: None,
             app_event_tx,
             app_event_rx,
+            frontend_wake_rx: Arc::new(Mutex::new(wake_rx)),
             pending_resize: None,
             fs: Box::new(RealFileSystem),
             external_launcher: Box::new(ProcessExternalLauncher),
@@ -1208,6 +1244,12 @@ impl App {
     /// Call again by `poll_after`, or earlier when frontend input arrives.
     pub fn service_step(&mut self) -> crate::frontend::ServiceUpdate {
         self.service_step_with_event(None)
+    }
+
+    /// A stable receiver for GUI subscriptions. Worker event delivery signals
+    /// this channel after queueing the corresponding application event.
+    pub fn frontend_wake_receiver(&self) -> Arc<Mutex<Receiver<()>>> {
+        Arc::clone(&self.frontend_wake_rx)
     }
 
     fn service_step_with_event(
@@ -1408,6 +1450,11 @@ impl App {
                 self.apply_project_search_result(generation, query, root, outcome);
                 true
             }
+            AppEvent::ProjectFilesReady {
+                generation,
+                root,
+                files,
+            } => self.apply_project_files_result(generation, root, files),
             AppEvent::GitGutterReady {
                 generation,
                 buffer_id,
@@ -5425,9 +5472,29 @@ impl App {
 
     fn find_file_candidates(&mut self) -> Vec<Candidate> {
         let search_root = self.working_context().search_root;
-        self.project_file_paths()
+        let paths = if search_root == self.root_dir {
+            self.project_files_cache.as_ref()
+        } else {
+            None
+        }
+        .or_else(|| {
+            self.project_find_cache
+                .as_ref()
+                .filter(|(root, _)| root == &search_root)
+                .map(|(_, files)| files)
+        });
+        let Some(paths) = paths else {
+            self.request_project_file_walk(search_root);
+            return Vec::new();
+        };
+        let query = self.minibuffer.input.to_lowercase();
+        paths
             .iter()
             .take(MAX_CANDIDATES)
+            .filter(|path| {
+                let relative = path.strip_prefix(&search_root).unwrap_or(path);
+                query.is_empty() || relative.to_string_lossy().to_lowercase().contains(&query)
+            })
             .map(|path| {
                 let rel = path.strip_prefix(&search_root).unwrap_or(path);
                 Candidate {
@@ -5437,6 +5504,61 @@ impl App {
                 }
             })
             .collect()
+    }
+
+    fn request_project_file_walk(&mut self, root: PathBuf) {
+        if self.project_find_inflight.as_ref() == Some(&root) {
+            return;
+        }
+        self.project_find_generation = self.project_find_generation.wrapping_add(1);
+        let generation = self.project_find_generation;
+        self.project_find_inflight = Some(root.clone());
+
+        #[cfg(test)]
+        {
+            let files = walk_project_files(&root);
+            let _ = self.apply_project_files_result(generation, root, files);
+        }
+
+        #[cfg(not(test))]
+        {
+            let tx = self.app_event_tx.clone();
+            std::thread::spawn(move || {
+                let files = walk_project_files(&root);
+                let _ = tx.send(AppEvent::ProjectFilesReady {
+                    generation,
+                    root,
+                    files,
+                });
+            });
+        }
+    }
+
+    fn apply_project_files_result(
+        &mut self,
+        generation: u64,
+        root: PathBuf,
+        files: Vec<PathBuf>,
+    ) -> bool {
+        if generation != self.project_find_generation
+            || self.project_find_inflight.as_ref() != Some(&root)
+        {
+            return false;
+        }
+        self.project_find_inflight = None;
+        if root == self.root_dir {
+            self.project_files_cache = Some(files.clone());
+        }
+        self.project_find_cache = Some((root.clone(), files));
+        if matches!(self.focus, Focus::Minibuffer(MinibufferMode::FindFile))
+            && self.working_context().search_root == root
+        {
+            self.refresh_candidates(MinibufferMode::FindFile);
+            self.apply_minibuffer_preview(MinibufferMode::FindFile);
+            true
+        } else {
+            false
+        }
     }
 
     fn goto_line_candidates(&self) -> Vec<Candidate> {
@@ -5560,6 +5682,7 @@ impl App {
         applied
     }
 
+    #[cfg(test)]
     fn project_file_paths(&mut self) -> Vec<PathBuf> {
         let search_root = self.working_context().search_root;
         if search_root == self.root_dir
@@ -5623,6 +5746,9 @@ impl App {
 
     fn invalidate_project_search_cache(&mut self) {
         self.project_files_cache = None;
+        self.project_find_cache = None;
+        self.project_find_generation = self.project_find_generation.wrapping_add(1);
+        self.project_find_inflight = None;
         self.invalidate_ripgrep_cache();
     }
 
@@ -7546,7 +7672,7 @@ fn map_terminal_event(event: Event) -> Option<AppEvent> {
 }
 
 #[cfg(feature = "terminal-frontend")]
-fn spawn_input_reader(tx: Sender<AppEvent>) {
+fn spawn_input_reader(tx: AppEventSender) {
     std::thread::spawn(move || {
         loop {
             match event::read() {

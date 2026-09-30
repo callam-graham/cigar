@@ -24,11 +24,20 @@ not establish that the GUI launches or behaves correctly on Windows.
 ## Implemented
 
 - Core service step drains at most 64 events and advances PTY, LSP, completion,
-  syntax, and git gutter work. Both frontends call it. A polling interval is
-  returned; direct asynchronous worker wake integration remains pending.
+  syntax, and git gutter work. Both frontends call it. It returns a polling
+  deadline; worker event delivery also emits a bounded/coalesced wake signal that
+  Iced listens to, so completed background work is serviced immediately without
+  busy polling or blocking the UI thread.
 - Neutral key dispatch reuses existing bindings and mode-aware handlers.
   Direct text/undo/redo commands schedule shared edit side effects. Buffer and
   status events now describe actual revision, buffer, and status changes.
+  Committed text also follows the ordinary input path's completion trigger and
+  dismissal behavior, including for multi-character IME commits.
+- The frontend boundary exposes logical cursor movement/selection and a
+  `FrontendSnapshot` containing pane identity, focus/minibuffer candidates,
+  overlay visibility, and current major-mode row/location metadata. Pointer
+  placement remains revision-checked; dispatch events distinguish text changes,
+  buffer switches, status changes, and redraw-only movement.
 - Initial-path opening, a custom widget over the authoritative Rope, keyboard editing,
   status, and a basic minibuffer candidate list.
 - Close requests use the shared quit/unsaved/live-terminal confirmation flow.
@@ -139,7 +148,8 @@ not establish that the GUI launches or behaves correctly on Windows.
 - Terminal buffers now use a bounded Iced terminal widget backed by the shared
   terminal cell model. It paints per-cell foreground/background and text-attribute runs, shows the
   terminal cursor and scrollback selection, follows live output, and reports the
-  measured GUI grid so the core resizes the PTY. Scrollback wheel/click-drag is
+  measured GUI cell grid through a terminal-specific report, separate from editor
+  pane viewport rows/columns; the core resizes the PTY from that grid. Scrollback wheel/click-drag is
   wired to core selection. DEC mouse tracking modes 1000/1002/1003 and SGR 1006
   now forward button, motion, modifier and wheel events from the GUI. Interactive
   terminal apps and platform acceptance still need testing.
@@ -169,6 +179,13 @@ not establish that the GUI launches or behaves correctly on Windows.
   preview the selected path on a background worker. File reads are capped at 64 KiB
   and rendered to at most eight 120-character lines; directory previews take at
   most 24 entries. Generation/path checks discard stale results.
+- Mode detail cards now sit inside their owning pane rather than sharing one
+  active-buffer panel, so split panes retain distinct mode context and selected-row
+  previews.
+- Split panes use Iced's draggable pane-grid divider and retain their ratio through
+  ordinary updates. Resizing changes each pane's measured bounds, which triggers
+  the existing revision-checked editor viewport or terminal cell-grid reports;
+  platform pointer acceptance remains pending.
 - The common/contextual toolbar now scrolls horizontally when its controls exceed
   window width. Active editor and terminal panes have a visible focus outline;
   full screen-reader semantics for custom widgets remain open.
@@ -245,22 +262,24 @@ This is an early prototype, not a GUI MVP or a parity claim.
   font-size controls and line/Git gutters are implemented. Shaped
   visible-line reuse is implemented, but the full
   shaped-layout acceptance gate remains open.
-- Split surfaces, pane-aware focus/viewport reporting, terminal cell rendering,
-  mode markers/actions/context cards, leader help, and visual LSP annotations are
-  implemented. Remaining UI work includes draggable split dividers, full tailored
-  mode layouts/previews, terminal mouse reporting and attributes, popup pointer
-  focus/dismissal, inlay text reflow, and accessibility semantics.
+- Split surfaces, pane-aware focus/viewport reporting, styled terminal cells and
+  mouse protocol forwarding, mode-specific row styling/context cards/common actions,
+  leader help, and visual LSP annotations are implemented. Remaining UI work
+  includes draggable split dividers, specialized per-mode interactions beyond the
+  shared controls, completion popup dismissal/focus, inlay text reflow, and
+  screen-reader semantics.
 - Font-family selection, scrollbars, dual-affinity carets, visual-order arrows,
   arbitrary-long-line bidi context indexing, worker wakeups, and the audit/removal
-  of remaining synchronous project/Git work are still open.
+  of remaining synchronous filesystem/Git work are still open.
 - Native clipboard integration remains interactive-platform unverified. Linux
   X11/Wayland and Windows startup, IME, clipboard, focus, close, terminal sizing,
   clean-machine dependencies, performance, and idle CPU checks have not been done.
-- Pixel viewport reporting, asynchronous cold project discovery, remaining
-  synchronous filesystem/Git auditing, and worker wake integration remain pending.
-- Linux X11/Wayland and Windows interactive execution, IME/clipboard/focus/close
-  checks, clean-machine dependency audits, and performance/idle measurements
-  have not been established. No reference-machine timing claim is made.
+- GUI viewport reporting and cold `consult-find` discovery are implemented.
+  Remaining synchronous filesystem/Git auditing and worker wake integration are
+  pending.
+- Linux X11/Wayland and Windows interactive execution, IME/clipboard/focus/close,
+  terminal mouse, clean-machine dependency, and performance/idle checks have not
+  been established. No reference-machine timing claim is made.
 
 The API adapter was checked against the pinned dependency sources and the
 [Iced advanced widget API](https://docs.rs/iced/0.14.0/iced/advanced/trait.Widget.html).
@@ -379,3 +398,16 @@ Do not advance packaging or release gates until both platforms pass execution.
 - Latest validation: `cargo test --locked -p cigar` passed (431 passed, 12 ignored),
   `cargo test --locked -p cigar-gui` passed (44 tests), GUI all-target checks and
   `git diff --check` passed. Interactive mouse terminal apps/platform checks remain.
+
+## Background project discovery (2026-09-26)
+
+- Cold `consult-find` now returns immediately and schedules a project-file walk
+  on a worker. Results arrive through generation-checked app events, update the
+  file cache, and refresh the still-active picker. New roots supersede stale
+  results; under tests the worker path runs inline deterministically.
+- Validation for the current overall implementation: `cargo test --locked -p cigar`
+  passed (432 passed, 12 ignored), `cargo test --locked -p cigar-gui` passed (47
+  tests), GUI all-target check, core-only check and `git diff --check` passed.
+- Validation for this pass: `cargo test --locked -p cigar` passed (432 passed,
+  12 ignored), `cargo test --locked -p cigar-gui` passed (47 tests), GUI all-target
+  check, core-only check and `git diff --check` passed.

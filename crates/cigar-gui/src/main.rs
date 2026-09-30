@@ -11,9 +11,46 @@ use cigar_core::{App, frontend::FrontendController};
 use cigar_core::{app::CommandId, frontend::FrontendCommand};
 use iced::{
     Element, Subscription, Task,
-    widget::{button, column, container, row, scrollable, text},
+    widget::{button, column, container, pane_grid, row, scrollable, text},
 };
 use std::{path::PathBuf, sync::mpsc};
+use std::hash::{Hash, Hasher};
+
+#[derive(Clone)]
+struct WakeReceiver(std::sync::Arc<std::sync::Mutex<mpsc::Receiver<()>>>);
+
+impl PartialEq for WakeReceiver {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for WakeReceiver {}
+
+impl Hash for WakeReceiver {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::sync::Arc::as_ptr(&self.0).hash(state);
+    }
+}
+
+struct SplitLayout {
+    orientation: cigar_core::app::SplitOrientation,
+    state: pane_grid::State<usize>,
+}
+
+fn new_split_layout(orientation: cigar_core::app::SplitOrientation) -> SplitLayout {
+    let (mut state, first) = pane_grid::State::new(0usize);
+    let axis = match orientation {
+        cigar_core::app::SplitOrientation::Horizontal => pane_grid::Axis::Horizontal,
+        cigar_core::app::SplitOrientation::Vertical => pane_grid::Axis::Vertical,
+    };
+    let _ = state.split(axis, first, 1usize);
+    SplitLayout { orientation, state }
+}
+
+fn apply_pane_resize(state: &mut pane_grid::State<usize>, event: pane_grid::ResizeEvent) {
+    state.resize(event.split, event.ratio.clamp(0.1, 0.9));
+}
 
 struct PreviewResult {
     generation: u64,
@@ -33,11 +70,14 @@ struct Desktop {
     preview_generation: u64,
     preview_target: Option<PathBuf>,
     preview_text: Option<(PathBuf, String)>,
+    wake_receiver: WakeReceiver,
+    split_layout: Option<SplitLayout>,
 }
 
 #[derive(Clone, Debug)]
 enum Message {
     Tick,
+    WorkerWake,
     FontSize(f32),
     Split(char),
     ChooseCandidate(usize),
@@ -63,6 +103,7 @@ enum Message {
         rows: usize,
         columns: usize,
     },
+    PaneResized(pane_grid::ResizeEvent),
     TerminalPointer {
         buffer_id: usize,
         revision: u64,
@@ -83,7 +124,8 @@ impl Desktop {
         request_syntax(&mut core);
         let pane_views = build_pane_views(&core, Vec::new());
         let (preview_tx, preview_rx) = mpsc::channel();
-        Self {
+        let wake_receiver = WakeReceiver(core.frontend_wake_receiver());
+        let mut desktop = Self {
             core,
             pane_views,
             poll_after: std::time::Duration::from_millis(50),
@@ -95,7 +137,32 @@ impl Desktop {
             preview_generation: 0,
             preview_target: None,
             preview_text: None,
+            wake_receiver,
+            split_layout: None,
+        };
+        desktop.reconcile_split_layout();
+        desktop
+    }
+
+    fn reconcile_split_layout(&mut self) {
+        let panes = self.core.frontend_panes();
+        if panes.len() != 2 {
+            self.split_layout = None;
+            return;
         }
+        let orientation = self
+            .core
+            .split_orientation()
+            .unwrap_or(cigar_core::app::SplitOrientation::Vertical);
+        if self
+            .split_layout
+            .as_ref()
+            .is_some_and(|layout| layout.orientation == orientation)
+        {
+            return;
+        }
+
+        self.split_layout = Some(new_split_layout(orientation));
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -210,6 +277,11 @@ impl Desktop {
                     pane, buffer_id, revision, rows, columns,
                 );
             }
+            Message::PaneResized(event) => {
+                if let Some(layout) = &mut self.split_layout {
+                    apply_pane_resize(&mut layout.state, event);
+                }
+            }
             Message::TerminalPointer {
                 buffer_id,
                 revision,
@@ -224,8 +296,10 @@ impl Desktop {
                 self.core.dispatch(command);
             }
             Message::Tick => {}
+            Message::WorkerWake => {}
         }
         let update = self.core.service_step();
+        self.reconcile_split_layout();
         self.pane_views = build_pane_views(&self.core, std::mem::take(&mut self.pane_views));
         self.poll_preview_results();
         self.schedule_preview();
@@ -274,101 +348,129 @@ impl Desktop {
         Subscription::batch([
             iced::event::listen().map(Message::Event),
             iced::time::every(self.poll_after).map(|_| Message::Tick),
+            iced::Subscription::run_with(self.wake_receiver.clone(), worker_wake_stream),
         ])
+    }
+
+    fn pane_surface<'a>(
+        &'a self,
+        pane: cigar_core::frontend::PaneSnapshot,
+        editor: &'a cigar_core::EditorState,
+    ) -> Element<'a, Message> {
+        let view_buffer = editor.current();
+        if view_buffer.is_terminal_mode() {
+            let (rows, columns) = self
+                .core
+                .terminal_grid_for_frontend(view_buffer.id)
+                .unwrap_or((24, 80));
+            let start_line = self
+                .core
+                .terminal_viewport_start_for_frontend(view_buffer.id, rows);
+            terminal_view::TerminalView {
+                cells: self.core.terminal_cells_for_frontend(
+                    view_buffer.id,
+                    columns,
+                    rows,
+                    start_line,
+                    0,
+                ),
+                cursor: self.core.terminal_cursor_for_frontend(view_buffer.id),
+                selection: self
+                    .core
+                    .terminal_scrollback_selection_for_frontend(view_buffer.id),
+                start_line,
+                buffer_id: view_buffer.id,
+                revision: view_buffer.text_revision,
+                pane: pane.index,
+                active: pane.active,
+                scrollback_active: self.core.terminal_scrollback_active_for_frontend(),
+                mouse_tracking: self
+                    .core
+                    .terminal_mouse_tracking_for_frontend(view_buffer.id)
+                    .unwrap_or_default(),
+                metrics: self.metrics,
+                theme: self.core.theme,
+            }
+            .into()
+        } else {
+            let editor_surface: Element<'_, Message> = editor_view::EditorView {
+                syntax: &self.core.syntax,
+                preedit: if pane.active {
+                    self.ime.preedit.as_ref()
+                } else {
+                    None
+                },
+                ime_reset: self.ime.reset,
+                window_focused: self.window_focused,
+                editor,
+                pane_index: pane.index,
+                enabled: pane.active
+                    && matches!(self.core.focus, cigar_core::app::Focus::Editor),
+                metrics: self.metrics,
+                theme: self.core.theme,
+                line_numbers: self.core.line_number_mode(),
+                git_marks: self.core.git_gutter_marks(view_buffer.id),
+                diagnostics: if pane.active {
+                    self.core.current_inline_diagnostics()
+                } else {
+                    &[]
+                },
+                completion: if pane.active {
+                    self.core.completion_popup()
+                } else {
+                    None
+                },
+                completion_selected: self.core.completion_popup_selected(),
+                hover: if pane.active {
+                    self.core.hover_overlay.as_deref()
+                } else {
+                    None
+                },
+                inlay_hints: if pane.active {
+                    self.core.current_inline_inlay_hints()
+                } else {
+                    &[]
+                },
+            }
+            .into();
+            if let Some((title, details)) = mode_context(
+                &self.core,
+                view_buffer,
+                if pane.active {
+                    self.preview_text
+                        .as_ref()
+                        .map(|(path, text)| (path.as_path(), text.as_str()))
+                } else {
+                    None
+                },
+            ) {
+                let mode_panel =
+                    container(column![text(title).size(14), text(details).size(12)].spacing(2))
+                        .padding(6);
+                iced::widget::Column::with_children(vec![mode_panel.into(), editor_surface]).into()
+            } else {
+                editor_surface
+            }
+        }
     }
 
     fn view(&self) -> Element<'_, Message> {
         let buffer = self.core.editor.current();
-        let surfaces: Vec<Element<'_, Message>> = self
-            .pane_views
-            .iter()
-            .map(|(pane, editor)| {
-                let view_buffer = editor.current();
-                if view_buffer.is_terminal_mode() {
-                    let (rows, columns) = self
-                        .core
-                        .terminal_grid_for_frontend(view_buffer.id)
-                        .unwrap_or((24, 80));
-                    let start_line = self
-                        .core
-                        .terminal_viewport_start_for_frontend(view_buffer.id, rows);
-                    terminal_view::TerminalView {
-                        cells: self.core.terminal_cells_for_frontend(
-                            view_buffer.id,
-                            columns,
-                            rows,
-                            start_line,
-                            0,
-                        ),
-                        cursor: self.core.terminal_cursor_for_frontend(view_buffer.id),
-                        selection: self
-                            .core
-                            .terminal_scrollback_selection_for_frontend(view_buffer.id),
-                        start_line,
-                        buffer_id: view_buffer.id,
-                        revision: view_buffer.text_revision,
-                        pane: pane.index,
-                        active: pane.active,
-                        scrollback_active: self.core.terminal_scrollback_active_for_frontend(),
-                        mouse_tracking: self
-                            .core
-                            .terminal_mouse_tracking_for_frontend(view_buffer.id)
-                            .unwrap_or_default(),
-                        metrics: self.metrics,
-                        theme: self.core.theme,
-                    }
-                    .into()
-                } else {
-                    editor_view::EditorView {
-                        syntax: &self.core.syntax,
-                        preedit: if pane.active {
-                            self.ime.preedit.as_ref()
-                        } else {
-                            None
-                        },
-                        ime_reset: self.ime.reset,
-                        window_focused: self.window_focused,
-                        editor,
-                        pane_index: pane.index,
-                        enabled: pane.active
-                            && matches!(self.core.focus, cigar_core::app::Focus::Editor),
-                        metrics: self.metrics,
-                        theme: self.core.theme,
-                        line_numbers: self.core.line_number_mode(),
-                        git_marks: self.core.git_gutter_marks(view_buffer.id),
-                        diagnostics: if pane.active {
-                            self.core.current_inline_diagnostics()
-                        } else {
-                            &[]
-                        },
-                        completion: if pane.active {
-                            self.core.completion_popup()
-                        } else {
-                            None
-                        },
-                        completion_selected: self.core.completion_popup_selected(),
-                        hover: if pane.active {
-                            self.core.hover_overlay.as_deref()
-                        } else {
-                            None
-                        },
-                        inlay_hints: if pane.active {
-                            self.core.current_inline_inlay_hints()
-                        } else {
-                            &[]
-                        },
-                    }
-                    .into()
-                }
+        let surface: Element<'_, Message> = if let Some(layout) = &self.split_layout {
+            pane_grid::PaneGrid::new(&layout.state, |_pane, pane_index, _maximized| {
+                let (pane, editor) = self
+                    .pane_views
+                    .iter()
+                    .find(|(pane, _)| pane.index == *pane_index)
+                    .expect("split layout mirrors core panes");
+                pane_grid::Content::new(self.pane_surface(*pane, editor))
             })
-            .collect();
-        let surface: Element<'_, Message> = match (surfaces.len(), self.core.split_orientation()) {
-            (2, Some(cigar_core::app::SplitOrientation::Horizontal)) => {
-                iced::widget::Column::with_children(surfaces).into()
-            }
-            (2, _) => iced::widget::Row::with_children(surfaces).into(),
-            (1, _) => surfaces.into_iter().next().unwrap(),
-            _ => text("No editor pane").into(),
+            .on_resize(10, Message::PaneResized)
+            .into()
+        } else if let Some((pane, editor)) = self.pane_views.first() {
+            self.pane_surface(*pane, editor)
+        } else {
+            text("No editor pane").into()
         };
         let (line, column) = buffer.line_col();
         let panes = self.core.frontend_panes();
@@ -438,24 +540,19 @@ impl Desktop {
             ))
             .width(iced::Length::Fill);
         let mut content = column![controls];
-        if let Some((title, details)) = mode_context(
-            &self.core,
-            buffer,
-            self.preview_text
-                .as_ref()
-                .map(|(path, text)| (path.as_path(), text.as_str())),
-        ) {
-            content = content.push(
-                container(column![text(title).size(14), text(details).size(12)].spacing(2))
-                    .padding(6),
-            );
-        }
         content = content.push(surface).push(text(status).size(14));
         if !matches!(self.core.focus, cigar_core::app::Focus::Editor) {
             content = content.push(text(format!(
                 "{}{}",
                 self.core.minibuffer.prompt, self.core.minibuffer.input
             )));
+            if matches!(
+                self.core.focus,
+                cigar_core::app::Focus::Minibuffer(cigar_core::app::MinibufferMode::FindFile)
+            ) && self.core.minibuffer.candidates.is_empty()
+            {
+                content = content.push(text("Searching project files…").size(12));
+            }
             content = content.push(
                 text(format!(
                     "{} of {}",
@@ -551,6 +648,35 @@ impl Desktop {
     }
 }
 
+fn worker_wake_stream(
+    receiver: &WakeReceiver,
+) -> std::pin::Pin<Box<dyn iced::futures::Stream<Item = Message> + Send + 'static>> {
+    use iced::futures::{SinkExt, StreamExt, channel::mpsc};
+
+    let receiver = receiver.clone();
+    Box::pin(iced::stream::channel(1, async move |mut output| {
+        let (mut wake_tx, mut wake_rx) = mpsc::channel(1);
+        std::thread::spawn(move || loop {
+            let received = receiver
+                .0
+                .lock()
+                .expect("GUI wake receiver poisoned")
+                .recv();
+            if received.is_err() {
+                break;
+            }
+            // Coalesce notifications while the Iced stream is catching up.
+            let _ = wake_tx.try_send(());
+        });
+
+        while wake_rx.next().await.is_some() {
+            if output.send(Message::WorkerWake).await.is_err() {
+                break;
+            }
+        }
+    }))
+}
+
 fn request_syntax(core: &mut App) {
     let buffer = core.editor.current();
     if buffer.is_text_mode() {
@@ -607,6 +733,13 @@ fn mode_actions(
             ("Log search", Key::Char('/'), M::NONE),
             ("Next section", Key::Char('n'), M::NONE),
             ("Prev section", Key::Char('p'), M::NONE),
+            ("Toggle section", Key::Tab, M::NONE),
+            ("Cycle visibility", Key::BackTab, M::NONE),
+            ("Commit options", Key::Char('C'), M::SHIFT),
+            ("Amend", Key::Char('A'), M::SHIFT),
+            ("Remote options", Key::Char('P'), M::SHIFT),
+            ("Drop stash", Key::Char('x'), M::NONE),
+            ("Branch from stash", Key::Char('B'), M::SHIFT),
         ],
         MajorMode::GitDiff(_) => vec![
             ("Next hunk", Key::Char('n'), M::NONE),
@@ -623,6 +756,8 @@ fn mode_actions(
             ("Capture", Key::Char('a'), M::NONE),
             ("Edit", Key::Char('e'), M::NONE),
             ("Due date", Key::Char('d'), M::NONE),
+            ("Category", Key::Char('c'), M::NONE),
+            ("Follow link", Key::Char('l'), M::NONE),
             ("Refresh", Key::Char('g'), M::NONE),
         ],
         MajorMode::Keybindings(_) => vec![
@@ -946,7 +1081,8 @@ mod tests {
     fn desktop(core: App) -> Desktop {
         let (preview_tx, preview_rx) = mpsc::channel();
         let pane_views = build_pane_views(&core, Vec::new());
-        Desktop {
+        let wake_receiver = WakeReceiver(core.frontend_wake_receiver());
+        let mut desktop = Desktop {
             core,
             pane_views,
             poll_after: std::time::Duration::from_millis(50),
@@ -958,7 +1094,85 @@ mod tests {
             preview_generation: 0,
             preview_target: None,
             preview_text: None,
-        }
+            wake_receiver,
+            split_layout: None,
+        };
+        desktop.reconcile_split_layout();
+        desktop
+    }
+
+    #[test]
+    fn split_layout_respects_orientation_and_applies_bounded_resize_events() {
+        use cigar_core::app::SplitOrientation;
+
+        let mut vertical = new_split_layout(SplitOrientation::Vertical);
+        let split = *vertical.state.layout().splits().next().expect("split");
+        assert!(matches!(
+            vertical.state.layout(),
+            pane_grid::Node::Split {
+                axis: pane_grid::Axis::Vertical,
+                ratio,
+                ..
+            } if (*ratio - 0.5).abs() < f32::EPSILON
+        ));
+
+        apply_pane_resize(
+            &mut vertical.state,
+            pane_grid::ResizeEvent { split, ratio: 0.72 },
+        );
+        assert!(matches!(
+            vertical.state.layout(),
+            pane_grid::Node::Split { ratio, .. } if (*ratio - 0.72).abs() < f32::EPSILON
+        ));
+        apply_pane_resize(
+            &mut vertical.state,
+            pane_grid::ResizeEvent { split, ratio: 0.01 },
+        );
+        assert!(matches!(
+            vertical.state.layout(),
+            pane_grid::Node::Split { ratio, .. } if (*ratio - 0.1).abs() < f32::EPSILON
+        ));
+
+        let horizontal = new_split_layout(SplitOrientation::Horizontal);
+        assert!(matches!(
+            horizontal.state.layout(),
+            pane_grid::Node::Split {
+                axis: pane_grid::Axis::Horizontal,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn split_layout_tracks_core_split_lifecycle_and_orientation() {
+        let mut desktop = desktop(App::new().expect("app"));
+        assert!(desktop.split_layout.is_none());
+
+        let _ = desktop.update(Message::Split('v'));
+        let vertical = desktop.split_layout.as_ref().expect("vertical layout");
+        assert_eq!(vertical.orientation, cigar_core::app::SplitOrientation::Vertical);
+        assert_eq!(vertical.state.len(), 2);
+        assert!(matches!(
+            vertical.state.layout(),
+            pane_grid::Node::Split {
+                axis: pane_grid::Axis::Vertical,
+                ..
+            }
+        ));
+
+        let _ = desktop.update(Message::Split('h'));
+        let horizontal = desktop.split_layout.as_ref().expect("horizontal layout");
+        assert_eq!(
+            horizontal.orientation,
+            cigar_core::app::SplitOrientation::Horizontal
+        );
+        assert!(matches!(
+            horizontal.state.layout(),
+            pane_grid::Node::Split {
+                axis: pane_grid::Axis::Horizontal,
+                ..
+            }
+        ));
     }
 
     #[test]

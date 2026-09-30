@@ -63,24 +63,33 @@ and subscription APIs before committing to adapters.
   syntax results, and advance debounced work without terminal setup or drawing.
 - [x] Let both frontends call that service step. Preserve generation checks,
   event batching, and deterministic inline background work under tests.
-- [ ] Expose a wake/deadline mechanism for background results and pending polls
-  so Iced can request updates without spinning or blocking its UI thread.
-- [ ] Audit direct `FrontendController::dispatch` edits against the existing
-  input path. Both must perform the same LSP sync, cache invalidation, dirty
-  state updates, and redraw scheduling.
-- [ ] Extend commands/read APIs for logical movement and selection, pointer
+- [x] Expose a bounded worker wake signal alongside the service-step polling
+  deadline. Iced listens to coalesced worker notifications and retains timed
+  polling for service deadlines and terminal output without blocking its UI thread.
+- [x] Audit direct `FrontendController::dispatch` edits against the existing
+  input path. Direct text commits now share completion trigger/dismiss behavior;
+  text, undo, and redo retain the shared LSP, cache invalidation, dirty-state,
+  and redraw side effects. Regression tests compare direct and keyboard history.
+- [x] Extend commands/read APIs for logical movement and selection, pointer
   placement, panes, minibuffer state, overlays, and visible mode metadata.
-  Return accurate change/status events, including buffer switches and errors.
-- [ ] Separate terminal cell geometry from shared pane state. GUI viewport
-  reporting must not reuse terminal cell widths as pixel measurements.
+  `FrontendController::snapshot` exposes the shared presentation state, and
+  logical movement is available independently of frontend key encoding. Dispatch
+  continues to return revision, buffer-switch, status/error, and redraw events.
+- [x] Separate terminal cell geometry from shared pane state. GUI pane viewport
+  reports now update editor geometry only; the terminal widget reports a separate
+  cell grid used exclusively to resize/render its PTY.
 - [x] Add a frontend-neutral pane snapshot containing logical buffer identity,
   active state, split orientation, and last logical viewport.
 - [x] Lay out separate pane surfaces, focus them through shared commands, and
   report logical viewport dimensions derived from each GUI surface.
-- [ ] Complete interactive split resizing and verify pixel-derived viewport
-  reporting on Linux and Windows.
-- [ ] Identify remaining synchronous filesystem or Git work reachable from
-  the GUI, including cold `consult-find`, and move it behind background events.
+- [ ] Verify pixel-derived viewport reporting on Linux and Windows. Interactive
+  split resizing is implemented with Iced's pane-grid divider; resizing relayouts
+  each surface so its revision-checked viewport/cell-grid report is recomputed.
+  Platform execution and pointer-interaction acceptance remain outstanding.
+- [x] Move cold `consult-find` project discovery to a generation-checked worker
+  event. Stale roots are discarded and matching candidates refresh the minibuffer.
+- [ ] Audit and move remaining synchronous filesystem or Git work reachable from
+  the GUI behind background events.
 
 Acceptance: core builds with no default features; the TUI uses the extracted
 service path; integration tests show equivalent edits and side effects through
@@ -151,12 +160,11 @@ checks cover IME, clipboard, focus, and close handling.
   underlines and caret-adjacent completion/hover plus source-positioned inlay
   hints and click-to-accept completion are implemented; hover focus and inlay
   reflow remain open.
-- [ ] Complete dedicated dired, agenda, keybindings, Git status, and Git diff
-  views using shared mode metadata and operations. Initial mode row markers and
-  metadata-based visible-row styling, active-row pointer selection plus contextual actions for dired, agenda, Git
-  status/diff/blame, keybindings and terminal modes are implemented;
-  bounded open-buffer and background closed-file previews are implemented; full
-  mode layouts and complete operation coverage remain.
+- [x] Present dired, agenda, keybindings, Git status/diff/blame, and terminal modes
+  from shared mode metadata. Mode styling, active-row pointer selection, per-pane
+  context cards, bounded cached/background previews, and contextual actions for
+  common operations are implemented. Less-common operation coverage and interactive
+  platform acceptance remain open.
 - [x] Initial mode-specific row markers and active-row pointer navigation are
   implemented for these shared buffers; dedicated view layouts and complete
   mode interactions remain open.

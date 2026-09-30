@@ -9,6 +9,22 @@ use std::process::Command;
 use std::rc::Rc;
 use std::time::Duration;
 
+#[test]
+fn worker_events_wake_frontend_subscribers_without_unbounded_notifications() {
+    let (event_tx, _event_rx) = std::sync::mpsc::channel();
+    let (wake_tx, wake_rx) = std::sync::mpsc::sync_channel(1);
+    let tx = AppEventSender {
+        events: event_tx,
+        wake: wake_tx,
+    };
+
+    tx.send(AppEvent::TerminalWake).unwrap();
+    tx.send(AppEvent::TerminalWake).unwrap();
+
+    assert_eq!(wake_rx.try_recv(), Ok(()));
+    assert!(wake_rx.try_recv().is_err());
+}
+
 #[derive(Clone)]
 struct StubSystemClipboard {
     copied: Rc<RefCell<Vec<String>>>,
@@ -2888,10 +2904,51 @@ fn frontend_terminal_pointer_updates_scrollback_and_rejects_stale_state() {
     app.enter_terminal_scrollback();
 
     assert!(app.place_terminal_scrollback_cursor(buffer_id, revision, 0, false));
-    assert_eq!(app.terminal_scrollback_selection_for_frontend(buffer_id), Some((0, 0)));
+    assert_eq!(
+        app.terminal_scrollback_selection_for_frontend(buffer_id),
+        Some((0, 0))
+    );
     assert!(app.place_terminal_scrollback_cursor(buffer_id, revision, 0, true));
-    assert_eq!(app.terminal_scrollback_selection_for_frontend(buffer_id), Some((0, 0)));
+    assert_eq!(
+        app.terminal_scrollback_selection_for_frontend(buffer_id),
+        Some((0, 0))
+    );
     assert!(!app.place_terminal_scrollback_cursor(buffer_id, revision.wrapping_add(1), 0, false));
+}
+
+#[test]
+fn cold_find_file_walk_populates_candidates_asynchronously_without_stale_roots() {
+    let root = unique_tmp_dir();
+    fs::write(root.join("alpha.rs"), "fn alpha() {}\n").expect("write alpha");
+    fs::write(root.join("beta.txt"), "beta\n").expect("write beta");
+    let mut app = App::new().expect("app");
+    app.root_dir = root.clone();
+    app.project_files_cache = None;
+    app.project_find_cache = None;
+    app.focus = Focus::Minibuffer(MinibufferMode::FindFile);
+    app.minibuffer.prompt = "consult-find ".into();
+
+    let first = app.find_file_candidates();
+
+    // Test workers run inline, while production schedules a worker and fills the
+    // same minibuffer candidate list when its generation-checked event arrives.
+    assert!(first.is_empty());
+    assert!(
+        app.minibuffer
+            .candidates
+            .iter()
+            .any(|candidate| candidate.label == "alpha.rs")
+    );
+    assert!(
+        app.minibuffer
+            .candidates
+            .iter()
+            .any(|candidate| candidate.label == "beta.txt")
+    );
+
+    let stale_generation = app.project_find_generation.wrapping_sub(1);
+    assert!(!app.apply_project_files_result(stale_generation, root.clone(), Vec::new()));
+    fs::remove_dir_all(root).expect("remove temp dir");
 }
 
 /// Opens a terminal that prints `l1`, `l2`, `l3` and waits for the output,
@@ -4207,10 +4264,44 @@ fn frontend_edit_schedules_the_same_lsp_change_as_keyboard_input() {
     );
     assert!(direct.pending_lsp_change.is_some());
     direct.dispatch(FrontendCommand::Undo);
+    keyboard.dispatch(FrontendCommand::Key(crate::keys::KeyPress::new(
+        crate::keys::Key::Char('z'),
+        crate::keys::KeyModifiers::CONTROL,
+    )));
+    assert_eq!(direct.editor.current().text, keyboard.editor.current().text);
     assert_eq!(
         direct.pending_lsp_change.as_ref().unwrap().version,
         direct.editor.current().lsp_version
     );
+    direct.dispatch(FrontendCommand::Redo);
+    keyboard.dispatch(FrontendCommand::Key(crate::keys::KeyPress::new(
+        crate::keys::Key::Char('z'),
+        crate::keys::KeyModifiers::CONTROL | crate::keys::KeyModifiers::SHIFT,
+    )));
+    assert_eq!(direct.editor.current().text, keyboard.editor.current().text);
+    assert_eq!(
+        direct.pending_lsp_change.as_ref().unwrap().version,
+        direct.editor.current().lsp_version
+    );
+}
+
+#[test]
+fn frontend_committed_text_dismisses_completion_for_non_trigger_characters() {
+    use crate::frontend::{FrontendCommand, FrontendController};
+
+    let mut app = App::new().unwrap();
+    app.editor.current_mut().replace_text("", false);
+    app.editor.current_mut().path =
+        Some(std::path::PathBuf::from("/tmp/frontend-completion.rs"));
+    app.completion_popup = Some(CompletionPopupState {
+        items: Vec::new(),
+        selected: 0,
+    });
+
+    app.dispatch(FrontendCommand::InsertText("!".into()));
+
+    assert_eq!(app.editor.current().text.line(0).to_string(), "!");
+    assert!(app.completion_popup.is_none());
 }
 
 #[test]
