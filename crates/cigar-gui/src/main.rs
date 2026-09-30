@@ -115,13 +115,13 @@ enum Message {
 impl Desktop {
     fn new() -> Self {
         let initial = std::env::args_os().nth(1).map(std::path::PathBuf::from);
-        let mut core = App::new_with_initial_path(initial).unwrap_or_else(|error| {
-            let mut core = App::new().expect("initialize editor");
-            core.status = error.to_string();
-            core
-        });
+        let mut core = App::new().expect("initialize editor");
         core.use_frontend_clipboard();
         core.use_frontend_file_previews();
+        core.use_frontend_async_file_loading();
+        if let Some(path) = initial {
+            FrontendController::dispatch(&mut core, FrontendCommand::OpenPath(path));
+        }
         request_syntax(&mut core);
         let pane_views = build_pane_views(&core, Vec::new());
         let (preview_tx, preview_rx) = mpsc::channel();

@@ -105,6 +105,68 @@ fn initial_path_opens_existing_file() {
 }
 
 #[test]
+fn asynchronous_file_open_results_do_not_override_newer_requests() {
+    let root = unique_tmp_dir();
+    let path = root.join("notes.txt");
+    fs::write(&path, "loaded text\n").expect("write input");
+    let mut app = App::new().expect("app");
+    let origin_buffer_id = app.editor.current().id;
+    let stale_buffer_id = app.editor.alloc_id();
+    app.file_open_generation = 2;
+    app.pending_file_open_paths.insert(path.clone(), 2);
+
+    let stale_buffer = Buffer::from_path(stale_buffer_id, path.clone()).expect("read stale buffer");
+    assert!(!app.apply_file_open_result(
+        1,
+        stale_buffer_id,
+        origin_buffer_id,
+        path.clone(),
+        Ok(stale_buffer),
+    ));
+    assert_eq!(app.editor.current().id, origin_buffer_id);
+
+    let current_buffer_id = app.editor.alloc_id();
+    app.file_open_generation = 3;
+    app.pending_file_open_paths.insert(path.clone(), 3);
+    let current_buffer =
+        Buffer::from_path(current_buffer_id, path.clone()).expect("read current buffer");
+    assert!(app.apply_file_open_result(
+        3,
+        current_buffer_id,
+        origin_buffer_id,
+        path.clone(),
+        Ok(current_buffer),
+    ));
+    assert_eq!(app.editor.current().text.to_string(), "loaded text\n");
+    assert_eq!(app.editor.current().id, current_buffer_id);
+    fs::remove_dir_all(root).expect("remove temporary directory");
+}
+
+#[test]
+fn file_open_loads_off_thread_then_switches_through_a_service_event() {
+    let root = unique_tmp_dir();
+    let path = root.join("large-enough.txt");
+    fs::write(&path, "background contents\n").expect("write input");
+    let mut app = App::new().expect("app");
+    app.frontend_async_file_loading = true;
+    let origin_id = app.editor.current().id;
+
+    app.request_file_open(path.clone(), true);
+
+    assert_eq!(app.editor.current().id, origin_id);
+    assert!(app.status.starts_with("Loading "));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while app.editor.current().path.as_deref() != Some(path.as_path()) {
+        app.service_step();
+        assert!(std::time::Instant::now() < deadline, "file load timed out");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(app.editor.current().text.to_string(), "background contents\n");
+
+    fs::remove_dir_all(root).expect("remove temporary directory");
+}
+
+#[test]
 fn initial_path_opens_empty_buffer_when_file_missing() {
     let tmp = unique_tmp_dir();
     let path = tmp.join("missing.txt");

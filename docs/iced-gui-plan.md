@@ -135,8 +135,9 @@ platform results, and any blockers before expanding the interface.
 ## Phase 3: Usable text-editor MVP
 
 - [ ] Complete Open, edit, save, undo, redo, and buffer switching through core
-  commands. Open/Save/Buffers controls now dispatch shared commands; interactive
-  workflow acceptance and full buffer-list navigation remain pending.
+  commands. GUI file reads now run on a worker and reject stale results; Open/Save/
+  Buffers controls dispatch shared commands. Interactive workflow acceptance and
+  full buffer-list navigation remain pending.
 - [x] Implement keyboard navigation, selection, multi-cursor display/editing,
   pointer placement, drag selection, and selection autoscroll.
 - [x] Distinguish shortcut key events from committed text to prevent duplicate

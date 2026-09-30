@@ -45,6 +45,9 @@ not establish that the GUI launches or behaves correctly on Windows.
   bounded asynchronous previews for the selected file-picker candidate.
 - Initial-path opening, a custom widget over the authoritative Rope, keyboard editing,
   status, and a basic minibuffer candidate list.
+- New GUI file opens are scheduled off-thread; results install via the service event
+  path, and out-of-date requests cannot replace a newer selection. File-picker
+  previews are bounded and asynchronous in the GUI.
 - Close requests use the shared quit/unsaved/live-terminal confirmation flow.
   Once confirmed, the next core service step clears pending native clipboard
   work, gracefully stops LSP, kills and reaps PTY children while joining their

@@ -230,6 +230,14 @@ pub(crate) enum AppEvent {
         result: std::result::Result<String, String>,
     },
     #[cfg_attr(test, allow(dead_code))]
+    FileOpenReady {
+        generation: u64,
+        buffer_id: usize,
+        origin_buffer_id: usize,
+        path: PathBuf,
+        result: std::result::Result<Buffer, String>,
+    },
+    #[cfg_attr(test, allow(dead_code))]
     GitGutterReady {
         generation: u64,
         buffer_id: usize,
@@ -1056,6 +1064,9 @@ pub struct App {
     repository_root_cache: HashMap<PathBuf, Option<PathBuf>>,
     dired_load_generation: u64,
     dired_operation_generation: u64,
+    frontend_async_file_loading: bool,
+    file_open_generation: u64,
+    pending_file_open_paths: HashMap<PathBuf, u64>,
     ripgrep_cache_query: Option<String>,
     ripgrep_cache_results: Vec<Candidate>,
     project_search_generation: u64,
@@ -1180,6 +1191,9 @@ impl App {
             repository_root_cache: HashMap::new(),
             dired_load_generation: 0,
             dired_operation_generation: 0,
+            frontend_async_file_loading: false,
+            file_open_generation: 0,
+            pending_file_open_paths: HashMap::new(),
             ripgrep_cache_query: None,
             ripgrep_cache_results: Vec::new(),
             project_search_generation: 0,
@@ -1502,6 +1516,19 @@ impl App {
                 selected,
                 result,
             } => self.apply_dired_operation_result(generation, cwd, selected, result),
+            AppEvent::FileOpenReady {
+                generation,
+                buffer_id,
+                origin_buffer_id,
+                path,
+                result,
+            } => self.apply_file_open_result(
+                generation,
+                buffer_id,
+                origin_buffer_id,
+                path,
+                result,
+            ),
             AppEvent::GitGutterReady {
                 generation,
                 buffer_id,
@@ -5428,6 +5455,14 @@ impl App {
             return Ok(());
         }
 
+        if self.frontend_async_file_loading && path.exists() {
+            #[cfg(not(test))]
+            {
+                self.request_file_open(path, focus_editor);
+                return Ok(());
+            }
+        }
+
         let id = self.editor.alloc_id();
         let buffer = if path.exists() {
             Buffer::from_path(id, path.clone())?
@@ -5447,6 +5482,78 @@ impl App {
             self.focus = Focus::Editor;
         }
         Ok(())
+    }
+
+    fn request_file_open(&mut self, path: PathBuf, focus_editor: bool) {
+        self.file_open_generation = self.file_open_generation.wrapping_add(1);
+        let generation = self.file_open_generation;
+        let buffer_id = self.editor.alloc_id();
+        let origin_buffer_id = self.editor.current().id;
+        self.pending_file_open_paths
+            .insert(path.clone(), generation);
+        self.status = format!("Loading {}…", path.display());
+
+        let tx = self.app_event_tx.clone();
+        std::thread::spawn(move || {
+            let result =
+                Buffer::from_path(buffer_id, path.clone()).map_err(|error| error.to_string());
+            let _ = tx.send(AppEvent::FileOpenReady {
+                generation,
+                buffer_id,
+                origin_buffer_id,
+                path,
+                result,
+            });
+        });
+        if focus_editor {
+            self.focus = Focus::Editor;
+        }
+    }
+
+    fn apply_file_open_result(
+        &mut self,
+        generation: u64,
+        buffer_id: usize,
+        origin_buffer_id: usize,
+        path: PathBuf,
+        result: std::result::Result<Buffer, String>,
+    ) -> bool {
+        if self.pending_file_open_paths.get(&path) != Some(&generation) {
+            return false;
+        }
+        self.pending_file_open_paths.remove(&path);
+        let activate = generation == self.file_open_generation
+            && self.editor.current().id == origin_buffer_id;
+        let buffer = match result {
+            Ok(buffer) => buffer,
+            Err(error) => {
+                if activate {
+                    self.status = format!("Open {} failed: {error}", path.display());
+                }
+                return activate;
+            }
+        };
+        if buffer.id != buffer_id || buffer.path.as_deref() != Some(path.as_path()) {
+            return false;
+        }
+
+        let index = if let Some(existing) = self.editor.find_buffer_by_path(&path) {
+            existing
+        } else {
+            self.editor.add_buffer(buffer)
+        };
+        if activate {
+            self.switch_current_buffer(index, true);
+            self.clear_selection();
+            self.ensure_lsp_for_current_path();
+            self.sync_current_lsp_open();
+            self.set_active_viewport_top(0);
+            self.set_active_viewport_left(0);
+            self.ensure_cursor_visible();
+            self.focus = Focus::Editor;
+            self.status = format!("Opened {}", path.display());
+        }
+        true
     }
 
     fn preview_find_path(&mut self, path: impl AsRef<Path>) -> Result<()> {

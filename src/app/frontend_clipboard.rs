@@ -21,6 +21,12 @@ struct PasteTarget {
 }
 
 impl App {
+    /// Open new files on a worker and install them through service events.
+    /// Terminal frontends keep their existing synchronous open behavior.
+    pub fn use_frontend_async_file_loading(&mut self) {
+        self.frontend_async_file_loading = true;
+    }
+
     /// Let a frontend provide bounded, asynchronous picker previews instead of
     /// opening a preview buffer from the app thread for each candidate change.
     pub fn use_frontend_file_previews(&mut self) {
