@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use crate::app::CommandId;
+use crate::app::{CommandId, MinibufferMode};
 use crate::editor::EditorState;
 
 /// Result of a bounded, nonblocking application service step.
@@ -33,12 +33,94 @@ pub struct PaneSnapshot {
     pub columns: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogicalMovement {
+    Left,
+    Right,
+    Up,
+    Down,
+    LineStart,
+    LineEnd,
+    WordLeft,
+    WordRight,
+    WordEndLeft,
+    WordEndRight,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrontendFocus {
+    Editor,
+    Minibuffer(MinibufferMode),
+    Calendar(MinibufferMode),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CandidateSnapshot {
+    pub label: String,
+    pub annotation: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MinibufferSnapshot {
+    pub mode: MinibufferMode,
+    pub prompt: String,
+    pub input: String,
+    pub cursor: usize,
+    pub selected: usize,
+    pub candidates: Vec<CandidateSnapshot>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MajorModeKind {
+    Text,
+    Dired,
+    Agenda,
+    GitStatus,
+    GitDiff,
+    GitBlame,
+    Terminal,
+    Keybindings,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VisibleModeSnapshot {
+    pub kind: MajorModeKind,
+    pub selected_row: usize,
+    pub row_count: usize,
+    pub location: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OverlaySnapshot {
+    pub leader_help: bool,
+    pub completion: bool,
+    pub hover: bool,
+    pub diagnostics: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrontendSnapshot {
+    pub current_buffer_id: usize,
+    pub text_revision: u64,
+    pub status: String,
+    pub focus: FrontendFocus,
+    pub panes: Vec<PaneSnapshot>,
+    pub minibuffer: Option<MinibufferSnapshot>,
+    pub overlays: OverlaySnapshot,
+    pub mode: VisibleModeSnapshot,
+}
+
 /// Inputs a frontend can deliver to shared application/domain code.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FrontendCommand {
     Execute(CommandId),
     /// A neutral key routed through the shared mode-aware input dispatcher.
     Key(crate::keys::KeyPress),
+    /// Logical editor movement, independent of frontend key encoding.
+    MoveCursor {
+        movement: LogicalMovement,
+        selecting: bool,
+    },
     InsertText(String),
     /// Pointer hit in the displayed revision, expressed as a Rope character offset.
     PlaceCursor {
@@ -103,6 +185,7 @@ pub enum FrontendEvent {
 /// decoding, clipboard dialogs, and terminal setup belong to each frontend.
 pub trait FrontendController {
     fn editor(&self) -> &EditorState;
+    fn snapshot(&self) -> FrontendSnapshot;
     fn dispatch(&mut self, command: FrontendCommand) -> Vec<FrontendEvent>;
 }
 
@@ -134,6 +217,52 @@ mod tests {
 
         FrontendController::dispatch(&mut app, FrontendCommand::Undo);
         assert_eq!(app.editor.current().text.to_string(), initial);
+    }
+
+    #[test]
+    fn logical_movement_updates_selection_without_reporting_text_mutation() {
+        let mut app = App::new().expect("app");
+        let buffer_id = app.editor.current().id;
+        app.editor.current_mut().replace_text("abc", false);
+        app.editor.current_mut().place_cursor(3, false);
+        let revision = app.editor.current().text_revision;
+
+        let events = FrontendController::dispatch(
+            &mut app,
+            FrontendCommand::MoveCursor {
+                movement: LogicalMovement::Left,
+                selecting: true,
+            },
+        );
+
+        assert_eq!(app.editor.current().cursor, 2);
+        assert_eq!(app.editor.current().primary_selection_range(), Some((2, 3)));
+        assert_eq!(app.editor.current().text_revision, revision);
+        assert!(events.contains(&FrontendEvent::RequestRedraw));
+        assert!(!events.iter().any(|event| matches!(event, FrontendEvent::BufferChanged { .. })));
+        let snapshot = FrontendController::snapshot(&app);
+        assert_eq!(snapshot.current_buffer_id, buffer_id);
+        assert_eq!(snapshot.mode.kind, MajorModeKind::Text);
+        assert_eq!(snapshot.mode.row_count, 1);
+    }
+
+    #[test]
+    fn frontend_snapshot_exposes_minibuffer_focus_and_overlay_state() {
+        let mut app = App::new().expect("app");
+        app.focus = crate::app::Focus::Minibuffer(MinibufferMode::Command);
+        app.minibuffer.prompt = "M-x ".into();
+        app.minibuffer.input = "save".into();
+        app.minibuffer.cursor = 4;
+        app.hover_overlay = Some(vec!["hover".into()]);
+
+        let snapshot = FrontendController::snapshot(&app);
+
+        assert_eq!(snapshot.focus, FrontendFocus::Minibuffer(MinibufferMode::Command));
+        let minibuffer = snapshot.minibuffer.expect("minibuffer snapshot");
+        assert_eq!(minibuffer.prompt, "M-x ");
+        assert_eq!(minibuffer.input, "save");
+        assert_eq!(minibuffer.cursor, 4);
+        assert!(snapshot.overlays.hover);
     }
 
     #[test]

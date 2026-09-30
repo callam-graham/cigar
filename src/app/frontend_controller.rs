@@ -1,10 +1,105 @@
 use super::App;
 use crate::editor::EditorState;
-use crate::frontend::{FrontendCommand, FrontendController, FrontendEvent};
+use crate::frontend::{
+    CandidateSnapshot, FrontendCommand, FrontendController, FrontendEvent, FrontendFocus,
+    FrontendSnapshot, LogicalMovement, MajorModeKind, MinibufferSnapshot, OverlaySnapshot,
+    VisibleModeSnapshot,
+};
 
 impl FrontendController for App {
     fn editor(&self) -> &EditorState {
         &self.editor
+    }
+
+    fn snapshot(&self) -> FrontendSnapshot {
+        use crate::editor::MajorMode;
+
+        let buffer = self.editor.current();
+        let (kind, row_count, location) = match &buffer.major_mode {
+            MajorMode::Text => (MajorModeKind::Text, buffer.text.len_lines(), buffer.path.clone()),
+            MajorMode::Dired(state) => (
+                MajorModeKind::Dired,
+                state.entries.len(),
+                Some(state.cwd.clone()),
+            ),
+            MajorMode::Agenda(state) => (
+                MajorModeKind::Agenda,
+                state.rows.len(),
+                Some(state.agenda_path.clone()),
+            ),
+            MajorMode::GitStatus(state) => (
+                MajorModeKind::GitStatus,
+                state.visible_row_indices.len(),
+                Some(state.repo_root.clone()),
+            ),
+            MajorMode::GitDiff(state) => (
+                MajorModeKind::GitDiff,
+                buffer.text.len_lines(),
+                Some(state.repo_root.clone()),
+            ),
+            MajorMode::GitBlame(state) => (
+                MajorModeKind::GitBlame,
+                state.rows.len(),
+                Some(state.source_path.clone()),
+            ),
+            MajorMode::Terminal(_) => (
+                MajorModeKind::Terminal,
+                buffer.text.len_lines(),
+                buffer.path.clone(),
+            ),
+            MajorMode::Keybindings(state) => (
+                MajorModeKind::Keybindings,
+                state.rows.len(),
+                None,
+            ),
+        };
+        let focus = match self.focus {
+            super::Focus::Editor => FrontendFocus::Editor,
+            super::Focus::Minibuffer(mode) => FrontendFocus::Minibuffer(mode),
+            super::Focus::Calendar(mode) => FrontendFocus::Calendar(mode),
+        };
+        let minibuffer = match focus {
+            FrontendFocus::Editor => None,
+            FrontendFocus::Minibuffer(mode) | FrontendFocus::Calendar(mode) => {
+                Some(MinibufferSnapshot {
+                    mode,
+                    prompt: self.minibuffer.prompt.clone(),
+                    input: self.minibuffer.input.clone(),
+                    cursor: self.minibuffer.cursor,
+                    selected: self.minibuffer.selected,
+                    candidates: self
+                        .minibuffer
+                        .candidates
+                        .iter()
+                        .map(|candidate| CandidateSnapshot {
+                            label: candidate.label.clone(),
+                            annotation: candidate.annotation.clone(),
+                        })
+                        .collect(),
+                })
+            }
+        };
+        FrontendSnapshot {
+            current_buffer_id: buffer.id,
+            text_revision: buffer.text_revision,
+            status: self.status.clone(),
+            focus,
+            panes: self.frontend_panes(),
+            minibuffer,
+            overlays: OverlaySnapshot {
+                leader_help: matches!(self.pending_input, super::PendingInput::LeaderHelp),
+                completion: self.completion_popup.is_some(),
+                hover: self.hover_overlay.is_some(),
+                diagnostics: self.diagnostics_panel
+                    || !self.current_inline_diagnostics().is_empty(),
+            },
+            mode: VisibleModeSnapshot {
+                kind,
+                selected_row: buffer.line_col().0,
+                row_count,
+                location,
+            },
+        }
     }
 
     fn dispatch(&mut self, command: FrontendCommand) -> Vec<FrontendEvent> {
@@ -79,6 +174,31 @@ impl FrontendController for App {
                 self.handle_key(key);
                 Ok(())
             }
+            FrontendCommand::MoveCursor {
+                movement,
+                selecting,
+            } => {
+                if matches!(self.focus, super::Focus::Editor)
+                    && !self.editor.current().is_terminal_mode()
+                    && self.editor.current().is_text_mode()
+                {
+                    let buffer = self.editor.current_mut();
+                    match movement {
+                        LogicalMovement::Left => buffer.move_left(selecting),
+                        LogicalMovement::Right => buffer.move_right(selecting),
+                        LogicalMovement::Up => buffer.move_vertical(-1, selecting),
+                        LogicalMovement::Down => buffer.move_vertical(1, selecting),
+                        LogicalMovement::LineStart => buffer.move_line_start(selecting),
+                        LogicalMovement::LineEnd => buffer.move_line_end(selecting),
+                        LogicalMovement::WordLeft => buffer.move_word_left(selecting),
+                        LogicalMovement::WordRight => buffer.move_word_right(selecting),
+                        LogicalMovement::WordEndLeft => buffer.move_word_end_left(selecting),
+                        LogicalMovement::WordEndRight => buffer.move_word_end_right(selecting),
+                    }
+                    self.ensure_cursor_visible();
+                }
+                Ok(())
+            }
             FrontendCommand::Execute(command) => {
                 self.run_command(command);
                 Ok(())
@@ -88,7 +208,10 @@ impl FrontendController for App {
                     self.editor.current_mut().replace_selections_with(&text);
                     self.on_current_buffer_changed();
                     self.ensure_cursor_visible();
-                    self.refresh_completion_popup_if_visible();
+                    // Committed text (including IME commits) can contain more
+                    // than one character, but completion state should follow
+                    // the same trigger/dismiss rules as ordinary text input.
+                    self.maybe_trigger_completion_popup(text.chars().last());
                 }
                 Ok(())
             }
