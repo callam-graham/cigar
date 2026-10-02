@@ -237,6 +237,10 @@ Syntax highlighting engine.
 - While a parse is in flight the window is rendered from the buffer's **current** text, reusing styled lines from the previous parse wherever a line is unchanged. Rendered text must always match the buffer; only styling is allowed to lag.
 - Buffers with no grammar (plain text) skip the worker entirely and render the window directly.
 - Converts highlight events into Ratatui `Text`/`Line`/`Span` for rendering.
+- Highlighted display lines strip CRLF carriage returns, including when CR and LF
+  arrive in separate source events. Never pass line-ending control characters to
+  terminal cells: a literal CR moves the physical cursor and corrupts diff updates.
+  Source-byte style ranges retain the original document offsets.
 
 ## Other Files
 - `Cargo.toml`: dependencies and crate metadata.

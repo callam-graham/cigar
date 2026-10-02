@@ -837,6 +837,11 @@ fn setup_json_config() -> Option<HighlightConfiguration> {
 fn push_segment(lines: &mut Vec<StyledLine>, segment: &str, style: Style) {
     let mut parts = segment.split('\n').peekable();
     while let Some(part) = parts.next() {
+        // CRLF's carriage return is a line terminator, not display text.
+        // Strip it even when the following LF arrives in a separate highlight
+        // event. Ratatui's Paragraph can otherwise store it as a cell and the
+        // backend prints a real CR, desynchronizing the physical cursor.
+        let part = part.strip_suffix('\r').unwrap_or(part);
         if !part.is_empty() {
             let span = StyledSpan::styled(part.to_string(), style);
             if let Some(last) = lines.last_mut() {
@@ -947,6 +952,81 @@ mod tests {
     use super::*;
     use crate::editor::Buffer;
     use crate::theme::default_theme;
+
+    #[test]
+    fn highlighted_crlf_can_cross_source_event_boundaries() {
+        let mut lines = vec![StyledLine::default()];
+        let style = Style::default().fg(default_theme().syntax.comment);
+        push_segment(&mut lines, "# comment", style);
+        push_segment(&mut lines, "\r", Style::default());
+        push_segment(&mut lines, "\nnext\r\n", Style::default());
+        assert_eq!(lines.len(), 3);
+        assert!(line_matches(&lines[0], "# comment"));
+        assert_eq!(lines[0].spans[0].style, style);
+        assert!(line_matches(&lines[1], "next"));
+        assert!(line_matches(&lines[2], ""));
+    }
+
+    #[test]
+    fn python_crlf_highlighting_matches_plain_and_lf_lines() {
+        let source = "import os\n\ndef greet(name):\n\treturn f'Hello {name}'\n";
+        let mut syntax = SyntaxEngine::new(default_theme());
+        let mut lf = Buffer::empty_for_path(90, PathBuf::from("lf.py"));
+        lf.text = Rope::from_str(source);
+        let mut crlf = Buffer::empty_for_path(91, PathBuf::from("crlf.PY"));
+        crlf.text = Rope::from_str(&source.replace('\n', "\r\n"));
+        syntax.request_buffer(&lf, Some("py"));
+        syntax.request_buffer(&crlf, Some("PY"));
+        syntax.wait_for_idle();
+
+        let lf_lines = syntax.highlight_buffer_lines(&lf, Some("py"), 0, 4);
+        let crlf_lines = syntax.highlight_buffer_lines(&crlf, Some("PY"), 0, 4);
+        assert_eq!(crlf_lines, lf_lines);
+        for (idx, line) in crlf_lines.iter().enumerate() {
+            assert!(line_matches(line, &expanded_line(&crlf, idx)));
+        }
+    }
+
+    #[cfg(feature = "terminal-frontend")]
+    #[test]
+    fn python_crlf_rendering_does_not_emit_carriage_returns() {
+        use ratatui::widgets::Paragraph;
+        use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect, text::Text};
+
+        let mut syntax = SyntaxEngine::new(default_theme());
+        let mut buffer = Buffer::empty_for_path(92, PathBuf::from("crlf.py"));
+        buffer.text = Rope::from_str("import os\r\nvalue = 123\r\n");
+        syntax.request_buffer(&buffer, Some("py"));
+        syntax.wait_for_idle();
+        let lines = syntax.highlight_buffer_lines(&buffer, Some("py"), 0, 2);
+        let mut output = Vec::<u8>::new();
+        let backend = CrosstermBackend::new(&mut output);
+        let mut terminal = Terminal::with_options(
+            backend,
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 40, 2)),
+            },
+        )
+        .expect("terminal");
+        terminal
+            .draw(|frame| {
+                frame.render_widget(
+                    Paragraph::new(Text::from(
+                        lines
+                            .into_iter()
+                            .map(ratatui::text::Line::from)
+                            .collect::<Vec<_>>(),
+                    )),
+                    frame.area(),
+                );
+            })
+            .expect("draw");
+        drop(terminal);
+        assert!(
+            !output.contains(&b'\r'),
+            "highlighted source must not inject cursor-moving carriage returns into terminal output"
+        );
+    }
 
     #[test]
     fn source_style_windows_preserve_unicode_and_tab_offsets() {

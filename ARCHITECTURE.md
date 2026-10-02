@@ -1,6 +1,6 @@
 # Cigar architecture
 
-Cigar 1.3.2 has one repository and two Cargo targets:
+Cigar 1.3.3 has one repository and two Cargo targets:
 
 - `cigar_core` is the shared Rust library. It exports editor buffers and state,
   application command identifiers, LSP/domain APIs, and the small
