@@ -398,6 +398,23 @@ fn dired_rename_minibuffer_supports_visible_cursor_navigation() {
     app.handle_key(key(Key::Left, KeyModifiers::NONE));
     assert_eq!(app.minibuffer.cursor, 3);
 
+    app.minibuffer.set_input("old-file.txt".to_string());
+    app.handle_key(key(Key::Home, KeyModifiers::NONE));
+    assert_eq!(app.minibuffer.cursor, 0);
+    app.handle_key(key(Key::Right, KeyModifiers::CONTROL));
+    assert_eq!(app.minibuffer.cursor, 4);
+    app.handle_key(key(Key::Right, KeyModifiers::CONTROL));
+    assert_eq!(app.minibuffer.cursor, 9);
+    app.handle_key(key(Key::Left, KeyModifiers::CONTROL));
+    assert_eq!(app.minibuffer.cursor, 4);
+    app.handle_key(key(Key::End, KeyModifiers::NONE));
+    assert_eq!(app.minibuffer.cursor, 12);
+
+    app.minibuffer.set_input("old.txt".to_string());
+    for _ in 0..4 {
+        app.handle_key(key(Key::Left, KeyModifiers::NONE));
+    }
+
     app.handle_key(key(Key::Char('-'), KeyModifiers::NONE));
     app.handle_key(key(Key::Char('2'), KeyModifiers::NONE));
     app.handle_key(key(Key::Enter, KeyModifiers::NONE));

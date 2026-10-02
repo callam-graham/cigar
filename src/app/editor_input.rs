@@ -144,6 +144,10 @@ enum MinibufferAction {
     Backspace,
     MoveLeft,
     MoveRight,
+    MoveWordLeft,
+    MoveWordRight,
+    MoveHome,
+    MoveEnd,
     MoveUp,
     MoveDown,
     TabComplete,
@@ -931,6 +935,10 @@ impl App {
             }
             MinibufferAction::MoveLeft => self.minibuffer.move_cursor_left(),
             MinibufferAction::MoveRight => self.minibuffer.move_cursor_right(),
+            MinibufferAction::MoveWordLeft => self.minibuffer.move_cursor_word_left(),
+            MinibufferAction::MoveWordRight => self.minibuffer.move_cursor_word_right(),
+            MinibufferAction::MoveHome => self.minibuffer.cursor = 0,
+            MinibufferAction::MoveEnd => self.minibuffer.set_cursor_to_end(),
             MinibufferAction::MoveUp => {
                 self.minibuffer.selected = self.minibuffer.selected.saturating_sub(1);
                 if Self::mode_uses_preview(mode) {

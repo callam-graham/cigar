@@ -575,6 +575,34 @@ impl MinibufferState {
         }
     }
 
+    fn move_cursor_word_left(&mut self) {
+        self.clamp_cursor();
+        let chars: Vec<char> = self.input.chars().collect();
+        let mut idx = self.cursor.saturating_sub(1);
+        while idx > 0 && !is_minibuffer_word_char(chars[idx]) {
+            idx -= 1;
+        }
+        while idx > 0 && is_minibuffer_word_char(chars[idx - 1]) {
+            idx -= 1;
+        }
+        self.cursor = idx;
+    }
+
+    fn move_cursor_word_right(&mut self) {
+        self.clamp_cursor();
+        let chars: Vec<char> = self.input.chars().collect();
+        let mut idx = self.cursor;
+        if idx < chars.len() && is_minibuffer_word_char(chars[idx]) {
+            while idx < chars.len() && is_minibuffer_word_char(chars[idx]) {
+                idx += 1;
+            }
+        }
+        while idx < chars.len() && !is_minibuffer_word_char(chars[idx]) {
+            idx += 1;
+        }
+        self.cursor = idx;
+    }
+
     pub(crate) fn cursor_byte_index(&self) -> usize {
         self.input
             .char_indices()
@@ -605,6 +633,10 @@ impl MinibufferState {
         self.input.drain(start..end);
         self.cursor -= 1;
     }
+}
+
+fn is_minibuffer_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
 }
 
 #[derive(Clone, Debug)]
