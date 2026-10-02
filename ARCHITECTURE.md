@@ -1,6 +1,6 @@
 # Cigar architecture
 
-Cigar 1.3.1 has one repository and two Cargo targets:
+Cigar 1.3.2 has one repository and two Cargo targets:
 
 - `cigar_core` is the shared Rust library. It exports editor buffers and state,
   application command identifiers, LSP/domain APIs, and the small
@@ -8,7 +8,7 @@ Cigar 1.3.1 has one repository and two Cargo targets:
   integration boundary.
 - `cigar` is the existing terminal binary. It consumes `cigar_core` and retains
   terminal setup, Crossterm/Ratatui rendering, embedded PTYs, keybindings, and
-  the `--health`, `--git-askpass`, and initial-path CLI behavior.
+  the `--help`, `--version`, `--health`, `--git-askpass`, and initial-path CLI behavior.
 
 Build and test the terminal editor with:
 
