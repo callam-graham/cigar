@@ -771,19 +771,18 @@ impl Buffer {
 
     pub fn move_left(&mut self, selecting: bool) {
         self.update_selection_for_motion(selecting);
-        self.cursor = self.cursor.saturating_sub(1);
+        self.cursor = previous_cursor_position(&self.text, self.cursor);
         for cursor in &mut self.secondary_cursors {
-            *cursor = cursor.saturating_sub(1);
+            *cursor = previous_cursor_position(&self.text, *cursor);
         }
         self.collapse_empty_selection();
     }
 
     pub fn move_right(&mut self, selecting: bool) {
         self.update_selection_for_motion(selecting);
-        let len = self.len_chars();
-        self.cursor = (self.cursor + 1).min(len);
+        self.cursor = next_cursor_position(&self.text, self.cursor);
         for cursor in &mut self.secondary_cursors {
-            *cursor = (*cursor + 1).min(len);
+            *cursor = next_cursor_position(&self.text, *cursor);
         }
         self.collapse_empty_selection();
     }
@@ -1115,7 +1114,7 @@ impl Buffer {
                 continue;
             }
 
-            let start = pos - 1;
+            let start = previous_cursor_position(&self.text, pos);
             let mut end = pos;
             if pos < len && is_matching_pair(self.text.char(start), self.text.char(pos)) {
                 end = pos + 1;
@@ -1147,7 +1146,7 @@ impl Buffer {
             if pos >= len {
                 continue;
             }
-            let mut end = pos + 1;
+            let mut end = next_cursor_position(&self.text, pos);
             if end < len && is_matching_pair(self.text.char(pos), self.text.char(end)) {
                 end += 1;
             }
@@ -1226,10 +1225,10 @@ impl Buffer {
             return 0;
         }
         let block = self.text.slice(block_start..block_end).to_string();
-        let copy = if block.ends_with('\n') {
+        let copy = if block.chars().last().is_some_and(is_line_break) {
             block
         } else {
-            format!("{block}\n")
+            format!("{block}{}", newline_at(&self.text, block_start))
         };
 
         self.record_undo_snapshot();
@@ -1248,11 +1247,11 @@ impl Buffer {
         let (first, last) = self.selected_line_span();
         let mut start = self.text.line_to_char(first);
         let end = self.text.line_to_char(last + 1);
-        let terminated = end > start && self.text.char(end - 1) == '\n';
+        let terminated = end > start && is_line_break(self.text.char(end - 1));
         if !terminated && first > 0 {
             // Final line of a file without a trailing newline: also drop the
             // newline that terminates the previous line.
-            start -= 1;
+            start = self.line_content_end(first - 1);
         }
         if end <= start {
             return 0;
@@ -1294,8 +1293,9 @@ impl Buffer {
 
         let mut contents = Vec::new();
         let mut terminators = Vec::new();
-        for line in region.split_inclusive('\n') {
-            let (content, terminator) = split_line_terminator(line);
+        for line_idx in region_first..=region_last {
+            let line = self.text.line(line_idx).to_string();
+            let (content, terminator) = split_line_terminator(&line);
             contents.push(content.to_string());
             terminators.push(terminator.to_string());
         }
@@ -1562,15 +1562,7 @@ impl Buffer {
     }
 
     fn line_content_end(&self, line: usize) -> usize {
-        let start = self.text.line_to_char(line);
-        let mut end = self.text.line_to_char(line + 1);
-        if end > start && self.text.char(end - 1) == '\n' {
-            end -= 1;
-            if end > start && self.text.char(end - 1) == '\r' {
-                end -= 1;
-            }
-        }
-        end
+        line_content_end(&self.text, line)
     }
 
     fn matches_at(&self, idx: usize, needle: &str) -> bool {
@@ -1701,11 +1693,7 @@ impl Buffer {
         if cursor == len {
             let line = self.text.len_lines().saturating_sub(1);
             let start = self.text.line_to_char(line);
-            let end = self.text.line_to_char(line + 1);
-            let mut max_col = end.saturating_sub(start);
-            if end > start && self.text.char(end.saturating_sub(1)) == '\n' {
-                max_col = max_col.saturating_sub(1);
-            }
+            let max_col = self.line_content_end(line).saturating_sub(start);
             return (line, max_col);
         }
 
@@ -1964,7 +1952,7 @@ impl Buffer {
         let search_start = (cursor + 1).min(line_end);
         for idx in search_start..line_end {
             let ch = self.text.char(idx);
-            if ch == '\n' {
+            if is_line_break(ch) {
                 break;
             }
             if ch == target {
@@ -2096,11 +2084,7 @@ impl Buffer {
     fn char_index_for_line_col(&self, line: usize, col: usize) -> usize {
         let line = line.min(self.text.len_lines().saturating_sub(1));
         let start = self.text.line_to_char(line);
-        let end = self.text.line_to_char(line + 1);
-        let mut max_col = end.saturating_sub(start);
-        if end > start && self.text.char(end.saturating_sub(1)) == '\n' {
-            max_col = max_col.saturating_sub(1);
-        }
+        let max_col = self.line_content_end(line).saturating_sub(start);
         start + col.min(max_col)
     }
 
@@ -2110,7 +2094,7 @@ impl Buffer {
         let end = self.text.line_to_char(line + 1);
         for idx in start..end {
             let ch = self.text.char(idx);
-            if ch == '\n' || ch == '\r' {
+            if is_line_break(ch) {
                 break;
             }
             if ch != ' ' && ch != '\t' {
@@ -2469,14 +2453,14 @@ fn line_is_blank(text: &Rope, line: usize) -> bool {
 /// ropey report one extra empty line, which structural line moves must ignore.
 fn last_content_line(text: &Rope) -> usize {
     let lines = text.len_lines();
-    if lines > 1 && text.len_chars() > 0 && text.char(text.len_chars() - 1) == '\n' {
+    if lines > 1 && text.len_chars() > 0 && is_line_break(text.char(text.len_chars() - 1)) {
         lines - 2
     } else {
         lines.saturating_sub(1)
     }
 }
 
-/// Splits one `split_inclusive('\n')` chunk into its content and terminator.
+/// Splits one Rope line into its content and terminator.
 fn split_line_terminator(line: &str) -> (&str, &str) {
     if let Some(rest) = line.strip_suffix('\n') {
         match rest.strip_suffix('\r') {
@@ -2484,7 +2468,10 @@ fn split_line_terminator(line: &str) -> (&str, &str) {
             None => (rest, &line[rest.len()..]),
         }
     } else {
-        (line, "")
+        match line.chars().last().filter(|ch| is_line_break(*ch)) {
+            Some(ch) => line.split_at(line.len() - ch.len_utf8()),
+            None => (line, ""),
+        }
     }
 }
 
@@ -2525,21 +2512,79 @@ fn newline_insert(
     }
 }
 
+fn previous_cursor_position(text: &Rope, pos: usize) -> usize {
+    let previous = pos.saturating_sub(1);
+    if previous > 0 && text.char(previous) == '\n' && text.char(previous - 1) == '\r' {
+        previous - 1
+    } else {
+        previous
+    }
+}
+
+fn next_cursor_position(text: &Rope, pos: usize) -> usize {
+    let next = (pos + 1).min(text.len_chars());
+    if next < text.len_chars() && text.char(pos) == '\r' && text.char(next) == '\n' {
+        next + 1
+    } else {
+        next
+    }
+}
+
+/// Line break characters recognized by Rope's default Unicode-line support.
+pub(crate) fn is_line_break(ch: char) -> bool {
+    matches!(
+        ch,
+        '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+/// End of display content, excluding the Rope line's terminator.
+pub(crate) fn line_content_end(text: &Rope, line: usize) -> usize {
+    let start = text.line_to_char(line);
+    let mut end = text.line_to_char(line + 1);
+    if end > start && is_line_break(text.char(end - 1)) {
+        let last = text.char(end - 1);
+        end -= 1;
+        if last == '\n' && end > start && text.char(end - 1) == '\r' {
+            end -= 1;
+        }
+    }
+    end
+}
+
+/// Use the current line's ending, or the previous line's at an unterminated EOF.
+/// This is bounded to two Rope lines rather than scanning the document.
+fn newline_at(text: &Rope, pos: usize) -> &'static str {
+    let line = text.char_to_line(pos.min(text.len_chars()));
+    for idx in [line, line.saturating_sub(1)] {
+        let end = text.line_to_char(idx + 1);
+        let content_end = line_content_end(text, idx);
+        if end - content_end == 2 {
+            return "\r\n";
+        }
+        if end > content_end {
+            return match text.char(content_end) {
+                '\r' => "\r",
+                '\u{b}' => "\u{b}",
+                '\u{c}' => "\u{c}",
+                '\u{85}' => "\u{85}",
+                '\u{2028}' => "\u{2028}",
+                '\u{2029}' => "\u{2029}",
+                _ => "\n",
+            };
+        }
+    }
+    "\n"
+}
+
 fn markdown_bullet_newline(text: &Rope, pos: usize) -> Option<NewlineEdit> {
     let len = text.len_chars();
     let pos = pos.min(len);
-    let line = if len == 0 {
-        0
-    } else {
-        text.char_to_line(pos.min(len.saturating_sub(1)))
-    };
+    let line = text.char_to_line(pos);
     let line_start = text.line_to_char(line);
     let line_end = text.line_to_char(line + 1);
-    let line_content_end = if line_end > line_start && text.char(line_end - 1) == '\n' {
-        line_end - 1
-    } else {
-        line_end
-    };
+    let line_content_end = line_content_end(text, line);
+    let newline = newline_at(text, pos);
     let line_content = text.slice(line_start..line_content_end).to_string();
     let trimmed = line_content.trim();
     let Some(rest) = trimmed.strip_prefix('-') else {
@@ -2568,22 +2613,22 @@ fn markdown_bullet_newline(text: &Rope, pos: usize) -> Option<NewlineEdit> {
                 start: line_start,
                 end: line_content_end,
                 insert: String::new(),
-                cursor_offset: 1,
+                cursor_offset: line_end - line_content_end,
             });
         }
         return Some(NewlineEdit {
             start: line_start,
             end: line_content_end,
-            insert: "\n".to_string(),
-            cursor_offset: 1,
+            insert: newline.to_string(),
+            cursor_offset: newline.chars().count(),
         });
     }
 
     let indent = leading_whitespace(&line_content);
     let insert = if let Some((marker, _)) = todo_marker {
-        format!("\n{indent}- {marker} ")
+        format!("{newline}{indent}- {marker} ")
     } else {
-        format!("\n{indent}- ")
+        format!("{newline}{indent}- ")
     };
     let cursor_offset = insert.chars().count();
     Some(NewlineEdit {
@@ -2601,15 +2646,11 @@ fn smart_indent_insert(
     preferred_indent_unit: Option<&str>,
 ) -> String {
     if !smart_indent {
-        return "\n".to_string();
+        return newline_at(text, pos).to_string();
     }
     let len = text.len_chars();
     let pos = pos.min(len);
-    let line = if len == 0 {
-        0
-    } else {
-        text.char_to_line(pos.min(len.saturating_sub(1)))
-    };
+    let line = text.char_to_line(pos);
     let line_start = text.line_to_char(line);
     let line_end = text.line_to_char(line + 1);
     let before = text.slice(line_start..pos).to_string();
@@ -2636,7 +2677,7 @@ fn smart_indent_insert(
     } else if closes_block {
         indent = dedent_once(&indent, &indent_unit);
     }
-    format!("\n{indent}")
+    format!("{}{indent}", newline_at(text, pos))
 }
 
 fn leading_whitespace(input: &str) -> String {
@@ -3174,5 +3215,85 @@ mod tests {
         let (count, uncommented) = b.toggle_comment_lines("// ", "");
         assert_eq!((count, uncommented), (2, false));
         assert_eq!(b.text.to_string(), "// // a\n// b\n");
+    }
+
+    #[test]
+    fn crlf_motion_and_deletion_treat_the_ending_as_one_unit() {
+        let mut b = buffer_with("one\r\ntwo\r\n");
+        b.set_cursor_line_col(0, usize::MAX);
+        assert_eq!(b.cursor, 3, "End must stop before CRLF");
+        b.move_right(false);
+        assert_eq!(b.line_col(), (1, 0));
+        b.move_left(false);
+        assert_eq!(b.cursor, 3);
+        b.set_cursor_line_col(1, 0);
+        b.backspace();
+        assert_eq!(b.text.to_string(), "onetwo\r\n");
+        assert_eq!(b.cursor, 3);
+        b.undo();
+        b.set_cursor_line_col(0, usize::MAX);
+        b.delete_forward();
+        assert_eq!(b.text.to_string(), "onetwo\r\n");
+        assert_eq!(b.cursor, 3);
+    }
+
+    #[test]
+    fn crlf_vertical_and_secondary_motion_clamps_before_terminators() {
+        let mut b = buffer_with("long line\r\nx\r\nlast\r\n");
+        b.set_cursor_line_col(0, 8);
+        b.move_vertical(1, false);
+        assert_eq!(b.line_col(), (1, 1));
+        b.add_cursor_below();
+        b.move_line_end(false);
+        assert_eq!(b.line_col(), (1, 1));
+        assert_eq!(b.line_col_for_cursor(b.secondary_cursors()[0]), (2, 4));
+        b.move_right(true);
+        assert_eq!(b.line_col(), (2, 0));
+        assert_eq!(b.line_col_for_cursor(b.secondary_cursors()[0]), (3, 0));
+        assert_eq!(
+            b.text_range(b.selection_ranges()[0].0, b.selection_ranges()[0].1),
+            "\r\n"
+        );
+    }
+
+    #[test]
+    fn crlf_enter_and_structural_edits_preserve_line_endings() {
+        let mut b = buffer_with("if ready:\r\n    work()\r\nlast");
+        b.set_cursor_line_col(0, usize::MAX);
+        b.insert_newline_with_smart_indent(true, Some("    "), false);
+        assert_eq!(
+            b.text.to_string(),
+            "if ready:\r\n    \r\n    work()\r\nlast"
+        );
+        assert_eq!(b.line_col(), (1, 4));
+        b.undo();
+        b.set_cursor_line_col(1, 4);
+        assert!(b.move_lines(-1));
+        assert_eq!(b.text.to_string(), "    work()\r\nif ready:\r\nlast");
+        assert_eq!(b.line_col(), (0, 4));
+        assert!(b.move_lines(1));
+        assert_eq!(b.text.to_string(), "if ready:\r\n    work()\r\nlast");
+        b.set_cursor_line_col(2, 0);
+        b.duplicate_lines();
+        assert_eq!(
+            b.text.to_string(),
+            "if ready:\r\n    work()\r\nlast\r\nlast"
+        );
+        b.delete_lines();
+        assert_eq!(b.text.to_string(), "if ready:\r\n    work()\r\nlast");
+        b.delete_lines();
+        assert_eq!(b.text.to_string(), "if ready:\r\n    work()");
+    }
+
+    #[test]
+    fn crlf_markdown_enter_continues_and_exits_bullets() {
+        let mut b = buffer_with("- task\r\n- \r\nnext\r\n");
+        b.set_cursor_line_col(0, usize::MAX);
+        b.insert_newline_with_smart_indent(true, None, true);
+        assert_eq!(b.text.to_string(), "- task\r\n- \r\n- \r\nnext\r\n");
+        assert_eq!(b.line_col(), (1, 2));
+        b.insert_newline_with_smart_indent(true, None, true);
+        assert_eq!(b.text.to_string(), "- task\r\n\r\n- \r\nnext\r\n");
+        assert_eq!(b.line_col(), (2, 0));
     }
 }

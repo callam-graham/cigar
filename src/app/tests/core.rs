@@ -2419,6 +2419,57 @@ fn ctrl_alt_z_comments_current_python_line_with_hash() {
 }
 
 #[test]
+fn crlf_comment_and_avy_keep_typing_on_the_target_line() {
+    let mut app = App::new().expect("app");
+    app.editor.current_mut().path = Some(PathBuf::from("windows.PY"));
+    app.editor.current_mut().text = Rope::from_str("first\r\n    second\rthird\r\n");
+    app.editor.current_mut().set_cursor_line_col(1, 4);
+    app.update_pane_viewport_size(0, 10, 78);
+    app.handle_key(key(
+        Key::Char('z'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ));
+    assert_eq!(app.editor.current().line_col(), (1, 6));
+    app.handle_key(key(Key::Char('X'), KeyModifiers::NONE));
+    assert_eq!(
+        app.editor.current().text.to_string(),
+        "first\r\n    # Xsecond\rthird\r\n"
+    );
+
+    app.handle_key(key(Key::Char(';'), KeyModifiers::ALT));
+    app.handle_key(key(Key::Char('t'), KeyModifiers::NONE));
+    let target = app
+        .filtered_jump_targets()
+        .into_iter()
+        .find(|target| target.line == 2)
+        .expect("third line");
+    for ch in target.hint.chars() {
+        app.handle_key(key(Key::Char(ch), KeyModifiers::NONE));
+    }
+    assert_eq!(app.editor.current().line_col(), (2, 0));
+    app.handle_key(key(Key::Char('Y'), KeyModifiers::NONE));
+    assert_eq!(
+        app.editor.current().text.to_string(),
+        "first\r\n    # Xsecond\rYthird\r\n"
+    );
+    let buffer = app.editor.current();
+    app.syntax.request_buffer(buffer, Some("PY"));
+    app.syntax.wait_for_idle();
+    let mut terminal = Terminal::new(TestBackend::new(80, 12)).expect("terminal");
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .expect("draw");
+    let row = terminal.backend().buffer().content[160..240]
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(
+        row.contains("Ythird"),
+        "the visible third row must match the typing target: {row:?}"
+    );
+}
+
+#[test]
 fn comment_current_line_is_available_from_the_command_picker() {
     let mut app = App::new().expect("app");
     app.handle_key(key(Key::F(4), KeyModifiers::NONE));

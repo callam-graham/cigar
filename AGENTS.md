@@ -156,6 +156,10 @@ Editor data model and editing semantics.
 
 - Defines `EditorState` (buffer list/current buffer) and `Buffer`.
 - Owns text content (`ropey::Rope`), cursor model, undo/redo snapshots.
+- CRLF is one navigation/deletion unit. End and vertical movement clamp before
+  the complete line terminator. Enter (including Markdown bullets) and duplicate
+  line separators preserve the local ending, checking at most two Rope lines.
+  Deleting the unterminated final line removes the preceding complete terminator.
 - Defines major-mode data model:
   - `MajorMode::Text`
   - `MajorMode::Dired(DiredState)`
@@ -237,9 +241,10 @@ Syntax highlighting engine.
 - While a parse is in flight the window is rendered from the buffer's **current** text, reusing styled lines from the previous parse wherever a line is unchanged. Rendered text must always match the buffer; only styling is allowed to lag.
 - Buffers with no grammar (plain text) skip the worker entirely and render the window directly.
 - Converts highlight events into Ratatui `Text`/`Line`/`Span` for rendering.
-- Highlighted display lines strip CRLF carriage returns, including when CR and LF
-  arrive in separate source events. Never pass line-ending control characters to
-  terminal cells: a literal CR moves the physical cursor and corrupts diff updates.
+- Highlighted and fallback display lines use Rope's line-break semantics, including
+  standalone CR and CRLF split across source events. Never pass line-ending control
+  characters to terminal cells: a literal CR moves the physical cursor and corrupts
+  diff updates. Rendered row indices must match editor/jump logical row indices.
   Source-byte style ranges retain the original document offsets.
 
 ## Other Files

@@ -505,13 +505,11 @@ fn drop_superseded(queue: &mut VecDeque<HighlightJob>) {
     *queue = kept;
 }
 
-/// Splits `source` into unstyled lines the way a plain-text render would show
-/// it, matching `str::lines` semantics (an empty string is one empty line).
+/// Split unstyled source using the same line breaks as Rope and highlighted text.
 fn plain_lines(source: &str) -> Vec<StyledLine> {
-    if source.is_empty() {
-        return vec![StyledLine::raw("")];
-    }
-    source.lines().map(StyledLine::raw).collect()
+    let mut lines = vec![StyledLine::default()];
+    push_segment(&mut lines, source, Style::default(), &mut false);
+    lines
 }
 
 /// Returns `None` when the parse was cancelled because a newer revision arrived.
@@ -539,6 +537,7 @@ fn highlight_source(
 
     let mut style_stack = vec![Style::default()];
     let mut lines: Vec<StyledLine> = vec![StyledLine::default()];
+    let mut after_cr = false;
     let mut spans = Vec::new();
 
     for event in events {
@@ -554,7 +553,7 @@ fn highlight_source(
             }
             Ok(HighlightEvent::Source { start, end }) => {
                 let style = *style_stack.last().unwrap_or(&Style::default());
-                push_segment(&mut lines, &source[start..end], style);
+                push_segment(&mut lines, &source[start..end], style, &mut after_cr);
                 if style != Style::default() && start < end {
                     spans.push(ByteStyleSpan { start, end, style });
                 }
@@ -587,7 +586,7 @@ fn expanded_line(buffer: &Buffer, line: usize) -> String {
     let mut visual_col = 0usize;
     for ch in raw.chars() {
         match ch {
-            '\n' | '\r' => break,
+            ch if crate::editor::is_line_break(ch) => break,
             '\t' => {
                 let width = (TAB_WIDTH - (visual_col % TAB_WIDTH)).max(1);
                 out.extend(std::iter::repeat_n(' ', width));
@@ -834,23 +833,31 @@ fn setup_json_config() -> Option<HighlightConfiguration> {
     Some(config)
 }
 
-fn push_segment(lines: &mut Vec<StyledLine>, segment: &str, style: Style) {
-    let mut parts = segment.split('\n').peekable();
-    while let Some(part) = parts.next() {
-        // CRLF's carriage return is a line terminator, not display text.
-        // Strip it even when the following LF arrives in a separate highlight
-        // event. Ratatui's Paragraph can otherwise store it as a cell and the
-        // backend prints a real CR, desynchronizing the physical cursor.
-        let part = part.strip_suffix('\r').unwrap_or(part);
-        if !part.is_empty() {
-            let span = StyledSpan::styled(part.to_string(), style);
-            if let Some(last) = lines.last_mut() {
-                last.spans.push(span);
+fn push_segment(lines: &mut Vec<StyledLine>, segment: &str, style: Style, after_cr: &mut bool) {
+    let mut start = 0;
+    for (idx, ch) in segment.char_indices() {
+        if crate::editor::is_line_break(ch) {
+            if start < idx {
+                lines
+                    .last_mut()
+                    .expect("initial line")
+                    .spans
+                    .push(StyledSpan::styled(segment[start..idx].to_string(), style));
             }
+            // Rope counts CRLF as one break, even across highlight events.
+            if ch != '\n' || !*after_cr {
+                lines.push(StyledLine::default());
+            }
+            start = idx + ch.len_utf8();
         }
-        if parts.peek().is_some() {
-            lines.push(StyledLine::default());
-        }
+        *after_cr = ch == '\r';
+    }
+    if start < segment.len() {
+        lines
+            .last_mut()
+            .expect("initial line")
+            .spans
+            .push(StyledSpan::styled(segment[start..].to_string(), style));
     }
 }
 
@@ -957,14 +964,38 @@ mod tests {
     fn highlighted_crlf_can_cross_source_event_boundaries() {
         let mut lines = vec![StyledLine::default()];
         let style = Style::default().fg(default_theme().syntax.comment);
-        push_segment(&mut lines, "# comment", style);
-        push_segment(&mut lines, "\r", Style::default());
-        push_segment(&mut lines, "\nnext\r\n", Style::default());
+        let mut after_cr = false;
+        push_segment(&mut lines, "# comment", style, &mut after_cr);
+        push_segment(&mut lines, "\r", Style::default(), &mut after_cr);
+        push_segment(&mut lines, "\nnext\r\n", Style::default(), &mut after_cr);
         assert_eq!(lines.len(), 3);
         assert!(line_matches(&lines[0], "# comment"));
         assert_eq!(lines[0].spans[0].style, style);
         assert!(line_matches(&lines[1], "next"));
         assert!(line_matches(&lines[2], ""));
+    }
+
+    #[test]
+    fn highlighted_mixed_line_endings_match_rope_rows() {
+        let mut syntax = SyntaxEngine::new(default_theme());
+        let mut buffer = Buffer::empty_for_path(93, PathBuf::from("mixed.PY"));
+        buffer.text =
+            Rope::from_str("first = 1\r\nsecond = 2\rthird = 3\nfourth = 4\u{2028}last = 5");
+        syntax.request_buffer(&buffer, Some("PY"));
+        syntax.wait_for_idle();
+        let lines = syntax.highlight_buffer_lines(&buffer, Some("PY"), 0, buffer.line_count());
+        assert_eq!(lines.len(), buffer.line_count());
+        for (idx, line) in lines.iter().enumerate() {
+            assert!(
+                line_matches(line, &expanded_line(&buffer, idx)),
+                "row {idx}"
+            );
+            assert!(
+                line.spans
+                    .iter()
+                    .all(|span| !span.text.chars().any(crate::editor::is_line_break))
+            );
+        }
     }
 
     #[test]

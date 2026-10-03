@@ -101,8 +101,8 @@ pub(super) fn fuzzy_match_score(candidate: &str, input: &str) -> Option<usize> {
 pub(super) fn line_col_to_char(text: &Rope, line: usize, col: usize) -> usize {
     let line = line.min(text.len_lines().saturating_sub(1));
     let line_start = text.line_to_char(line);
-    let line_end = text.line_to_char(line + 1);
-    (line_start + col).min(line_end)
+    let line_end = crate::editor::line_content_end(text, line);
+    line_start.saturating_add(col).min(line_end)
 }
 
 pub(super) fn char_col_to_utf16_col(text: &Rope, line: usize, col: usize) -> usize {
@@ -113,7 +113,7 @@ pub(super) fn char_col_to_utf16_col(text: &Rope, line: usize, col: usize) -> usi
     let mut utf16_col = 0usize;
     for idx in line_start..(line_start + max_col) {
         let ch = text.char(idx);
-        if ch == '\n' || ch == '\r' {
+        if crate::editor::is_line_break(ch) {
             break;
         }
         utf16_col += ch.len_utf16();
@@ -129,7 +129,7 @@ pub(super) fn utf16_col_to_char_col(text: &Rope, line: usize, utf16_col: usize) 
     let mut char_col = 0usize;
     for idx in line_start..line_end {
         let ch = text.char(idx);
-        if ch == '\n' || ch == '\r' {
+        if crate::editor::is_line_break(ch) {
             break;
         }
         let next = cur_utf16 + ch.len_utf16();

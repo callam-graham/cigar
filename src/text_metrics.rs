@@ -12,7 +12,7 @@ pub(crate) fn char_col_to_screen_col(buffer: &Buffer, line: usize, char_col: usi
     let mut out = 0usize;
     for idx in start..stop {
         let ch = buffer.text.char(idx);
-        if ch == '\n' || ch == '\r' {
+        if crate::editor::is_line_break(ch) {
             break;
         }
         out += display_width(ch, out);
