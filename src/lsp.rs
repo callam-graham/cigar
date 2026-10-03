@@ -11,13 +11,16 @@ use ropey::Rope;
 use serde_json::{Value, json};
 use url::Url;
 
+mod client;
+pub use client::LspManager;
+
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Replies are polled every loop iteration, so anything this far back belongs to
 /// a request that was abandoned and will never be collected.
 const MAX_RESPONSE_BACKLOG: usize = 64;
 
 #[derive(Debug, Default)]
-pub struct LspManager {
+struct LspTransport {
     session: Option<LspSession>,
     last_error: Option<String>,
     response_backlog: VecDeque<Value>,
@@ -26,16 +29,7 @@ pub struct LspManager {
     /// Bumped whenever the server publishes new diagnostics, so callers can tell
     /// the set is unchanged without re-fetching and comparing it every frame.
     diagnostics_revision: u64,
-    #[cfg(test)]
-    mock_goto_definition: Option<Result<Option<GotoLocation>, String>>,
-    #[cfg(test)]
-    /// Holds a `Rope` rather than a `String` so the test hook stays O(1) and does
-    /// not distort what benchmarks measure on the keypress path.
-    last_did_change: Option<(PathBuf, i32, Rope)>,
-    #[cfg(test)]
-    last_content_changes: Option<Value>,
-    #[cfg(test)]
-    last_did_close: Option<PathBuf>,
+    cancellation: Option<(std::sync::Arc<std::sync::atomic::AtomicU64>, u64)>,
 }
 
 /// How the server wants document updates delivered. Sending incremental changes
@@ -64,6 +58,23 @@ struct LspSession {
     /// the filesystem, and edits keep using the URI sent in didOpen.
     document_uris: HashMap<PathBuf, String>,
     sync_kind: TextSyncKind,
+    reader_thread: Option<thread::JoinHandle<()>>,
+    writer_thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for LspSession {
+    fn drop(&mut self) {
+        // Also covers a failed/cancelled initialize, before the transport owns
+        // the session. Never leave that partially initialized process running.
+        let _ = self.tx.send(WriterMessage::Shutdown);
+        terminate_child(&mut self.child);
+        if let Some(handle) = self.reader_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.writer_thread.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -112,30 +123,14 @@ pub struct InlayHintItem {
     pub padding_right: bool,
 }
 
-impl LspManager {
-    pub fn current_command(&self) -> Option<&str> {
-        self.session
-            .as_ref()
-            .map(|session| session.command.as_str())
-    }
-
+impl LspTransport {
     pub fn health_check(&self) -> String {
         let checks = [("Rust", "rust-analyzer"), ("Python", "pylsp")];
         let mut lines = Vec::new();
         for (lang, cmd) in checks {
-            lines.push(command_health_line(lang, cmd));
+            lines.push(command_health_line(lang, cmd, self.cancellation.as_ref()));
         }
         lines.join(" | ")
-    }
-
-    pub fn status_brief(&self) -> String {
-        if let Some(session) = &self.session {
-            return format!("LSP: {}", session.command);
-        }
-        if let Some(err) = &self.last_error {
-            return format!("LSP: stopped ({err})");
-        }
-        "LSP: stopped".to_string()
     }
 
     pub fn start(&mut self, command: String, root: &Path) -> Result<String, String> {
@@ -160,8 +155,8 @@ impl LspManager {
             .take()
             .ok_or_else(|| "Could not open LSP stdout".to_string())?;
 
-        let rx = spawn_reader(stdout);
-        let (tx, error_rx) = spawn_writer(stdin);
+        let (rx, reader_thread) = spawn_reader(stdout);
+        let (tx, error_rx, writer_thread) = spawn_writer(stdin);
 
         let mut session = LspSession {
             child,
@@ -174,6 +169,8 @@ impl LspManager {
             open_docs: HashMap::new(),
             document_uris: HashMap::new(),
             sync_kind: TextSyncKind::Full,
+            reader_thread: Some(reader_thread),
+            writer_thread: Some(writer_thread),
         };
 
         let id = session.next_id;
@@ -217,6 +214,7 @@ impl LspManager {
             &mut self.notification_backlog,
             id,
             REQUEST_TIMEOUT,
+            self.cancellation.as_ref(),
         )?;
         session.sync_kind = parse_text_sync_kind(&initialize_result);
         send_notification(&session.tx, "initialized", json!({}))?;
@@ -267,13 +265,26 @@ impl LspManager {
             changed = true;
         }
         let mut inbox = Vec::new();
+        let mut disconnected = false;
         if let Some(session) = &mut self.session {
-            while let Ok(message) = session.rx.try_recv() {
-                inbox.push(message);
+            loop {
+                match session.rx.try_recv() {
+                    Ok(message) => inbox.push(message),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
             }
         }
         for message in inbox {
             self.process_incoming(message);
+            changed = true;
+        }
+        if disconnected {
+            self.stop_session();
+            self.last_error = Some("LSP connection closed".into());
             changed = true;
         }
         changed
@@ -316,10 +327,6 @@ impl LspManager {
     }
 
     pub fn did_change(&mut self, path: &Path, version: i32, text: &Rope) {
-        #[cfg(test)]
-        {
-            self.last_did_change = Some((path.to_path_buf(), version, text.clone()));
-        }
         let Some(session) = self.session.as_mut() else {
             return;
         };
@@ -334,11 +341,6 @@ impl LspManager {
         let Some(content_changes) = content_changes(session.sync_kind, previous, text) else {
             return;
         };
-
-        #[cfg(test)]
-        {
-            self.last_content_changes = Some(content_changes.clone());
-        }
 
         if let Err(err) = send_notification(
             &session.tx,
@@ -360,17 +362,15 @@ impl LspManager {
     }
 
     pub fn did_close(&mut self, path: &Path) {
-        #[cfg(test)]
-        {
-            self.last_did_close = Some(path.to_path_buf());
-        }
         let uri = self
             .session
             .as_ref()
             .and_then(|session| session.document_uris.get(path))
             .cloned()
             .unwrap_or_else(|| path_to_uri(path));
-        self.diagnostics.remove(&uri);
+        if self.diagnostics.remove(&uri).is_some() {
+            self.diagnostics_revision = self.diagnostics_revision.wrapping_add(1);
+        }
 
         let Some(session) = self.session.as_mut() else {
             return;
@@ -418,20 +418,18 @@ impl LspManager {
         }
     }
 
-    pub fn goto_definition(
+    pub fn request_definition(
         &mut self,
         path: &Path,
         line: usize,
         col: usize,
-    ) -> Result<Option<GotoLocation>, String> {
-        #[cfg(test)]
-        if let Some(result) = self.mock_goto_definition.clone() {
-            return result;
-        }
+    ) -> Result<i64, String> {
         let Some(session) = self.session.as_mut() else {
             return Err("LSP is not running".to_string());
         };
-        let uri = path_to_uri(path);
+        let Some(uri) = session.document_uris.get(path).cloned() else {
+            return Err("Current file not opened with LSP".into());
+        };
         if !session.open_docs.contains_key(&uri) {
             return Err("Current file not opened with LSP".to_string());
         }
@@ -449,29 +447,16 @@ impl LspManager {
             }),
         )?;
 
-        let response = wait_for_response(
-            session,
-            &mut self.response_backlog,
-            &mut self.notification_backlog,
-            id,
-            REQUEST_TIMEOUT,
-        )?;
-        let Some(result) = response.get("result") else {
-            return Ok(None);
-        };
-        Ok(parse_goto_result(result))
+        Ok(id)
     }
 
-    pub fn hover(
-        &mut self,
-        path: &Path,
-        line: usize,
-        col: usize,
-    ) -> Result<Option<String>, String> {
+    pub fn request_hover(&mut self, path: &Path, line: usize, col: usize) -> Result<i64, String> {
         let Some(session) = self.session.as_mut() else {
             return Err("LSP is not running".to_string());
         };
-        let uri = path_to_uri(path);
+        let Some(uri) = session.document_uris.get(path).cloned() else {
+            return Err("Current file not opened with LSP".into());
+        };
         if !session.open_docs.contains_key(&uri) {
             return Err("Current file not opened with LSP".to_string());
         }
@@ -487,17 +472,20 @@ impl LspManager {
                 "position": { "line": line, "character": col }
             }),
         )?;
-        let response = wait_for_response(
-            session,
-            &mut self.response_backlog,
-            &mut self.notification_backlog,
-            id,
-            REQUEST_TIMEOUT,
-        )?;
-        let Some(result) = response.get("result") else {
-            return Ok(None);
-        };
-        Ok(parse_hover_result(result))
+        Ok(id)
+    }
+
+    fn poll_response(&mut self, id: i64) -> Option<Result<Value, String>> {
+        let index = self
+            .response_backlog
+            .iter()
+            .position(|message| message.get("id").and_then(Value::as_i64) == Some(id))?;
+        let message = self.response_backlog.remove(index)?;
+        Some(if let Some(error) = message.get("error") {
+            Err(format!("LSP request failed: {error}"))
+        } else {
+            Ok(message.get("result").cloned().unwrap_or(Value::Null))
+        })
     }
 
     /// Sends a completion request and returns its id. Completion is triggered by
@@ -511,7 +499,9 @@ impl LspManager {
         let Some(session) = self.session.as_mut() else {
             return Err("LSP is not running".to_string());
         };
-        let uri = path_to_uri(path);
+        let Some(uri) = session.document_uris.get(path).cloned() else {
+            return Err("Current file not opened with LSP".into());
+        };
         if !session.open_docs.contains_key(&uri) {
             return Err("Current file not opened with LSP".to_string());
         }
@@ -551,15 +541,6 @@ impl LspManager {
         Some(Ok(items))
     }
 
-    pub fn diagnostics_revision(&self) -> u64 {
-        self.diagnostics_revision
-    }
-
-    pub fn diagnostics_for_path(&self, path: &Path) -> Vec<DiagnosticItem> {
-        let uri = path_to_uri(path);
-        self.diagnostics.get(&uri).cloned().unwrap_or_default()
-    }
-
     /// Requests hints for a line range. Callers should ask for roughly what is on
     /// screen: asking for the whole file makes the server compute, and this
     /// process parse, hints that will never be drawn.
@@ -573,7 +554,9 @@ impl LspManager {
         let Some(session) = self.session.as_mut() else {
             return Err("LSP is not running".to_string());
         };
-        let uri = path_to_uri(path);
+        let Some(uri) = session.document_uris.get(path).cloned() else {
+            return Err("Current file not opened with LSP".into());
+        };
         if !session.open_docs.contains_key(&uri) {
             return Err("Current file not opened with LSP".to_string());
         }
@@ -660,58 +643,70 @@ impl LspManager {
                 &mut self.notification_backlog,
                 shutdown_id,
                 Duration::from_secs(1),
+                self.cancellation.as_ref(),
             );
             let _ = send_notification(&session.tx, "exit", json!(null));
             let _ = session.tx.send(WriterMessage::Shutdown);
-            let _ = session.child.kill();
-            let _ = session.child.wait();
             self.response_backlog.clear();
             self.notification_backlog.clear();
-            self.diagnostics.clear();
+            if !self.diagnostics.is_empty() {
+                self.diagnostics.clear();
+                self.diagnostics_revision = self.diagnostics_revision.wrapping_add(1);
+            }
             return true;
         }
         false
     }
 }
 
-impl Drop for LspManager {
+impl Drop for LspTransport {
     fn drop(&mut self) {
         self.stop_session();
     }
 }
 
 pub fn health_report() -> String {
-    let manager = LspManager::default();
+    let manager = LspTransport::default();
     manager.health_check()
 }
 
-#[cfg(test)]
-impl LspManager {
-    pub(crate) fn set_mock_goto_definition(
-        &mut self,
-        result: Result<Option<GotoLocation>, String>,
-    ) {
-        self.mock_goto_definition = Some(result);
+fn command_health_line(
+    language: &str,
+    command: &str,
+    cancellation: Option<&(std::sync::Arc<std::sync::atomic::AtomicU64>, u64)>,
+) -> String {
+    let cancelled = || {
+        cancellation.is_some_and(|(generation, expected)| {
+            generation.load(std::sync::atomic::Ordering::Acquire) != *expected
+        })
+    };
+    if cancelled() {
+        return format!("{language}: check cancelled");
     }
-
-    pub(crate) fn set_test_diagnostics(&mut self, path: &Path, diagnostics: Vec<DiagnosticItem>) {
-        let uri = path_to_uri(path);
-        self.diagnostics.insert(uri, diagnostics);
+    let Ok(mut child) = Command::new(command)
+        .arg("--version")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
+        return format!("{language}: {command} not found");
+    };
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    loop {
+        if cancelled() || Instant::now() >= deadline {
+            terminate_child(&mut child);
+            return format!("{language}: {command} check cancelled or timed out");
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            Err(_) => {
+                terminate_child(&mut child);
+                return format!("{language}: {command} unavailable");
+            }
+        }
     }
-
-    pub(crate) fn last_did_change(&self) -> Option<(PathBuf, i32, String)> {
-        self.last_did_change
-            .as_ref()
-            .map(|(path, version, text)| (path.clone(), *version, text.to_string()))
-    }
-
-    pub(crate) fn last_did_close(&self) -> Option<PathBuf> {
-        self.last_did_close.clone()
-    }
-}
-
-fn command_health_line(language: &str, command: &str) -> String {
-    match Command::new(command).arg("--version").output() {
+    match child.wait_with_output() {
         Ok(output) if output.status.success() => {
             let mut version = String::from_utf8_lossy(&output.stdout).trim().to_string();
             if version.is_empty() {
@@ -746,14 +741,29 @@ fn build_lsp_command(command: &str) -> Command {
     #[cfg(not(windows))]
     {
         let mut process = Command::new("sh");
-        process.arg("-lc").arg(command);
+        process.arg("-lc").arg(format!("exec {command}"));
         process
     }
 }
 
-fn spawn_reader(stdout: ChildStdout) -> Receiver<Value> {
+fn terminate_child(child: &mut Child) {
+    #[cfg(windows)]
+    if child.try_wait().ok().flatten().is_none() {
+        // cmd /C and Python launchers may own descendants holding the pipes.
+        // Terminate the tree before joining readers/writers.
+        let _ = Command::new("taskkill")
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn spawn_reader(stdout: ChildStdout) -> (Receiver<Value>, thread::JoinHandle<()>) {
     let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
+    let handle = thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
         while let Ok(value) = read_message(&mut reader) {
             if tx.send(value).is_err() {
@@ -761,13 +771,19 @@ fn spawn_reader(stdout: ChildStdout) -> Receiver<Value> {
             }
         }
     });
-    rx
+    (rx, handle)
 }
 
-fn spawn_writer(stdin: ChildStdin) -> (Sender<WriterMessage>, Receiver<String>) {
+fn spawn_writer(
+    stdin: ChildStdin,
+) -> (
+    Sender<WriterMessage>,
+    Receiver<String>,
+    thread::JoinHandle<()>,
+) {
     let (tx, rx) = mpsc::channel();
     let (error_tx, error_rx) = mpsc::channel();
-    thread::spawn(move || {
+    let handle = thread::spawn(move || {
         let mut stdin = BufWriter::new(stdin);
         while let Ok(message) = rx.recv() {
             match message {
@@ -781,7 +797,7 @@ fn spawn_writer(stdin: ChildStdin) -> (Sender<WriterMessage>, Receiver<String>) 
             }
         }
     });
-    (tx, error_rx)
+    (tx, error_rx, handle)
 }
 
 fn send_request(
@@ -1026,7 +1042,7 @@ fn send_message(tx: &Sender<WriterMessage>, message: Value) -> Result<(), String
         .map_err(|err| format!("LSP send queue error: {err}"))
 }
 
-fn write_message(stdin: &mut BufWriter<ChildStdin>, message: Value) -> Result<(), String> {
+fn write_message<W: Write>(stdin: &mut BufWriter<W>, message: Value) -> Result<(), String> {
     let body = serde_json::to_vec(&message).map_err(|err| format!("LSP encode error: {err}"))?;
     write!(stdin, "Content-Length: {}\r\n\r\n", body.len())
         .map_err(|err| format!("LSP write header error: {err}"))?;
@@ -1044,6 +1060,7 @@ fn wait_for_response(
     notification_backlog: &mut VecDeque<Value>,
     expected_id: i64,
     timeout: Duration,
+    cancellation: Option<&(std::sync::Arc<std::sync::atomic::AtomicU64>, u64)>,
 ) -> Result<Value, String> {
     if let Some(idx) = response_backlog
         .iter()
@@ -1058,6 +1075,11 @@ fn wait_for_response(
 
     let deadline = Instant::now() + timeout;
     loop {
+        if cancellation.is_some_and(|(generation, expected)| {
+            generation.load(std::sync::atomic::Ordering::Acquire) != *expected
+        }) {
+            return Err("LSP request cancelled".to_string());
+        }
         let now = Instant::now();
         if now >= deadline {
             return Err("LSP request timed out".to_string());
@@ -1432,7 +1454,7 @@ mod incremental_sync_tests {
         // when a symlink target changes or a file is removed while still open.
         let uri = "file:///original-target.py".to_string();
         let old = Rope::from_str("value = 1\n");
-        let mut manager = LspManager::default();
+        let mut manager = LspTransport::default();
         manager.session = Some(LspSession {
             child,
             tx,
@@ -1444,6 +1466,8 @@ mod incremental_sync_tests {
             open_docs: HashMap::from([(uri.clone(), old.clone())]),
             document_uris: HashMap::from([(path.clone(), uri.clone())]),
             sync_kind: TextSyncKind::Incremental,
+            reader_thread: None,
+            writer_thread: None,
         });
         manager.did_open(&path, "python", &old);
         assert!(

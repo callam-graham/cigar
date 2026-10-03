@@ -103,6 +103,7 @@ impl FrontendController for App {
     }
 
     fn dispatch(&mut self, command: FrontendCommand) -> Vec<FrontendEvent> {
+        self.cancel_lsp_navigation();
         let before_id = self.editor.current().id;
         let before_revision = self.editor.current().text_revision;
         let before_status = self.status.clone();

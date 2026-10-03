@@ -47,6 +47,7 @@ pub(crate) mod git_status;
 pub mod git_workflow;
 mod helpers;
 pub(crate) mod keybindings;
+mod lsp_requests;
 mod minibuffer;
 mod panes;
 mod terminal;
@@ -123,6 +124,7 @@ pub(crate) enum AppEvent {
     Input(crate::keys::KeyPress),
     Resize(u16, u16),
     TerminalWake,
+    LspWake,
     #[cfg_attr(test, allow(dead_code))]
     GitStatusReady {
         generation: u64,
@@ -1108,6 +1110,9 @@ pub struct App {
     pending_lsp_change: Option<PendingLspChange>,
     completion_popup: Option<CompletionPopupState>,
     pending_completion: Option<PendingCompletion>,
+    pending_lsp_navigation: Option<lsp_requests::PendingNavigation>,
+    pending_definition_target: Option<lsp_requests::DefinitionTarget>,
+    lsp_input_epoch: u64,
     inline_lsp: InlineLspState,
     terminal_sessions: HashMap<usize, TerminalSession>,
     terminal_poll_cursor: usize,
@@ -1157,6 +1162,11 @@ impl App {
         let (event_tx, app_event_rx) = mpsc::channel();
         let (wake_tx, wake_rx) = mpsc::sync_channel(1);
         let app_event_tx = AppEventSender::with_wake(event_tx, wake_tx);
+        let mut lsp = LspManager::default();
+        let lsp_events = app_event_tx.clone();
+        lsp.set_wake(move || {
+            let _ = lsp_events.send(AppEvent::LspWake);
+        });
         let mut app = Self {
             editor,
             focus: Focus::Editor,
@@ -1177,7 +1187,7 @@ impl App {
             dired_sort_mode: DiredSortMode::ModifiedDesc,
             dired_history: Vec::new(),
             git_branch,
-            lsp: LspManager::default(),
+            lsp,
             viewport_rows: 1,
             pending_cursor_center: false,
             pending_input: PendingInput::None,
@@ -1236,6 +1246,9 @@ impl App {
             pending_lsp_change: None,
             completion_popup: None,
             pending_completion: None,
+            pending_lsp_navigation: None,
+            pending_definition_target: None,
+            lsp_input_epoch: 0,
             inline_lsp: InlineLspState::default(),
             terminal_sessions: HashMap::new(),
             terminal_poll_cursor: 0,
@@ -1363,6 +1376,10 @@ impl App {
         let terminal_changed = self.poll_terminal_sessions();
         self.flush_pending_lsp_changes(false);
         let lsp_changed = self.lsp.poll();
+        if let Some(status) = self.lsp.take_status_update() {
+            self.status = status;
+        }
+        let navigation_changed = self.poll_lsp_navigation();
         let inline_changed = if self.editor.current().is_text_mode()
             || self.inline_lsp.pending_hint_request_id.is_some()
             || !self.inline_lsp.diagnostics.is_empty()
@@ -1379,6 +1396,7 @@ impl App {
             || lsp_changed
             || inline_changed
             || completion_changed
+            || navigation_changed
             || highlight_changed;
         crate::frontend::ServiceUpdate {
             needs_redraw,
@@ -1398,6 +1416,8 @@ impl App {
         self.shutdown_frontend_clipboard();
         self.pending_lsp_change = None;
         self.pending_completion = None;
+        self.pending_lsp_navigation = None;
+        self.pending_definition_target = None;
         self.project_search_inflight = None;
         self.project_search_pending = None;
         self.git_status_loading = false;
@@ -1409,7 +1429,7 @@ impl App {
         }
         self.terminal_sessions.clear();
         self.terminal_scrollback = None;
-        let _ = self.lsp.stop();
+        self.lsp.shutdown();
         self.syntax.shutdown();
         while self.app_event_rx.try_recv().is_ok() {}
     }
@@ -1573,7 +1593,7 @@ impl App {
                 repo_root,
                 marks,
             } => self.apply_git_gutter_result(generation, buffer_id, revision, repo_root, marks),
-            AppEvent::TerminalWake => false,
+            AppEvent::TerminalWake | AppEvent::LspWake => false,
         }
     }
 
@@ -5562,7 +5582,19 @@ impl App {
             return false;
         }
         self.pending_file_open_paths.remove(&path);
+        let definition_target = if self
+            .pending_definition_target
+            .as_ref()
+            .is_some_and(|target| target.generation == generation)
+        {
+            self.pending_definition_target.take()
+        } else {
+            None
+        };
         let activate = generation == self.file_open_generation
+            && definition_target
+                .as_ref()
+                .is_none_or(|target| target.origin.matches(self))
             && self.editor.current().id == origin_buffer_id;
         let buffer = match result {
             Ok(buffer) => buffer,
@@ -5592,6 +5624,9 @@ impl App {
             self.ensure_cursor_visible();
             self.focus = Focus::Editor;
             self.status = format!("Opened {}", path.display());
+            if let Some(target) = definition_target {
+                self.finish_definition_jump(target.location);
+            }
         }
         true
     }
@@ -6367,7 +6402,20 @@ impl App {
         };
         let (line, col) = self.editor.current().line_col();
         let utf16_col = char_col_to_utf16_col(&self.editor.current().text, line, col);
-        match self.lsp.hover(&path, line, utf16_col) {
+        match self.lsp.request_hover(&path, line, utf16_col) {
+            Ok(request_id) => {
+                self.pending_lsp_navigation = Some(lsp_requests::PendingNavigation::new(
+                    self, request_id, false,
+                ));
+                self.status = "Requesting hover…".into();
+            }
+            Err(error) => self.status = error,
+        }
+        self.focus = Focus::Editor;
+    }
+
+    fn apply_lsp_hover(&mut self, result: std::result::Result<Option<String>, String>) {
+        match result {
             Ok(Some(text)) => {
                 let lines = text
                     .lines()
@@ -6647,32 +6695,19 @@ impl App {
         };
         let (line, col) = self.editor.current().line_col();
         let utf16_col = char_col_to_utf16_col(&self.editor.current().text, line, col);
-        match self.lsp.goto_definition(&path, line, utf16_col) {
-            Ok(Some(location)) => {
-                self.push_mark_current();
-                let _ = self.open_path(location.path.clone());
-                let char_col =
-                    utf16_col_to_char_col(&self.editor.current().text, location.line, location.col);
-                self.editor
-                    .current_mut()
-                    .set_cursor_line_col(location.line, char_col);
-                self.clear_selection();
-                self.center_cursor_in_view();
-                self.status = format!(
-                    "Definition: {}:{}:{}",
-                    location.path.display(),
-                    location.line + 1,
-                    char_col + 1
-                );
+        match self.lsp.request_definition(&path, line, utf16_col) {
+            Ok(request_id) => {
+                self.pending_lsp_navigation = Some(lsp_requests::PendingNavigation::new(
+                    self, request_id, true,
+                ));
+                self.status = "Requesting definition…".into();
             }
-            Ok(None) => {
-                self.status = "No definition found".to_string();
-            }
-            Err(err) => {
-                self.status = err;
-            }
+            Err(error) => self.status = error,
         }
         self.focus = Focus::Editor;
+        // Deterministic test hooks may already contain a reply.
+        #[cfg(test)]
+        self.poll_lsp_navigation();
     }
 
     fn clear_selection(&mut self) {

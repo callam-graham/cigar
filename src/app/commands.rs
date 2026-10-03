@@ -602,7 +602,7 @@ fn save_buffer(app: &mut App) {
 }
 
 fn lsp_health(app: &mut App) {
-    app.status = app.lsp.health_check();
+    app.status = app.lsp.request_health_check().unwrap_or_else(|error| error);
     app.focus = Focus::Editor;
 }
 

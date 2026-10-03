@@ -65,8 +65,8 @@ an existing terminal frontend. The architecture is split into:
   commands/keys cancel pending reads. The terminal frontend retains its process clipboard
   backend, and internal clipboard/multi-cursor paste semantics remain shared.
 - Confirmed quit is finalized at the shared `App` boundary. The next service step
-  clears pending frontend clipboard work, stops LSP and PTY children, joins PTY
-  reader and syntax worker threads, and returns `running = false`; `App::drop`
+  clears pending frontend clipboard work, stops LSP and PTY children, joins LSP,
+  PTY reader and syntax worker threads, and returns `running = false`; `App::drop`
   invokes the same idempotent teardown for abnormal frontend exits.
 - Cigar deliberately has no daemon/client or client/server mode. Frontends share
   Rust library state and commands in-process.
@@ -205,6 +205,30 @@ Ratatui rendering layer.
 ### `src/lsp.rs`
 LSP manager and JSON-RPC transport.
 
+- `src/lsp/client.rs` exposes the nonblocking `LspManager` boundary. A lazy,
+  dedicated `cigar-lsp` worker owns the transport, subprocess startup/initialize,
+  normal stop/restart, URI filesystem resolution, document serialization/diffing,
+  response/diagnostic parsing and editor-request timeouts. Reader/writer threads
+  own pipe IO and JSON framing. Main-thread methods enqueue commands with Rope
+  snapshots and collect at most 64 domain results per service step.
+- Starts immediately report `starting`; the requested command is visible during
+  initialization so revisiting the same language does not repeatedly restart it.
+  Every queued command/result carries a session generation. Restart/stop cancels
+  obsolete initialization and discards obsolete queued commands/results. Opens,
+  edits, saves and requests queued during initialization keep their order.
+- Worker results issue coalesced `AppEvent::LspWake` notifications. Hover,
+  definition, completion and hint requests are sent/polled independently; an
+  unanswered request does not hold up later requests. Editor `lsp-health` probes
+  also run on the worker; the standalone CLI health report is synchronous.
+- `src/app/lsp_requests.rs` owns pending hover/definition origins. Subsequent
+  input, focus/buffer/revision/cursor changes or a new LSP generation reject late
+  replies. Unopened definition destinations load off-thread; the UTF-16 target
+  is applied only after a matching file-open result and origin validation.
+- Ordinary stop/restart never joins on the main thread. Final `shutdown` cancels
+  outstanding work, terminates/reaps the server and joins transport and worker
+  threads. Failed/cancelled initialization also cleans up its partial session.
+- One server session is active at a time; language switches still restart it,
+  but that work now happens off the editor thread.
 - Starts/stops server subprocess, sends requests/notifications.
 - Maintains separate response and notification backlogs.
 - Tracks diagnostics per file URI.
@@ -216,7 +240,7 @@ LSP manager and JSON-RPC transport.
   - The edit range is *derived* from the two texts, not threaded through the editing code, so undo, redo, multi-cursor edits and pastes are all covered and the server's copy cannot drift because a mutation was left uninstrumented.
   - Positions are LSP positions: zero-based line, UTF-16 code units. Diff boundaries are snapped to character boundaries so multi-byte characters are never split.
   - `did_open`/`did_change` take `&Rope`, never `String`: rope clones share structure, so tracking the server's view is O(1).
-- Preferred built-in server mapping currently uses `rust-analyzer` for Rust, `pylsp` for Python, and `markdown-oxide` for Markdown.
+- Preferred automatic server mapping uses `rust-analyzer` for Rust and `pylsp` for Python. Markdown does not automatically start a server; `lsp-start` can run `markdown-oxide` explicitly.
 
 ### `src/syntax.rs`
 Syntax highlighting engine.
@@ -266,6 +290,7 @@ Syntax highlighting engine.
 - Editing-semantics unit tests (including structural line editing): `src/editor.rs`.
 - Git gutter diff-mapping unit tests: `src/app/git_gutter.rs`.
 - Terminal screen/key-encoding unit tests: `src/app/terminal.rs`.
+- LSP worker/process tests: `src/lsp/client/tests.rs`, using a mock server subprocess for delayed/failed initialization, ordered synchronization, independent requests, restart cancellation, reaping and editor responsiveness. App tests use immediate domain-result hooks for deterministic stale-origin checks.
 
 ## Runtime Data Flow (high-level)
 1. `main` creates `App` and enters app run loop.
@@ -305,8 +330,10 @@ Syntax highlighting engine.
 - Every background flow carries a monotonically increasing generation counter. Results
   whose generation no longer matches the app's current generation are discarded, so a
   slow worker can never overwrite newer state.
-- Under `#[cfg(test)]` these flows run inline instead of spawning a thread, so tests stay
-  deterministic without needing to pump the event channel.
+- Under `#[cfg(test)]` filesystem/Git flows run inline instead of spawning a thread,
+  so tests stay deterministic without needing to pump the event channel. LSP worker
+  tests deliberately exercise real threads against a controlled mock subprocess;
+  app-level LSP tests can inject immediate domain replies.
 - Current background flows: git status refresh, Git previews and diff refreshes,
   deferred Git section and branch-candidate loading, Git hunk/branch/stash/remote
   operations, `consult-ripgrep` project search, and git gutter marker computation.

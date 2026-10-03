@@ -4169,6 +4169,99 @@ fn lsp_goto_definition_pushes_mark_on_origin_buffer() {
 }
 
 #[test]
+fn delayed_hover_is_discarded_after_typing_or_cursor_movement() {
+    let mut app = App::new().unwrap();
+    app.editor.current_mut().replace_text("abc\n", false);
+    let pending = lsp_requests::PendingNavigation::new(&app, 100, false);
+    app.pending_lsp_navigation = Some(pending);
+    app.handle_key(key(Key::Char('x'), KeyModifiers::NONE));
+    app.lsp.set_test_hover_reply(100, Ok(Some("obsolete".into())));
+    assert!(!app.poll_lsp_navigation());
+    assert!(app.hover_overlay.is_none());
+    assert!(app.editor.current().text.to_string().contains('x'));
+
+    app.pending_lsp_navigation = Some(lsp_requests::PendingNavigation::new(&app, 101, false));
+    // Returning to the same cursor still invalidates the earlier request.
+    app.handle_key(key(Key::Right, KeyModifiers::NONE));
+    app.handle_key(key(Key::Left, KeyModifiers::NONE));
+    app.lsp.set_test_hover_reply(101, Ok(Some("obsolete".into())));
+    assert!(!app.poll_lsp_navigation());
+    assert!(app.hover_overlay.is_none());
+}
+
+#[test]
+fn delayed_definition_does_not_navigate_after_the_origin_buffer_changes() {
+    let mut app = App::new().unwrap();
+    let origin = app.editor.current().id;
+    app.pending_lsp_navigation = Some(lsp_requests::PendingNavigation::new(&app, 100, true));
+    let id = app.editor.alloc_id();
+    let index = app.editor.add_buffer(Buffer::scratch(id));
+    app.switch_current_buffer(index, true);
+    app.lsp.set_test_definition_reply(
+        100,
+        Ok(Some(GotoLocation {
+            path: PathBuf::from("should-not-open.txt"),
+            line: 0,
+            col: 0,
+        })),
+    );
+    assert!(!app.poll_lsp_navigation());
+    assert_eq!(app.editor.current().id, id);
+    assert!(
+        app.editor.buffers.iter().all(|buffer| buffer.mark_ring.is_empty())
+    );
+    assert!(app.editor.buffers.iter().any(|buffer| buffer.id == origin));
+}
+
+#[test]
+fn delayed_hover_applies_only_to_its_current_origin() {
+    let mut app = App::new().unwrap();
+    app.pending_lsp_navigation = Some(lsp_requests::PendingNavigation::new(&app, 100, false));
+    app.lsp
+        .set_test_hover_reply(100, Ok(Some("current hover".into())));
+    assert!(app.poll_lsp_navigation());
+    assert_eq!(
+        app.hover_overlay.as_deref(),
+        Some(&["current hover".to_string()][..])
+    );
+}
+
+#[test]
+fn asynchronous_definition_file_load_places_utf16_target_and_rejects_changed_origins() {
+    for cancelled in [false, true] {
+        let mut app = App::new().unwrap();
+        app.editor.current_mut().replace_text("origin text\n", false);
+        let origin = app.editor.current().id;
+        let path = PathBuf::from("definition-target.txt");
+        let id = app.editor.alloc_id();
+        let mut buffer = Buffer::empty_for_path(id, path.clone());
+        buffer.replace_text("a😀target\n", false);
+        app.file_open_generation = 1;
+        app.pending_file_open_paths.insert(path.clone(), 1);
+        app.pending_definition_target = Some(lsp_requests::DefinitionTarget {
+            generation: 1,
+            origin: lsp_requests::Origin::new(&app),
+            location: GotoLocation {
+                path: path.clone(),
+                line: 0,
+                col: 3,
+            },
+        });
+        if cancelled {
+            app.handle_key(key(Key::Right, KeyModifiers::NONE));
+        }
+        assert!(app.apply_file_open_result(1, id, origin, path, Ok(buffer)));
+        if cancelled {
+            assert_eq!(app.editor.current().id, origin);
+            assert_eq!(app.editor.current().line_col(), (0, 1));
+        } else {
+            assert_eq!(app.editor.current().id, id);
+            assert_eq!(app.editor.current().line_col(), (0, 2));
+        }
+    }
+}
+
+#[test]
 fn lsp_diagnostic_jump_pushes_mark_before_move() {
     let tmp = unique_tmp_dir();
     let path = tmp.join("diag.rs");
