@@ -2758,6 +2758,36 @@ fn tab_without_a_selection_still_inserts_a_tab_character() {
 }
 
 #[test]
+fn enter_and_structural_indent_use_local_style_in_a_large_buffer() {
+    let original = format!("\told_style\n{}target {{", "  local_style\n".repeat(10_000));
+    let mut app = text_app("main.rs", &original);
+    let start = app.editor.current().text.line_to_char(10_001);
+    let end = app.editor.current().len_chars();
+    app.editor.current_mut().set_primary_selection(start, end);
+
+    app.handle_key(key(Key::Tab, KeyModifiers::NONE));
+    assert_eq!(
+        app.editor.current().text.slice(start..).to_string(),
+        "  target {"
+    );
+    app.handle_key(key(Key::BackTab, KeyModifiers::SHIFT));
+    assert_eq!(
+        app.editor.current().text.slice(start..).to_string(),
+        "target {"
+    );
+
+    app.editor.current_mut().clear_selection();
+    app.editor
+        .current_mut()
+        .set_cursor_line_col(10_001, usize::MAX);
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        app.editor.current().text.slice(start..).to_string(),
+        "target {\n  "
+    );
+}
+
+#[test]
 fn ctrl_alt_z_toggles_comments_for_a_selected_region() {
     let mut app = text_app("main.rs", "a\nb\nc\n");
     app.editor.current_mut().set_primary_selection(0, 4);

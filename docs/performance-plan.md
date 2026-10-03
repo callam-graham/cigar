@@ -25,7 +25,7 @@ frontend boundaries.
 - Acceptance: row traversal is bounded by visible rows per range; offscreen
   offsets cannot wrap into the viewport; regression tests and `cargo test` pass.
 
-### 2. Window major-mode rendering — pending
+### 2. Window major-mode rendering — completed
 
 - Materialize only visible Dired, Agenda, and keybindings rows.
 - Cache Dired details-column width when entries/display settings change.
@@ -35,14 +35,22 @@ frontend boundaries.
 - Acceptance: scrolling a large directory/agenda does not format all rows;
   displayed text and alignment remain unchanged.
 
-### 3. Cache or bound indentation inference — pending
+### 3. Cache or bound indentation inference — completed
 
 - Remove document-prefix scans and whole-line allocations from routine Enter.
 - Share inferred indentation within a multi-cursor transaction.
 - Choose cached/incremental inference if preserving exact global inference;
   document any deliberate semantics change from bounded local sampling.
-- References: `src/editor.rs:smart_indent_insert`, `infer_indent_unit`,
-  `nearest_nonblank_indent`.
+- Implementation choice: bounded local sampling of the current line and up to
+  128 preceding lines, with at most 256 leading characters inspected per sample.
+  Transaction-local caches share overlapping samples and per-source-line context
+  across cursors without persisting stale inference after edits or undo.
+- Deliberate behavior changes: distant indentation no longer controls the local
+  unit; blank-line inheritance stops at the same lookback boundary; inconclusive
+  long-whitespace samples are skipped; block delimiters beyond a 256-character
+  lookaround on either side of the cursor do not influence insertion.
+- References: `src/editor.rs:smart_indent_insert`, `IndentationInference`,
+  `Buffer::indent_unit`, `Buffer::insert_newline_with_smart_indent`.
 - Acceptance: Enter near EOF does not rescan the document prefix; indentation
   and multi-cursor regression cases pass.
 
@@ -167,5 +175,52 @@ changed files. Report measured results separately from complexity improvements.
     unrelated formatting differences were left for a separate cleanup.
   - Updated `AGENTS.md` with the viewport-bounded overlay invariant.
   - No release-build timings or allocation measurements claimed.
+  - Committed as `622e6cf` (`Bound selection overlays to the visible viewport`).
+- 2026-10-03: Step 2 completed. Terminal Dired, Agenda, and keybindings renderers
+  accept viewport start/height and format only that window. Drawing consumes those
+  lines directly, removing the whole-mode `Text` construction and visible-line
+  cloning. Global cursor indices and empty-buffer placeholders are preserved.
+  - `DiredState` caches the directory-wide details name width at construction and
+    entry replacement. `build_rows_window` uses that width for visible entries,
+    preserving alignment when the longest name is offscreen. Whole-model row
+    construction remains available for buffer text updates; it skips width
+    calculation when details are disabled.
+  - Added six regression tests covering 10,000-row windows, global cursor
+    highlighting, marked entries, buffer-text consistency, end/empty/zero-height
+    windows, Unicode directory names and their trailing slash, offscreen details
+    alignment, and cache updates after filter cancellation, refresh, deletion,
+    directory changes, and an empty directory.
+  - `cargo test`: passed, 477 tests passed, 13 ignored, 0 failed.
+  - `git diff --check`: passed.
+  - `rustfmt --check --edition 2024 src/ui.rs src/editor.rs src/app/dired.rs
+    src/app/tests/dired.rs`: remaining differences are pre-existing formatting;
+    new code follows formatter output.
+  - Updated `AGENTS.md` with windowed rendering and width-cache invariants.
+  - No release-build timings or allocation measurements claimed.
+- 2026-10-03: Step 3 completed in `src/editor.rs` and app regression coverage.
+  Enter and structural indent/dedent now use bounded local inference instead of
+  walking/allocating the document prefix. Blank-line inheritance is resolved in
+  that same pass. Multi-cursor Enter shares sampled prefixes and same-line
+  inference against its immutable pre-edit Rope, retaining each cursor's local
+  style and one undo transaction.
+  - Smart Enter reads Rope slices/iterators rather than allocating complete text
+    before and after the cursor. Only indentation to be inserted is copied;
+    copying unusually long actual indentation still scales with that output,
+    preserving it rather than truncating it to the sampling budget.
+  - Local precedence preserves existing choices: tabs win over spaces; the
+    smallest positive space indentation selects one/two spaces or four spaces
+    for larger widths; inconclusive samples fall back to the file-type preference
+    and then four spaces. The intentional locality changes are documented above
+    and in `AGENTS.md`.
+  - Added seven regression tests covering 10,000/20,000-line documents, overlapping
+    sample reuse, same-line and different-local-style cursors, undo/redo, local and
+    distant blank-line inheritance, preference fallback, long whitespace samples,
+    delimiter budgets, and a 100,000-character Unicode line.
+  - `cargo test`: passed, 484 tests passed, 13 ignored, 0 failed, including existing
+    CRLF, Markdown, and multi-cursor tests.
+  - `rustfmt --check --edition 2024 src/editor.rs`: passed. The core app test file
+    retains pre-existing formatting differences; new-code suggestions were applied.
+  - `git diff --check`: passed.
+  - No release-build timings or allocation measurements claimed.
 
-Next implementation step: **2. Window major-mode rendering**.
+Next implementation step: **4. Move previews off the UI thread**.

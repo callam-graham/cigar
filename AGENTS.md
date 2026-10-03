@@ -168,6 +168,16 @@ Editor data model and editing semantics.
   - `MajorMode::Keybindings(KeybindingsState)`
   - dired entry metadata used by UI/details rendering.
 - Tracks `text_revision` to signal text mutations to rendering/highlighting caches.
+- Smart Enter and structural indent/dedent infer indentation from the current
+  line plus at most 128 preceding Rope lines, inspecting at most 256 leading
+  characters per sampled line. Blank or inconclusive long-whitespace samples
+  are ignored; tabs win within the local window, then the smallest space indent,
+  then the existing file-type/default preference. Blank-line inheritance uses
+  the same local window. Enter shares transaction-local samples and per-line
+  inference across cursors against the pre-edit Rope. It copies only the actual
+  indentation to insert and bounds block-delimiter lookaround to 256 characters
+  on each side; distant indentation and delimiters beyond that budget do not
+  influence insertion.
 - Implements multi-cursor behavior:
   - primary + secondary cursors
   - mirrored movement (horizontal/vertical/word/home/end)
@@ -191,6 +201,10 @@ Ratatui rendering layer.
   into the visible surface.
 - Renders terminal buffers as terminal screen text without syntax highlighting.
 - Uses dired-specific row rendering for dired buffers (icons, extension-based colors, optional details columns).
+- Dired, Agenda, and keybindings rendering materializes only the visible row
+  window. Dired caches its global details-column name width in `DiredState` when
+  entries are loaded/replaced; marking does not change that width. Replace entry
+  lists through `DiredState::replace_entries` to keep the cache current.
 - Suppresses line-number gutter for dired buffers.
 - Text buffers can render line numbers in three modes: `none` (default), `relative`, or `absolute`.
 - Consult-line paints the selected candidate's full visible text row with the theme selection background while the picker is active. Accept/cancel removes the preview highlight.

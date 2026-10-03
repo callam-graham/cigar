@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -23,7 +23,39 @@ pub struct DiredEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiredState {
     pub cwd: PathBuf,
+    /// Use `replace_entries` when changing names or replacing the entry list so
+    /// the cached details-column width stays current. Mark-only edits are safe.
     pub entries: Vec<DiredEntry>,
+    /// Global name-column width, refreshed with entries rather than during draw.
+    details_name_width: usize,
+}
+
+impl DiredState {
+    pub fn new(cwd: PathBuf, entries: Vec<DiredEntry>) -> Self {
+        let details_name_width = Self::entry_name_width(&entries);
+        Self {
+            cwd,
+            entries,
+            details_name_width,
+        }
+    }
+
+    pub(crate) fn entry_name_width(entries: &[DiredEntry]) -> usize {
+        entries
+            .iter()
+            .map(|entry| entry.name.chars().count() + usize::from(entry.is_dir))
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub fn details_name_width(&self) -> usize {
+        self.details_name_width
+    }
+
+    pub fn replace_entries(&mut self, entries: Vec<DiredEntry>) {
+        self.details_name_width = Self::entry_name_width(&entries);
+        self.entries = entries;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -392,7 +424,7 @@ impl Buffer {
             id,
             name,
             path: Some(cwd.clone()),
-            major_mode: MajorMode::Dired(DiredState { cwd, entries }),
+            major_mode: MajorMode::Dired(DiredState::new(cwd, entries)),
             text: rope,
             cursor,
             secondary_cursors: Vec::new(),
@@ -996,6 +1028,7 @@ impl Buffer {
     ) {
         self.record_undo_snapshot();
         let source = self.text.clone();
+        let mut indentation = IndentationInference::new(&source, preferred_indent_unit);
         let positions = self.sorted_unique_cursors();
         let old_primary = self.cursor;
         let mut delta = 0usize;
@@ -1003,13 +1036,12 @@ impl Buffer {
         let mut new_secondary = Vec::new();
 
         for pos in positions {
-            let edit = newline_insert(
-                &source,
-                pos,
-                smart_indent,
-                preferred_indent_unit,
-                markdown_lists,
-            );
+            let context = if smart_indent {
+                Some(indentation.context(source.char_to_line(pos)))
+            } else {
+                None
+            };
+            let edit = newline_insert(&source, pos, context, markdown_lists);
             let start = edit.start + delta;
             let end = edit.end + delta;
             self.text.remove(start..end);
@@ -1212,7 +1244,10 @@ impl Buffer {
             .selected_line_span()
             .0
             .min(self.text.len_lines().saturating_sub(1));
-        infer_indent_unit(&self.text, from_line, preferred_indent_unit)
+        IndentationInference::new(&self.text, preferred_indent_unit)
+            .context(from_line)
+            .unit
+            .clone()
     }
 
     /// Duplicates the lines covered by the selection (or the cursor line) and
@@ -2495,14 +2530,13 @@ struct NewlineEdit {
 fn newline_insert(
     text: &Rope,
     pos: usize,
-    smart_indent: bool,
-    preferred_indent_unit: Option<&str>,
+    indentation: Option<&IndentationContext>,
     markdown_lists: bool,
 ) -> NewlineEdit {
     if markdown_lists && let Some(edit) = markdown_bullet_newline(text, pos) {
         return edit;
     }
-    let insert = smart_indent_insert(text, pos, smart_indent, preferred_indent_unit);
+    let insert = smart_indent_insert(text, pos, indentation);
     let cursor_offset = insert.chars().count();
     NewlineEdit {
         start: pos,
@@ -2642,40 +2676,46 @@ fn markdown_bullet_newline(text: &Rope, pos: usize) -> Option<NewlineEdit> {
 fn smart_indent_insert(
     text: &Rope,
     pos: usize,
-    smart_indent: bool,
-    preferred_indent_unit: Option<&str>,
+    indentation: Option<&IndentationContext>,
 ) -> String {
-    if !smart_indent {
+    let Some(indentation) = indentation else {
         return newline_at(text, pos).to_string();
-    }
+    };
     let len = text.len_chars();
     let pos = pos.min(len);
     let line = text.char_to_line(pos);
     let line_start = text.line_to_char(line);
     let line_end = text.line_to_char(line + 1);
-    let before = text.slice(line_start..pos).to_string();
-    let after = text.slice(pos..line_end).to_string();
-    let mut indent = leading_whitespace(&before);
+    let before = text.slice(line_start..pos);
+    let after = text.slice(pos..line_end);
+    // Copy only indentation that will be inserted, never the line's contents.
+    let mut indent: String = before.chars().take_while(|ch| ch.is_whitespace()).collect();
 
-    if before.trim().is_empty()
-        && let Some(prev_indent) = nearest_nonblank_indent(text, line)
+    if indent.chars().count() == before.len_chars()
+        && let Some(prev_indent) = &indentation.previous_indent
     {
-        indent = prev_indent;
+        indent.clone_from(prev_indent);
     }
 
-    let indent_unit = infer_indent_unit(text, line, preferred_indent_unit);
-    let trimmed_before = before.trim_end();
-    let next_non_ws = after.chars().find(|ch| !ch.is_whitespace());
-    let opens_block = trimmed_before.ends_with('{')
-        || trimmed_before.ends_with('(')
-        || trimmed_before.ends_with('[')
-        || trimmed_before.ends_with(':');
+    let previous_non_ws = before
+        .chars_at(before.len_chars())
+        .reversed()
+        .take(INDENT_SCAN_CHARS)
+        .find(|ch| !ch.is_whitespace());
+    let next_non_ws = after
+        .chars()
+        .take(INDENT_SCAN_CHARS)
+        .find(|ch| !ch.is_whitespace());
+    let opens_block = matches!(
+        previous_non_ws,
+        Some('{') | Some('(') | Some('[') | Some(':')
+    );
     let closes_block = matches!(next_non_ws, Some('}') | Some(')') | Some(']'));
 
     if opens_block {
-        indent.push_str(&indent_unit);
+        indent.push_str(&indentation.unit);
     } else if closes_block {
-        indent = dedent_once(&indent, &indent_unit);
+        indent = dedent_once(&indent, &indentation.unit);
     }
     format!("{}{indent}", newline_at(text, pos))
 }
@@ -2684,43 +2724,90 @@ fn leading_whitespace(input: &str) -> String {
     input.chars().take_while(|ch| ch.is_whitespace()).collect()
 }
 
-fn nearest_nonblank_indent(text: &Rope, from_line: usize) -> Option<String> {
-    if from_line == 0 {
-        return None;
-    }
-    for line in (0..from_line).rev() {
-        let content = text.line(line).to_string();
-        if content.trim().is_empty() {
-            continue;
-        }
-        return Some(leading_whitespace(&content));
-    }
-    None
+// Interactive inference inspects the current line and a fixed local lookback,
+// not the whole prefix. Long whitespace prefixes are inconclusive samples.
+const INDENT_LOOKBACK_LINES: usize = 128;
+const INDENT_SCAN_CHARS: usize = 256;
+
+struct IndentationContext {
+    unit: String,
+    previous_indent: Option<String>,
 }
 
-fn infer_indent_unit(text: &Rope, from_line: usize, preferred_indent_unit: Option<&str>) -> String {
-    let mut smallest_spaces: Option<usize> = None;
-    for line in (0..=from_line).rev() {
-        let content = text.line(line).to_string();
-        if content.trim().is_empty() {
-            continue;
-        }
-        let indent = leading_whitespace(&content);
-        if indent.contains('\t') {
-            return "\t".to_string();
-        }
-        let spaces = indent.chars().take_while(|ch| *ch == ' ').count();
-        if spaces > 0 {
-            smallest_spaces = Some(match smallest_spaces {
-                Some(current) => current.min(spaces),
-                None => spaces,
-            });
+struct LineIndentSample {
+    indent: String,
+    nonblank: bool,
+}
+
+/// Transaction-local caches share samples across overlapping multi-cursor
+/// windows and inference across cursors on the same source line. They borrow the
+/// immutable pre-edit Rope, so edits/undo cannot leave stale cached inference.
+struct IndentationInference<'a> {
+    text: &'a Rope,
+    preferred_unit: &'a str,
+    samples: HashMap<usize, LineIndentSample>,
+    contexts: HashMap<usize, IndentationContext>,
+}
+
+impl<'a> IndentationInference<'a> {
+    fn new(text: &'a Rope, preferred_unit: Option<&'a str>) -> Self {
+        Self {
+            text,
+            preferred_unit: preferred_unit.unwrap_or("    "),
+            samples: HashMap::new(),
+            contexts: HashMap::new(),
         }
     }
-    match smallest_spaces {
-        Some(spaces) if spaces <= 2 => " ".repeat(spaces),
-        Some(_) => "    ".to_string(),
-        None => preferred_indent_unit.unwrap_or("    ").to_string(),
+
+    fn context(&mut self, from_line: usize) -> &IndentationContext {
+        if !self.contexts.contains_key(&from_line) {
+            let mut smallest_spaces: Option<usize> = None;
+            let mut tabs = false;
+            let mut previous_indent = None;
+            let text = self.text;
+            for line in (from_line.saturating_sub(INDENT_LOOKBACK_LINES)..=from_line).rev() {
+                let sample = self.samples.entry(line).or_insert_with(|| {
+                    let mut indent = String::new();
+                    let mut nonblank = false;
+                    for ch in text.line(line).chars().take(INDENT_SCAN_CHARS) {
+                        if !ch.is_whitespace() {
+                            nonblank = true;
+                            break;
+                        }
+                        indent.push(ch);
+                    }
+                    LineIndentSample { indent, nonblank }
+                });
+                if !sample.nonblank {
+                    continue;
+                }
+                if line < from_line && previous_indent.is_none() {
+                    previous_indent = Some(sample.indent.clone());
+                }
+                tabs |= sample.indent.contains('\t');
+                let spaces = sample.indent.chars().take_while(|ch| *ch == ' ').count();
+                if spaces > 0 {
+                    smallest_spaces = Some(smallest_spaces.map_or(spaces, |n| n.min(spaces)));
+                }
+            }
+            let unit = if tabs {
+                "\t".to_string()
+            } else {
+                match smallest_spaces {
+                    Some(spaces) if spaces <= 2 => " ".repeat(spaces),
+                    Some(_) => "    ".to_string(),
+                    None => self.preferred_unit.to_string(),
+                }
+            };
+            self.contexts.insert(
+                from_line,
+                IndentationContext {
+                    unit,
+                    previous_indent,
+                },
+            );
+        }
+        self.contexts.get(&from_line).expect("inferred context")
     }
 }
 
@@ -2736,7 +2823,7 @@ fn dedent_once(indent: &str, unit: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::Buffer;
+    use super::{Buffer, INDENT_LOOKBACK_LINES, INDENT_SCAN_CHARS, IndentationInference};
 
     #[test]
     fn move_right_stops_at_eof() {
@@ -2866,6 +2953,123 @@ mod tests {
         b.set_cursor_line_col(0, usize::MAX);
         b.insert_newline_with_smart_indent(true, None, false);
         assert_eq!(b.text.to_string(), "fn main() {\n    \n}");
+    }
+
+    #[test]
+    fn indentation_inference_preserves_local_style_and_fallback() {
+        for (text, preferred, expected) in [
+            ("root\n block", None, " "),
+            ("root\n  block", None, "  "),
+            ("root\n    block", None, "    "),
+            ("  block\n    nested", None, "  "),
+            ("  block\n\tnested", None, "\t"),
+            ("\t  \n  block", None, "  "),
+            ("root", Some("\t"), "\t"),
+            ("root", None, "    "),
+        ] {
+            let mut buffer = Buffer::scratch(0);
+            buffer.replace_text(text, false);
+            buffer.cursor = buffer.len_chars();
+            assert_eq!(buffer.indent_unit(preferred), expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn indentation_inference_caps_lookback_and_shares_overlapping_samples() {
+        let text = ropey::Rope::from_str(&format!("\told\n{}last", "  local\n".repeat(20_000)));
+        let last = text.len_lines() - 1;
+        let mut inference = IndentationInference::new(&text, Some("\t"));
+        assert_eq!(inference.context(last).unit, "  ");
+        assert_eq!(inference.samples.len(), INDENT_LOOKBACK_LINES + 1);
+        assert!(!inference.samples.contains_key(&0));
+        inference.context(last);
+        assert_eq!(inference.contexts.len(), 1);
+        inference.context(last - 1);
+        assert_eq!(inference.contexts.len(), 2);
+        assert_eq!(inference.samples.len(), INDENT_LOOKBACK_LINES + 2);
+    }
+
+    #[test]
+    fn smart_newline_blank_line_inheritance_is_local() {
+        for (blank_lines, expected) in [(2, "\n  "), (INDENT_LOOKBACK_LINES + 1, "\n")] {
+            let mut buffer = Buffer::scratch(0);
+            buffer.replace_text(&format!("  code\n{}", "\n".repeat(blank_lines)), false);
+            buffer.cursor = buffer.len_chars();
+            let start = buffer.cursor;
+            buffer.insert_newline_with_smart_indent(true, None, false);
+            assert_eq!(buffer.text.slice(start..).to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn smart_newline_keeps_per_cursor_local_styles_and_one_undo_transaction() {
+        let mut buffer = Buffer::scratch(0);
+        let original = format!(
+            "\tcode\nfirst {{\n{}  second {{",
+            "\n".repeat(INDENT_LOOKBACK_LINES + 1)
+        );
+        buffer.replace_text(&original, false);
+        let first = buffer.char_index_for_line_col(1, usize::MAX);
+        let second = buffer.len_chars();
+        buffer.set_cursors(first, vec![second]);
+        buffer.insert_newline_with_smart_indent(true, None, false);
+        assert_eq!(buffer.text.slice(first..first + 2).to_string(), "\n\t");
+        assert_eq!(buffer.text.slice(second + 2..).to_string(), "\n    ");
+        let edited = buffer.text.clone();
+        buffer.undo();
+        assert_eq!(buffer.text.to_string(), original);
+        assert_eq!(buffer.cursor, first);
+        assert_eq!(buffer.secondary_cursors(), &[second]);
+        buffer.redo();
+        assert_eq!(buffer.text, edited);
+
+        buffer.replace_text("{a{", false);
+        buffer.set_cursors(1, vec![3]);
+        buffer.insert_newline_with_smart_indent(true, Some("  "), false);
+        assert_eq!(buffer.text.to_string(), "{\n  a{\n  ");
+        assert_eq!(buffer.cursor, 4);
+        assert_eq!(buffer.secondary_cursors(), &[9]);
+    }
+
+    #[test]
+    fn smart_newline_reads_long_line_delimiters_without_copying_line_content() {
+        let mut buffer = Buffer::scratch(0);
+        let original = format!("    {} {{}}", "界".repeat(100_000));
+        buffer.replace_text(&original, false);
+        buffer.cursor = buffer.len_chars() - 1;
+        let start = buffer.cursor;
+        buffer.insert_newline_with_smart_indent(true, None, false);
+        assert_eq!(buffer.text.slice(start..).to_string(), "\n        }");
+        buffer.undo();
+        buffer.set_cursor_line_col(0, 4);
+        buffer.insert_newline_with_smart_indent(true, None, false);
+        assert_eq!(buffer.text.slice(0..10).to_string(), "    \n    界");
+
+        buffer.replace_text("    }", false);
+        buffer.cursor = 4;
+        buffer.insert_newline_with_smart_indent(true, None, false);
+        assert_eq!(buffer.text.to_string(), "    \n}");
+        buffer.replace_text("    {", false);
+        buffer.cursor = buffer.len_chars();
+        buffer.insert_newline_with_smart_indent(false, None, false);
+        assert_eq!(buffer.text.to_string(), "    {\n");
+    }
+
+    #[test]
+    fn indentation_sampling_and_delimiter_lookaround_have_character_budgets() {
+        let mut buffer = Buffer::scratch(0);
+        buffer.replace_text(&format!("{}code", " ".repeat(INDENT_SCAN_CHARS)), false);
+        buffer.cursor = buffer.len_chars();
+        assert_eq!(buffer.indent_unit(Some("\t")), "\t");
+        buffer.insert_newline_with_smart_indent(true, Some("\t"), false);
+        // Current indentation is preserved even when too long to infer a unit.
+        assert_eq!(buffer.text.line(1).len_chars(), INDENT_SCAN_CHARS);
+
+        buffer.replace_text(&format!("{{{}", " ".repeat(INDENT_SCAN_CHARS)), false);
+        buffer.cursor = buffer.len_chars();
+        let start = buffer.cursor;
+        buffer.insert_newline_with_smart_indent(true, None, false);
+        assert_eq!(buffer.text.slice(start..).to_string(), "\n");
     }
 
     #[test]

@@ -1035,6 +1035,46 @@ fn dired_details_columns_are_aligned() {
 }
 
 #[test]
+fn dired_details_width_tracks_filter_refresh_and_directory_changes() {
+    let tmp = unique_tmp_dir();
+    let first = tmp.join("first");
+    let second = tmp.join("second");
+    fs::create_dir_all(first.join("long_directory_name")).expect("mkdir first");
+    fs::create_dir_all(&second).expect("mkdir second");
+    fs::write(first.join("a.txt"), "a\n").expect("write first");
+    fs::write(second.join("b"), "b\n").expect("write second");
+
+    let mut app = App::new_with_initial_path(Some(first.clone())).expect("app");
+    let width = |app: &App| {
+        app.current_dired_state()
+            .expect("dired")
+            .details_name_width()
+    };
+    assert_eq!(width(&app), "long_directory_name/".chars().count());
+    app.handle_key(key(Key::Char('t'), KeyModifiers::NONE));
+    assert!(app.dired_show_details());
+    assert_eq!(width(&app), "long_directory_name/".chars().count());
+
+    app.handle_key(key(Key::Char('f'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('^'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('a'), KeyModifiers::NONE));
+    assert_eq!(width(&app), 5);
+    app.handle_key(key(Key::Esc, KeyModifiers::NONE));
+    assert_eq!(width(&app), "long_directory_name/".chars().count());
+
+    fs::remove_dir(first.join("long_directory_name")).expect("remove directory");
+    app.refresh_current_dired_buffer().expect("refresh");
+    assert_eq!(width(&app), 5);
+    app.open_dired(second.clone(), true).expect("open second");
+    assert_eq!(width(&app), 1);
+    fs::remove_file(second.join("b")).expect("remove file");
+    app.refresh_current_dired_buffer().expect("refresh empty");
+    assert_eq!(width(&app), 0);
+    assert_eq!(app.editor.current().text.to_string(), "(empty)");
+    fs::remove_dir_all(tmp).expect("cleanup");
+}
+
+#[test]
 fn dired_paste_skips_existing_destination_entries() {
     let tmp = unique_tmp_dir();
     let source = tmp.join("source");

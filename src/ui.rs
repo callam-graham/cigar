@@ -15,9 +15,7 @@ use crate::app::keybindings::{
     entry_columns as keybindings_entry_columns, row_text as keybindings_row_text,
 };
 use crate::app::{App, Focus, LineNumberMode, MinibufferMode, SplitOrientation};
-use crate::editor::{
-    AgendaRow, Buffer, DiredEntry, GitBlameState, GitStatusRow, KeybindingsRow, MajorMode,
-};
+use crate::editor::{AgendaRow, Buffer, GitBlameState, GitStatusRow, KeybindingsRow, MajorMode};
 use crate::text_metrics::char_col_to_screen_col;
 const EDITOR_HORIZONTAL_PADDING: u16 = 1;
 
@@ -298,11 +296,16 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                     content_area.height as usize,
                 ),
                 _ => {
+                    let height = content_area.height as usize;
                     let highlighted = match &buffer.major_mode {
-                        MajorMode::Dired(state) => dired_text(app, &state.entries, cursor_line),
-                        MajorMode::Agenda(state) => agenda_text(app, &state.rows, cursor_line),
+                        MajorMode::Dired(state) => {
+                            dired_text(app, state, cursor_line, viewport_top, height)
+                        }
+                        MajorMode::Agenda(state) => {
+                            agenda_text(app, &state.rows, cursor_line, viewport_top, height)
+                        }
                         MajorMode::Keybindings(state) => {
-                            keybindings_text(app, &state.rows, cursor_line)
+                            keybindings_text(app, &state.rows, cursor_line, viewport_top, height)
                         }
                         MajorMode::Text
                         | MajorMode::Terminal(_)
@@ -310,19 +313,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                         | MajorMode::GitDiff(_)
                         | MajorMode::GitBlame(_) => unreachable!(),
                     };
-                    let mut text_lines = Vec::new();
-                    for visual_row in 0..(content_area.height as usize) {
-                        let line_idx = viewport_top + visual_row;
-                        if line_idx >= total_lines {
-                            break;
-                        }
-                        if let Some(line) = highlighted.lines.get(line_idx) {
-                            text_lines.push(line.clone());
-                        } else {
-                            text_lines.push(Line::default());
-                        }
-                    }
-                    text_lines
+                    highlighted.lines
                 }
             }
         };
@@ -829,20 +820,35 @@ fn minibuffer_display_input(app: &App) -> String {
     }
 }
 
-fn dired_text(app: &App, entries: &[DiredEntry], cursor_line: usize) -> Text<'static> {
-    let rows = dired::build_rows(entries, app.dired_show_details());
-    if rows.is_empty() {
+fn dired_text(
+    app: &App,
+    state: &crate::editor::DiredState,
+    cursor_line: usize,
+    top: usize,
+    height: usize,
+) -> Text<'static> {
+    if height == 0 {
+        return Text::default();
+    }
+    if state.entries.is_empty() && top == 0 {
         return Text::from(Line::from(Span::styled(
             "(empty)",
             Style::default().fg(app.theme.ui.gutter_other.into()),
         )));
     }
 
+    let rows = dired::build_rows_window(
+        &state.entries,
+        app.dired_show_details(),
+        state.details_name_width(),
+        top,
+        height,
+    );
     let lines = rows
         .into_iter()
         .enumerate()
         .map(|(idx, row)| {
-            let row_style = if idx == cursor_line {
+            let row_style = if top + idx == cursor_line {
                 Style::default()
                     .fg(app.theme.ui.minibuffer_selected_fg.into())
                     .bg(app.theme.ui.minibuffer_selected_bg.into())
@@ -877,8 +883,17 @@ fn dired_text(app: &App, entries: &[DiredEntry], cursor_line: usize) -> Text<'st
     Text::from(lines)
 }
 
-fn agenda_text(app: &App, rows: &[AgendaRow], cursor_line: usize) -> Text<'static> {
-    if rows.is_empty() {
+fn agenda_text(
+    app: &App,
+    rows: &[AgendaRow],
+    cursor_line: usize,
+    top: usize,
+    height: usize,
+) -> Text<'static> {
+    if height == 0 {
+        return Text::default();
+    }
+    if rows.is_empty() && top == 0 {
         return Text::from(Line::from(Span::styled(
             "(no pending tasks)",
             Style::default().fg(app.theme.ui.gutter_other.into()),
@@ -888,6 +903,8 @@ fn agenda_text(app: &App, rows: &[AgendaRow], cursor_line: usize) -> Text<'stati
     let lines = rows
         .iter()
         .enumerate()
+        .skip(top)
+        .take(height)
         .map(|(idx, row)| {
             let row_style = if idx == cursor_line {
                 Style::default()
@@ -1226,10 +1243,18 @@ fn git_blame_lines(
         .collect()
 }
 
-fn keybindings_text(app: &App, rows: &[KeybindingsRow], cursor_line: usize) -> Text<'static> {
+fn keybindings_text(
+    app: &App,
+    rows: &[KeybindingsRow],
+    cursor_line: usize,
+    top: usize,
+    height: usize,
+) -> Text<'static> {
     let lines = rows
         .iter()
         .enumerate()
+        .skip(top)
+        .take(height)
         .map(|(idx, row)| {
             let row_style = if idx == cursor_line {
                 Style::default().bg(app.theme.ui.selection_bg.into())
@@ -1984,8 +2009,8 @@ mod tests {
     use crate::app::App;
     use crate::app::git_workflow::BlameLine;
     use crate::editor::{
-        AgendaPriority, AgendaRow, AgendaTask, Buffer, DiredEntry, GitBlameState, GitTarget,
-        KeybindingsRow, MajorMode,
+        AgendaPriority, AgendaRow, AgendaTask, Buffer, DiredEntry, DiredState, GitBlameState,
+        GitTarget, KeybindingsRow, MajorMode,
     };
     use crate::text_metrics::char_col_to_screen_col;
     use ratatui::{Terminal, backend::TestBackend, layout::Rect, style::Color};
@@ -2322,16 +2347,21 @@ mod tests {
         let app = App::new().expect("app");
         let text = dired_text(
             &app,
-            &[DiredEntry {
-                path: PathBuf::from("/tmp/a.txt"),
-                name: "a.txt".to_string(),
-                is_dir: false,
-                marked: false,
-                extension: Some("txt".to_string()),
-                size_bytes: 1,
-                modified_unix_secs: None,
-            }],
+            &DiredState::new(
+                PathBuf::from("/tmp"),
+                vec![DiredEntry {
+                    path: PathBuf::from("/tmp/a.txt"),
+                    name: "a.txt".to_string(),
+                    is_dir: false,
+                    marked: false,
+                    extension: Some("txt".to_string()),
+                    size_bytes: 1,
+                    modified_unix_secs: None,
+                }],
+            ),
             0,
+            0,
+            1,
         );
         let line = text.lines.first().expect("line");
         let rendered = line
@@ -2362,6 +2392,8 @@ mod tests {
                 }),
             ],
             1,
+            0,
+            2,
         );
         let header = text.lines.first().expect("header");
         let task = text.lines.get(1).expect("task");
@@ -2382,13 +2414,134 @@ mod tests {
         assert!(task_text.contains("high"));
     }
 
+    fn line_text(line: &ratatui::text::Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn dired_rendering_windows_keep_global_row_indices_and_buffer_text() {
+        let app = App::new().expect("app");
+        let entries = (0..10_000)
+            .map(|idx| DiredEntry {
+                path: PathBuf::from(format!("/tmp/entry-{idx}")),
+                name: format!("entry-{idx}"),
+                is_dir: idx % 2 == 0,
+                marked: idx == 5_001,
+                extension: None,
+                size_bytes: 42,
+                modified_unix_secs: None,
+            })
+            .collect();
+        let state = DiredState::new(PathBuf::from("/tmp"), entries);
+        let buffer_text =
+            crate::app::dired::render_text(&crate::app::dired::build_rows(&state.entries, false));
+        let window = dired_text(&app, &state, 5_001, 5_000, 3);
+        assert_eq!(window.lines.len(), 3);
+        assert_eq!(
+            window.lines.iter().map(line_text).collect::<Vec<_>>(),
+            buffer_text.lines().skip(5_000).take(3).collect::<Vec<_>>()
+        );
+        assert!(line_text(&window.lines[1]).starts_with("* "));
+        assert_eq!(window.lines[0].style.bg, None);
+        assert_eq!(
+            window.lines[1].style.bg,
+            Some(app.theme.ui.minibuffer_selected_bg.into())
+        );
+        assert_eq!(window.lines[2].style.bg, None);
+        assert_eq!(dired_text(&app, &state, 0, 9_999, 3).lines.len(), 1);
+        assert!(dired_text(&app, &state, 0, 10_000, 3).lines.is_empty());
+        assert!(dired_text(&app, &state, 0, usize::MAX, 3).lines.is_empty());
+        assert!(dired_text(&app, &state, 0, 5_000, 0).lines.is_empty());
+    }
+
+    #[test]
+    fn agenda_rendering_windows_keep_global_cursor_styling() {
+        let app = App::new().expect("app");
+        let rows = (0..10_000)
+            .map(|idx| AgendaRow::Header(format!("category-{idx}")))
+            .collect::<Vec<_>>();
+        let window = agenda_text(&app, &rows, 5_001, 5_000, 3);
+        assert_eq!(window.lines.len(), 3);
+        assert_eq!(line_text(&window.lines[0]), "category-5000");
+        assert_eq!(line_text(&window.lines[2]), "category-5002");
+        assert_eq!(window.lines[0].style.bg, None);
+        assert_eq!(
+            window.lines[1].style.bg,
+            Some(app.theme.ui.minibuffer_selected_bg.into())
+        );
+        assert_eq!(window.lines[2].style.bg, None);
+        assert_eq!(agenda_text(&app, &rows, 0, 9_999, 3).lines.len(), 1);
+        assert!(agenda_text(&app, &rows, 0, 10_000, 3).lines.is_empty());
+        assert!(agenda_text(&app, &rows, 0, usize::MAX, 3).lines.is_empty());
+        assert!(agenda_text(&app, &rows, 0, 5_000, 0).lines.is_empty());
+    }
+
+    #[test]
+    fn keybindings_rendering_windows_match_buffer_text_and_cursor_styling() {
+        let app = App::new().expect("app");
+        let rows = crate::app::keybindings::manual_rows();
+        let text = crate::app::keybindings::rows_to_text(&rows);
+        let full = keybindings_text(&app, &rows, 31, 0, rows.len());
+        let window = keybindings_text(&app, &rows, 31, 30, 5);
+        assert_eq!(window.lines.len(), 5);
+        assert_eq!(window.lines, full.lines[30..35]);
+        assert_eq!(
+            window.lines.iter().map(line_text).collect::<Vec<_>>(),
+            text.lines().skip(30).take(5).collect::<Vec<_>>()
+        );
+        assert_eq!(window.lines[0].style.bg, None);
+        assert_eq!(
+            window.lines[1].style.bg,
+            Some(app.theme.ui.selection_bg.into())
+        );
+        assert_eq!(
+            keybindings_text(&app, &rows, 0, rows.len() - 1, 5)
+                .lines
+                .len(),
+            1
+        );
+        assert!(
+            keybindings_text(&app, &rows, 0, rows.len(), 5)
+                .lines
+                .is_empty()
+        );
+        assert!(
+            keybindings_text(&app, &rows, 0, usize::MAX, 5)
+                .lines
+                .is_empty()
+        );
+        assert!(keybindings_text(&app, &rows, 0, 30, 0).lines.is_empty());
+    }
+
+    #[test]
+    fn empty_major_modes_show_placeholders_only_in_the_first_visible_row() {
+        let app = App::new().expect("app");
+        let state = DiredState::new(PathBuf::from("/tmp"), Vec::new());
+        assert_eq!(
+            line_text(&dired_text(&app, &state, 0, 0, 3).lines[0]),
+            "(empty)"
+        );
+        assert_eq!(
+            line_text(&agenda_text(&app, &[], 0, 0, 3).lines[0]),
+            "(no pending tasks)"
+        );
+        assert!(dired_text(&app, &state, 0, 1, 3).lines.is_empty());
+        assert!(agenda_text(&app, &[], 0, 1, 3).lines.is_empty());
+        assert!(dired_text(&app, &state, 0, 0, 0).lines.is_empty());
+        assert!(agenda_text(&app, &[], 0, 0, 0).lines.is_empty());
+        assert!(keybindings_text(&app, &[], 0, 0, 3).lines.is_empty());
+    }
+
     #[test]
     fn keybindings_rendering_matches_the_buffer_text() {
         let app = App::new().expect("app");
         let rows = crate::app::keybindings::manual_rows();
         let buffer_text = crate::app::keybindings::rows_to_text(&rows);
 
-        let text = keybindings_text(&app, &rows, 0);
+        let text = keybindings_text(&app, &rows, 0, 0, rows.len());
 
         // Styling may lag or vary, but rendered text must always equal the buffer.
         let rendered = text
@@ -2417,6 +2570,8 @@ mod tests {
                 key_width: 12,
             }],
             0,
+            0,
+            1,
         );
 
         let spans = &text.lines.first().expect("entry line").spans;

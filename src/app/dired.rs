@@ -225,17 +225,26 @@ impl FileSystem for RealFileSystem {
 }
 
 pub fn build_rows(entries: &[DiredEntry], show_details: bool) -> Vec<DiredRow> {
-    let name_width = entries
-        .iter()
-        .map(|entry| {
-            let base = entry.name.chars().count();
-            if entry.is_dir { base + 1 } else { base }
-        })
-        .max()
-        .unwrap_or(0);
+    let name_width = if show_details {
+        DiredState::entry_name_width(entries)
+    } else {
+        0
+    };
+    build_rows_window(entries, show_details, name_width, 0, entries.len())
+}
 
+/// Format only a visible window, using the directory's cached global alignment.
+pub(crate) fn build_rows_window(
+    entries: &[DiredEntry],
+    show_details: bool,
+    name_width: usize,
+    top: usize,
+    count: usize,
+) -> Vec<DiredRow> {
     entries
         .iter()
+        .skip(top)
+        .take(count)
         .map(|entry| {
             let mark = if entry.marked { '*' } else { ' ' };
             let icon = if entry.is_dir { "📁" } else { "📄" };
@@ -852,7 +861,7 @@ impl App {
         let text = self.render_dired_text(&entries);
         let buffer = &mut self.editor.buffers[index];
         if let MajorMode::Dired(state) = &mut buffer.major_mode {
-            state.entries = entries;
+            state.replace_entries(entries);
         }
         buffer.text = Rope::from_str(&text);
         let selected_row = Self::dired_entry_row_for_index(selected_index);
@@ -888,7 +897,7 @@ impl App {
         let buffer = self.editor.current_mut();
         buffer.name = format!("*dired:{}*", cwd.display());
         buffer.path = Some(cwd.clone());
-        buffer.major_mode = MajorMode::Dired(DiredState { cwd, entries });
+        buffer.major_mode = MajorMode::Dired(DiredState::new(cwd, entries));
         buffer.text = Rope::new();
         buffer.cursor = 0;
         buffer.clear_selection();
@@ -1740,6 +1749,61 @@ mod tests {
         let rendered = render_text(&rows);
         assert!(rendered.contains("* 📄 a.rs"));
         assert!(rendered.contains("2024-01-01"));
+    }
+
+    #[test]
+    fn row_windows_use_cached_global_alignment_including_offscreen_directories() {
+        let entry = |name: &str, is_dir| DiredEntry {
+            path: PathBuf::from(name),
+            name: name.to_string(),
+            is_dir,
+            marked: false,
+            extension: None,
+            size_bytes: 42,
+            modified_unix_secs: Some(1_704_067_200),
+        };
+        let mut state = DiredState::new(
+            PathBuf::from("/tmp"),
+            vec![
+                entry("a", false),
+                entry("目录-long-name", true),
+                entry("b", false),
+            ],
+        );
+        assert_eq!(
+            state.details_name_width(),
+            "目录-long-name/".chars().count()
+        );
+        let full = build_rows(&state.entries, true);
+        for top in [0, 2] {
+            let window =
+                build_rows_window(&state.entries, true, state.details_name_width(), top, 1);
+            assert_eq!(window.len(), 1);
+            assert_eq!(render_text(&window), render_text(&full[top..top + 1]));
+        }
+        assert!(
+            build_rows_window(&state.entries, true, state.details_name_width(), 0, 0).is_empty()
+        );
+        assert!(
+            build_rows_window(
+                &state.entries,
+                true,
+                state.details_name_width(),
+                usize::MAX,
+                1
+            )
+            .is_empty()
+        );
+
+        state.replace_entries(vec![entry("a", false)]);
+        assert_eq!(state.details_name_width(), 1);
+        let window = build_rows_window(&state.entries, true, state.details_name_width(), 0, 1);
+        assert_eq!(
+            render_text(&window),
+            render_text(&build_rows(&state.entries, true))
+        );
+        state.replace_entries(Vec::new());
+        assert_eq!(state.details_name_width(), 0);
     }
 
     #[test]
