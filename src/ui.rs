@@ -1484,58 +1484,29 @@ fn draw_selection_overlay(
     highlight: ratatui::style::Color,
 ) {
     let ranges = buffer.selection_ranges();
-    if ranges.is_empty() {
-        return;
-    }
-    if buffer.len_chars() == 0 {
-        return;
-    }
+    draw_ranges_overlay(
+        frame,
+        buffer,
+        &ranges,
+        viewport_top,
+        viewport_left,
+        text_area,
+        highlight,
+    );
+}
 
-    let last_char = buffer.len_chars().saturating_sub(1);
-    let buf = frame.buffer_mut();
-
-    for (start, end) in ranges {
-        if start >= end {
-            continue;
-        }
-        let start_line = buffer.text.char_to_line(start.min(last_char));
-        let end_line = buffer
-            .text
-            .char_to_line(end.saturating_sub(1).min(last_char));
-        for line_idx in start_line..=end_line {
-            if line_idx < viewport_top {
-                continue;
-            }
-            let y_off = line_idx - viewport_top;
-            if y_off as u16 >= text_area.height {
-                continue;
-            }
-
-            let line_start = buffer.text.line_to_char(line_idx);
-            let line_end = buffer.text.line_to_char(line_idx + 1);
-            let sel_start = start.max(line_start);
-            let sel_end = end.min(line_end);
-            if sel_start >= sel_end {
-                continue;
-            }
-
-            let col_start = sel_start.saturating_sub(line_start);
-            let col_end = sel_end.saturating_sub(line_start);
-            let visual_start = char_col_to_screen_col(buffer, line_idx, col_start);
-            let visual_end = char_col_to_screen_col(buffer, line_idx, col_end);
-            for col in visual_start.max(viewport_left)..visual_end {
-                let visible_col = col - viewport_left;
-                if visible_col as u16 >= text_area.width {
-                    break;
-                }
-                let x = text_area.x + visible_col as u16;
-                let y = text_area.y + y_off as u16;
-                if let Some(cell) = buf.cell_mut((x, y)) {
-                    cell.set_bg(highlight);
-                }
-            }
-        }
-    }
+/// Intersect an inclusive document line range with the half-open viewport before
+/// walking it. Traversal must depend on viewport height, not selection length.
+fn visible_overlay_lines(
+    start_line: usize,
+    end_line: usize,
+    viewport_top: usize,
+    height: u16,
+) -> std::ops::Range<usize> {
+    start_line.max(viewport_top)
+        ..end_line
+            .saturating_add(1)
+            .min(viewport_top.saturating_add(usize::from(height)))
 }
 
 fn draw_ranges_overlay(
@@ -1547,21 +1518,22 @@ fn draw_ranges_overlay(
     text_area: Rect,
     highlight: ratatui::style::Color,
 ) {
+    if buffer.len_chars() == 0 || text_area.is_empty() {
+        return;
+    }
+    let viewport_right = viewport_left.saturating_add(usize::from(text_area.width));
     let buf = frame.buffer_mut();
     for &(sel_start, sel_end) in ranges {
+        let sel_start = sel_start.min(buffer.len_chars());
+        let sel_end = sel_end.min(buffer.len_chars());
         if sel_start >= sel_end {
             continue;
         }
         let start_line = buffer.text.char_to_line(sel_start);
         let end_line = buffer.text.char_to_line(sel_end.saturating_sub(1));
-        for line_idx in start_line..=end_line {
-            if line_idx < viewport_top {
-                continue;
-            }
+        for line_idx in visible_overlay_lines(start_line, end_line, viewport_top, text_area.height)
+        {
             let y_off = line_idx - viewport_top;
-            if y_off as u16 >= text_area.height {
-                break;
-            }
 
             let line_start = buffer.text.line_to_char(line_idx);
             let line_end = buffer.text.line_to_char(line_idx + 1);
@@ -1571,11 +1543,9 @@ fn draw_ranges_overlay(
             let col_end = sel_line_end.saturating_sub(line_start);
             let visual_start = char_col_to_screen_col(buffer, line_idx, col_start);
             let visual_end = char_col_to_screen_col(buffer, line_idx, col_end);
-            for col in visual_start.max(viewport_left)..visual_end {
+            // Both offsets are bounded before narrowing to terminal coordinates.
+            for col in visual_start.max(viewport_left)..visual_end.min(viewport_right) {
                 let visible_col = col - viewport_left;
-                if visible_col as u16 >= text_area.width {
-                    break;
-                }
                 let x = text_area.x + visible_col as u16;
                 let y = text_area.y + y_off as u16;
                 if let Some(cell) = buf.cell_mut((x, y)) {
@@ -2008,8 +1978,8 @@ fn status_left_text(
 #[cfg(test)]
 mod tests {
     use super::{
-        agenda_text, dired_text, draw, git_blame_lines, git_diff_lines, keybindings_text,
-        status_left_text,
+        agenda_text, dired_text, draw, draw_ranges_overlay, draw_selection_overlay,
+        git_blame_lines, git_diff_lines, keybindings_text, status_left_text, visible_overlay_lines,
     };
     use crate::app::App;
     use crate::app::git_workflow::BlameLine;
@@ -2018,7 +1988,7 @@ mod tests {
         KeybindingsRow, MajorMode,
     };
     use crate::text_metrics::char_col_to_screen_col;
-    use ratatui::{Terminal, backend::TestBackend};
+    use ratatui::{Terminal, backend::TestBackend, layout::Rect, style::Color};
     use ropey::Rope;
     use std::fs;
     use std::path::PathBuf;
@@ -2036,6 +2006,146 @@ mod tests {
         buffer.text = Rope::from_str("\tX\n");
         assert_eq!(char_col_to_screen_col(&buffer, 0, 1), 4);
         assert_eq!(char_col_to_screen_col(&buffer, 0, 2), 5);
+    }
+
+    #[test]
+    fn overlay_line_traversal_is_bounded_by_the_viewport() {
+        assert_eq!(
+            visible_overlay_lines(0, 1_000_000, 500_000, 3),
+            500_000..500_003
+        );
+        assert_eq!(
+            visible_overlay_lines(500_001, 500_001, 500_000, 3),
+            500_001..500_002
+        );
+        assert_eq!(
+            visible_overlay_lines(0, 500_000, 500_000, 3),
+            500_000..500_001
+        );
+        assert_eq!(visible_overlay_lines(0, 499_999, 500_000, 3).count(), 0);
+        assert_eq!(
+            visible_overlay_lines(565_536, 565_536, 500_000, 3).count(),
+            0
+        );
+        assert_eq!(visible_overlay_lines(0, 1_000_000, 500_000, 0).count(), 0);
+        assert_eq!(
+            visible_overlay_lines(0, usize::MAX, usize::MAX - 2, 3).count(),
+            2
+        );
+    }
+
+    fn assert_overlay_cells(
+        buffer: &Buffer,
+        viewport_top: usize,
+        viewport_left: usize,
+        area: Rect,
+        highlighted: &[(u16, u16)],
+    ) {
+        // Exercise the actual selection and replacement-match drawing paths.
+        // Also check cells outside the text surface so clipping cannot silently
+        // overwrite another pane, gutter, or status row.
+        for selection in [true, false] {
+            let mut terminal = Terminal::new(TestBackend::new(12, 6)).expect("terminal");
+            terminal
+                .draw(|frame| {
+                    if selection {
+                        draw_selection_overlay(
+                            frame,
+                            buffer,
+                            viewport_top,
+                            viewport_left,
+                            area,
+                            Color::Red,
+                        );
+                    } else {
+                        draw_ranges_overlay(
+                            frame,
+                            buffer,
+                            &buffer.selection_ranges(),
+                            viewport_top,
+                            viewport_left,
+                            area,
+                            Color::Red,
+                        );
+                    }
+                })
+                .expect("draw overlay");
+            for y in 0..6 {
+                for x in 0..12 {
+                    assert_eq!(
+                        terminal.backend().buffer()[(x, y)].bg == Color::Red,
+                        highlighted.contains(&(x, y)),
+                        "cell ({x}, {y}), selection={selection}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overlays_clip_large_selections_and_do_not_wrap_offscreen_rows() {
+        let mut buffer = Buffer::empty_for_path(3, PathBuf::from("large.txt"));
+        buffer.text = Rope::from_str(&"ab\n".repeat(140_000));
+        let area = Rect::new(2, 1, 4, 2);
+
+        buffer.set_primary_selection(0, buffer.len_chars());
+        assert_overlay_cells(&buffer, 70_000, 0, area, &[(2, 1), (3, 1), (2, 2), (3, 2)]);
+
+        // An offset of 65,536 rows used to wrap to row zero on narrowing to u16.
+        let offscreen = buffer.text.line_to_char(135_536);
+        buffer.set_primary_selection(offscreen, offscreen + 2);
+        assert_overlay_cells(&buffer, 70_000, 0, area, &[]);
+
+        buffer.set_primary_selection(0, 2);
+        assert_overlay_cells(&buffer, 70_000, 0, area, &[]);
+    }
+
+    #[test]
+    fn overlays_do_not_wrap_offscreen_columns() {
+        let mut buffer = Buffer::empty_for_path(4, PathBuf::from("long-line.txt"));
+        buffer.text = Rope::from_str(&"x".repeat(70_000));
+        buffer.set_primary_selection(65_536, 65_538);
+        let area = Rect::new(2, 1, 4, 2);
+        assert_overlay_cells(&buffer, 0, 0, area, &[]);
+        assert_overlay_cells(&buffer, 0, 65_536, area, &[(2, 1), (3, 1)]);
+    }
+
+    #[test]
+    fn overlays_preserve_partial_rows_tabs_wide_characters_and_exclusive_ends() {
+        let mut buffer = Buffer::empty_for_path(5, PathBuf::from("unicode.txt"));
+        buffer.text = Rope::from_str("a\t😀bc\nnext\nlast");
+        let area = Rect::new(2, 1, 4, 2);
+        buffer.set_primary_selection(1, 8);
+        assert_overlay_cells(
+            &buffer,
+            0,
+            0,
+            area,
+            &[(3, 1), (4, 1), (5, 1), (2, 2), (3, 2)],
+        );
+        assert_overlay_cells(&buffer, 0, 3, area, &[(2, 1), (3, 1), (4, 1), (5, 1)]);
+
+        // Ending at the next line's start must not paint any of that next line.
+        buffer.set_primary_selection(1, 6);
+        assert_overlay_cells(&buffer, 0, 0, area, &[(3, 1), (4, 1), (5, 1)]);
+
+        buffer.set_primary_selection(11, buffer.len_chars());
+        assert_overlay_cells(&buffer, 2, 0, area, &[(2, 1), (3, 1), (4, 1), (5, 1)]);
+        assert_overlay_cells(&buffer, 2, 0, Rect::new(2, 1, 4, 0), &[]);
+        assert_overlay_cells(&buffer, 2, 0, Rect::new(2, 1, 0, 2), &[]);
+        buffer.set_primary_selection(0, 0);
+        assert_overlay_cells(&buffer, 0, 0, area, &[]);
+        buffer.text = Rope::new();
+        assert_overlay_cells(&buffer, 0, 0, area, &[]);
+    }
+
+    #[test]
+    fn overlays_paint_disjoint_primary_and_secondary_selections() {
+        let mut buffer = Buffer::empty_for_path(6, PathBuf::from("cursors.txt"));
+        buffer.text = Rope::from_str("abc\ndef\nghi");
+        buffer.set_cursors(1, vec![9]);
+        buffer.move_right(true);
+        assert_overlay_cells(&buffer, 0, 0, Rect::new(2, 1, 4, 3), &[(3, 1), (3, 3)]);
     }
 
     #[test]

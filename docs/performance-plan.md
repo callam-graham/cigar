@@ -1,0 +1,171 @@
+# Performance improvement plan
+
+## Scope and status
+
+Created 2026-10-03 from a read-only review of the terminal frontend, shared
+editor/application code, and GUI prototype. Findings are based on code inspection;
+latency and allocation improvements still need measurement in release builds.
+
+Statuses: pending, in progress, completed. Complete each step after its relevant
+regression checks and `cargo test` pass. Record implementation details and results
+here. Preserve current editing semantics, origin/generation validation, and
+frontend boundaries.
+
+## Ordered implementation steps
+
+### 1. Bound selection and replacement-match overlays — completed
+
+- Intersect selected/matched line ranges with the visible viewport before looping.
+- Check row and column offsets as `usize` before narrowing to terminal coordinates.
+- Preserve exclusive selection ends, partial rows, horizontal scrolling, tabs,
+  wide characters, and primary/secondary selections.
+- Add coverage for large offsets, offscreen ranges, viewport intersections, and
+  rendered highlights. Avoid wall-clock assertions in regression tests.
+- References: `src/ui.rs:draw_selection_overlay`, `draw_ranges_overlay`.
+- Acceptance: row traversal is bounded by visible rows per range; offscreen
+  offsets cannot wrap into the viewport; regression tests and `cargo test` pass.
+
+### 2. Window major-mode rendering — pending
+
+- Materialize only visible Dired, Agenda, and keybindings rows.
+- Cache Dired details-column width when entries/display settings change.
+- Follow the existing viewport-bounded Git renderers.
+- References: `src/ui.rs:dired_text`, `agenda_text`, `keybindings_text`;
+  `src/app/dired.rs:build_rows`.
+- Acceptance: scrolling a large directory/agenda does not format all rows;
+  displayed text and alignment remain unchanged.
+
+### 3. Cache or bound indentation inference — pending
+
+- Remove document-prefix scans and whole-line allocations from routine Enter.
+- Share inferred indentation within a multi-cursor transaction.
+- Choose cached/incremental inference if preserving exact global inference;
+  document any deliberate semantics change from bounded local sampling.
+- References: `src/editor.rs:smart_indent_insert`, `infer_indent_unit`,
+  `nearest_nonblank_indent`.
+- Acceptance: Enter near EOF does not rescan the document prefix; indentation
+  and multi-cursor regression cases pass.
+
+### 4. Move previews off the UI thread — pending
+
+- Cache terminal Dired previews; perform reads/enumeration on a worker with
+  generation validation and byte/line-length budgets.
+- Debounce and asynchronously load consult-find previews; retain a bounded cache.
+- References: `src/app/dired.rs:dired_preview_text_for_buffer`,
+  `src/app/mod.rs:preview_find_path`.
+- Acceptance: drawing and candidate navigation perform no preview filesystem IO;
+  late results cannot replace a newer selection's preview.
+
+### 5. Optimize consult-line candidate processing — pending
+
+- Cache bounded line previews and normalized search keys by buffer revision.
+- Normalize queries once and select the best 200 without sorting all matches.
+- Consider background indexing for large buffers with origin validation.
+- References: `src/app/mod.rs:goto_line_candidates`,
+  `src/app/minibuffer.rs:refresh_candidates`, `src/app/helpers.rs:fuzzy_match_score`.
+- Acceptance: query updates do not rebuild whole-document candidate strings;
+  ranking and candidate navigation remain correct.
+
+### 6. Background remaining Git operations and batch stage-all — pending
+
+- Move synchronous stage/unstage/commit/amend/discard work behind the Git worker
+  boundary while retaining confirmation and stale-result protections.
+- Stage all paths with one repository/index/filter session and one index write.
+- References: `src/app/mod.rs` Git action/confirmation flows;
+  `src/app/git_status.rs:stage_path`, `stage_all_unstaged_paths`.
+- Acceptance: UI stays responsive during operations; stage-all does not rewrite
+  the index per file; Git behavior tests pass.
+
+### 7. Bound terminal long-line work — pending
+
+- Render horizontally bounded source windows instead of expanding/cloning whole
+  offscreen line contents.
+- Share source-to-screen mappings across text, carets, selections, and annotations;
+  use Rope iterators rather than repeated indexed character reads.
+- References: `src/syntax.rs` terminal display-line construction;
+  `src/text_metrics.rs`, `src/ui.rs` horizontal clipping/overlays.
+- Acceptance: minified/generated lines remain responsive; tabs, Unicode widths,
+  syntax source offsets, and horizontal scrolling remain correct.
+
+### 8. Improve high-cursor-count and replacement operations — pending
+
+- Replace per-cursor edit-list scans with a sorted sweep or prefix-sum lookup.
+- Convert match byte offsets through Rope indexing or a monotonic character scan.
+- Batch query-replace undo bookkeeping where consistent with command semantics.
+- References: `src/editor.rs:map_cursor_after_deletions`,
+  `map_cursor_after_insertions`; `src/app/mod.rs:find_literal_matches`, regex
+  multi-cursor and query-replace flows.
+- Acceptance: dense matches/cursors avoid quadratic remapping/prefix recounting;
+  Unicode positions, cursor identity, overlap handling, and undo remain correct.
+
+### 9. Reduce redundant background work — pending
+
+- Keep an unfiltered Dired snapshot; update marks/filter/sort without rereading
+  the directory; coalesce refresh requests and avoid redundant sorting.
+- Share project file lists, unify root-keyed caches, stream file searches, and
+  cancel superseded searches between bounded units of work.
+- Debounce/coalesce automatic LSP completion; cache Git gutter baseline conversion.
+- References: `src/app/dired.rs` reload/filter/mark flows;
+  `src/app/mod.rs` project search, completion, and gutter scheduling;
+  `src/app/git_gutter.rs`.
+- Acceptance: rapid input does not create redundant unbounded worker work or
+  delay the newest requested result behind avoidable obsolete work.
+
+### 10. Prevent blocking PTY input writes — pending
+
+- Use an ordered writer queue or nonblocking writes with pending-buffer handling.
+- Preserve ordering for keys, paste, mouse events, and parser replies; bound
+  queue memory and integrate teardown.
+- Reference: `src/app/terminal.rs` write and polling paths.
+- Acceptance: a large paste or non-reading child cannot block editor servicing.
+
+### 11. Optimize GUI snapshots and layout caches — pending
+
+- Share immutable major-mode content independently of cursor/selection state.
+- Build rich spans with an ordered sweep instead of repeated style-range searches.
+- Use per-buffer syntax/inlay generations and consolidate repeated viewport sync.
+- References: `crates/cigar-gui/src/main.rs:build_pane_views`,
+  `src/editor.rs:frontend_view_snapshot`, GUI `line_layout.rs` and `editor_view.rs`.
+- Acceptance: cursor-only movement does not deep-clone mode data; paragraph/cache
+  updates remain correct across edits, syntax arrivals, scale changes, and inlays.
+
+## Follow-up candidates
+
+- Index annotations/carets by visible line instead of repeatedly scanning all data.
+- Move destruction of large retired syntax caches off the UI thread.
+- Avoid synchronous whole-document parsing/scanning for semantic region expansion,
+  delimiter expansion, and conflict navigation.
+- Stream saves from immutable Rope snapshots on a worker, validating saved revision.
+- Virtualize GUI buffer-picker candidates.
+
+## Measurement strategy
+
+Use release builds and record input-handler/draw p50, p95, and p99 durations plus
+allocation counts. Exercise large source files, select-all, large directories and
+agendas, long single-line files, thousands of cursors, and repositories with many
+changed files. Report measured results separately from complexity improvements.
+
+## Implementation log
+
+- 2026-10-03: Tracking plan created. No performance measurements taken yet.
+- 2026-10-03: Step 1 completed in `src/ui.rs`. Selection painting now shares the
+  replacement-match overlay implementation. Line ranges are intersected with the
+  viewport before traversal; visual column ranges are clipped before coordinate
+  conversion. Row traversal is bounded by viewport height per range, regardless
+  of the selected document length. Existing visual-column calculation costs for
+  long lines remain covered by step 7.
+  - Added five regression tests covering bounded traversal, a 140,000-line
+    selection, offscreen row/column offsets of 65,536, partial rows, horizontal
+    scrolling, tabs, wide characters, exclusive ends, EOF, empty surfaces/buffers,
+    and disjoint primary/secondary selections. Rendering cases exercise both
+    selection and replacement-match paths and verify cells outside the surface.
+  - `cargo test`: passed, 471 tests passed, 13 ignored, 0 failed. Initial cold
+    compilation exceeded the command timeout; the subsequent run completed.
+  - `git diff --check`: passed.
+  - `cargo fmt --all -- --check`: reported existing formatting differences across
+    the repository. Formatting suggestions for the new code were applied;
+    unrelated formatting differences were left for a separate cleanup.
+  - Updated `AGENTS.md` with the viewport-bounded overlay invariant.
+  - No release-build timings or allocation measurements claimed.
+
+Next implementation step: **2. Window major-mode rendering**.

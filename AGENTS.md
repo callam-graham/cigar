@@ -185,6 +185,10 @@ Ratatui rendering layer.
   - leader help popup
   - dired goto popup
   - diagnostics panel and hover popup.
+- Selection and replacement-match overlays intersect document ranges with the
+  visible viewport before traversing rows. Row and column offsets are bounded as
+  `usize` before converting to terminal coordinates, so large offsets cannot wrap
+  into the visible surface.
 - Renders terminal buffers as terminal screen text without syntax highlighting.
 - Uses dired-specific row rendering for dired buffers (icons, extension-based colors, optional details columns).
 - Suppresses line-number gutter for dired buffers.
