@@ -36,7 +36,7 @@ pub(super) const SECTIONS: &[KeybindingSection] = &[
         "This Buffer",
         &[
             ("Up / Down", "Move one line"),
-            ("PageUp / PageDown", "Move half a page"),
+            ("PageUp / PageDown", "Move half a page and center on cursor"),
             ("Home / End", "Move to start / end of line"),
             ("n / p", "Jump to next / previous section"),
             ("?", "Mode help popup"),
@@ -103,7 +103,10 @@ pub(super) const SECTIONS: &[KeybindingSection] = &[
                 "Prompt for a char and jump back / forward to it",
             ),
             ("Home / End", "Move to line start / end"),
-            ("PageUp / PageDown", "Move by half a page"),
+            (
+                "PageUp / PageDown",
+                "Move by half a page and center on cursor",
+            ),
             ("Ctrl+Alt+C then %", "Select the whole buffer"),
             ("Ctrl+Alt+N", "Expand the selection semantically"),
         ],

@@ -10,7 +10,7 @@
 - `Ctrl+Shift+Z`: Redo
 - `Alt+X` or `F4`: Open command minibuffer
 - `F1`: Open the built-in keybinding manual in a read-only `*keybindings*` buffer
-- `Ctrl+F`: `consult-line` jump-to-line picker
+- `Ctrl+F`: `consult-line` jump-to-line picker; highlights the selected preview line in the editor
 - `F6`: Open the git status porcelain for the current repository
 - `F7`: Open a terminal buffer
 - `Ctrl+Alt+Shift+D`: Open dired in the current working directory
@@ -75,8 +75,10 @@ span (or the cursor line when there is no selection), and are a single undo step
 - `Ctrl+Left` / `Ctrl+Right`: Move by word
 - `Ctrl+Alt+Left` / `Ctrl+Alt+Right`: Move to the end of the previous / next word
 - `Home` / `End`: Move to line start/end
-- `PageUp` / `PageDown`: Move by half page
+- `PageUp` / `PageDown`: Move by half page and center the screen on the cursor (clamped at file boundaries)
 - `F3`: Center screen on current cursor line
+
+Page movement also centers the cursor in dired, agenda, git status/diff/blame, and the keybinding manual. Terminal scrollback and calendar page keys retain their mode-specific behavior.
 
 ## Dired Mode
 - `Left`: Move to parent directory

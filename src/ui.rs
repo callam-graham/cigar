@@ -404,7 +404,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 }
             }
             if let Some((start, end)) = app.terminal_scrollback_selection(buffer_id) {
-                highlight_terminal_rows(
+                highlight_rows(
                     frame,
                     text_area,
                     viewport_top,
@@ -418,6 +418,22 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 Paragraph::new(Text::from(text_lines))
                     .scroll((0, viewport_left.min(u16::MAX as usize) as u16)),
                 text_area,
+            );
+        }
+        if pane_idx == active_pane
+            && app.focus == Focus::Minibuffer(MinibufferMode::GotoLine)
+            && let Some(crate::app::Candidate {
+                action: crate::app::CandidateAction::GotoLine(line),
+                ..
+            }) = app.minibuffer.candidates.get(app.minibuffer.selected)
+        {
+            highlight_rows(
+                frame,
+                text_area,
+                viewport_top,
+                *line,
+                *line,
+                app.theme.ui.selection_bg.into(),
             );
         }
         {
@@ -1916,9 +1932,9 @@ fn git_gutter_color(app: &App, mark: GutterMark) -> Color {
     .into()
 }
 
-/// Paints the scrollback selection background over already-rendered terminal
-/// rows. `start`/`end` are inclusive absolute terminal rows.
-fn highlight_terminal_rows(
+/// Paints a background over already-rendered rows, including empty cells.
+/// `start`/`end` are inclusive absolute document rows.
+fn highlight_rows(
     frame: &mut Frame,
     area: Rect,
     viewport_top: usize,

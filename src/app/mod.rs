@@ -1060,6 +1060,7 @@ pub struct App {
     git_branch: Option<String>,
     pub lsp: LspManager,
     viewport_rows: usize,
+    pending_cursor_center: bool,
     pending_input: PendingInput,
     split_orientation: Option<SplitOrientation>,
     primary_pane: PaneState,
@@ -1178,6 +1179,7 @@ impl App {
             git_branch,
             lsp: LspManager::default(),
             viewport_rows: 1,
+            pending_cursor_center: false,
             pending_input: PendingInput::None,
             split_orientation: None,
             primary_pane: PaneState {
@@ -1296,6 +1298,9 @@ impl App {
                 needs_redraw = true;
             }
             if needs_redraw {
+                // Painting uses the hardware cursor to reach changed cells. Keep
+                // those transient positions invisible until draw restores it.
+                terminal.hide_cursor()?;
                 terminal.draw(|frame| crate::ui::draw(frame, self))?;
                 needs_redraw = false;
             }
@@ -2080,6 +2085,9 @@ impl App {
     }
 
     fn center_cursor_in_view(&mut self) {
+        // The picker may close (or change height) before the next frame. Repeat
+        // centering once the active pane has measured its actual drawable size.
+        self.pending_cursor_center = true;
         let buffer_id = self.editor.current().id;
         let is_terminal = self.editor.current().is_terminal_mode();
         let cursor_line = if is_terminal {

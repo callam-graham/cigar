@@ -51,6 +51,7 @@ enum EditorAction {
     MoveLeft { selecting: bool },
     MoveRight { selecting: bool },
     MoveVertical { direction: isize, selecting: bool },
+    MovePage { direction: isize, selecting: bool },
     MoveLineStart { selecting: bool },
     MoveLineEnd { selecting: bool },
     ToggleCommentRegion,
@@ -350,11 +351,11 @@ impl App {
                 direction: 1,
                 selecting: false,
             }),
-            (Key::PageUp, _) => Some(EditorAction::MoveVertical {
+            (Key::PageUp, _) => Some(EditorAction::MovePage {
                 direction: -((viewport_rows / 2).max(1) as isize),
                 selecting: false,
             }),
-            (Key::PageDown, _) => Some(EditorAction::MoveVertical {
+            (Key::PageDown, _) => Some(EditorAction::MovePage {
                 direction: (viewport_rows / 2).max(1) as isize,
                 selecting: false,
             }),
@@ -503,6 +504,13 @@ impl App {
                 direction,
                 selecting,
             } => self.move_vertical(direction, selecting),
+            EditorAction::MovePage {
+                direction,
+                selecting,
+            } => {
+                self.move_vertical(direction, selecting);
+                self.center_cursor_in_view();
+            }
             EditorAction::MoveLineStart { selecting } => {
                 self.editor.current_mut().move_line_start(selecting);
                 self.ensure_cursor_visible();

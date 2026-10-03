@@ -189,6 +189,9 @@ Ratatui rendering layer.
 - Uses dired-specific row rendering for dired buffers (icons, extension-based colors, optional details columns).
 - Suppresses line-number gutter for dired buffers.
 - Text buffers can render line numbers in three modes: `none` (default), `relative`, or `absolute`.
+- Consult-line paints the selected candidate's full visible text row with the theme selection background while the picker is active. Accept/cancel removes the preview highlight.
+- Cursor centering is reapplied after the next active-pane measurement so closing a picker centers against the expanded editor surface. PageUp/PageDown keep their half-page movement and center the resulting cursor, clamped to document edges.
+- Terminal redraws hide the hardware cursor before painting changed cells to avoid exposing transient drawing positions.
 - Text buffers can render a two-column git change gutter between the line-number gutter and the text, driven entirely by `App::has_git_gutter` / `App::git_gutter_row_marks`.
 - Terminal buffers render a scrollback row selection by repainting the selection background over the already-drawn rows, and suppress the terminal cursor while scrollback is active.
 - Renders dired rows without a heading row; entries start at the first line.
@@ -208,6 +211,7 @@ LSP manager and JSON-RPC transport.
 - Parses definition/hover/completion/diagnostics responses.
 - Uses `url::Url` for robust file URI/path conversion.
 - Document sync is incremental when the server advertises it in the initialize response, falling back to full-document sync otherwise.
+  - Open-document path-to-URI mappings are retained for the session, avoiding repeated filesystem canonicalization on didOpen/didChange/didSave and keeping the original URI stable until didClose.
   - The session keeps the `Rope` it last sent per open document. `did_change` diffs that against the current buffer and sends a single ranged replacement.
   - The edit range is *derived* from the two texts, not threaded through the editing code, so undo, redo, multi-cursor edits and pastes are all covered and the server's copy cannot drift because a mutation was left uninstrumented.
   - Positions are LSP positions: zero-based line, UTF-16 code units. Diff boundaries are snapped to character boundaries so multi-byte characters are never split.

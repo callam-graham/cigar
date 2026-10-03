@@ -103,11 +103,11 @@ pub(super) fn classify(
             direction: 1,
             selecting,
         },
-        (Key::PageUp, _) => EditorAction::MoveVertical {
+        (Key::PageUp, _) => EditorAction::MovePage {
             direction: -((viewport_rows / 2).max(1) as isize),
             selecting,
         },
-        (Key::PageDown, _) => EditorAction::MoveVertical {
+        (Key::PageDown, _) => EditorAction::MovePage {
             direction: (viewport_rows / 2).max(1) as isize,
             selecting,
         },

@@ -234,7 +234,12 @@ impl App {
             session.resize(rows as u16, cols as u16);
         }
         if pane == self.active_pane {
-            self.ensure_cursor_visible();
+            if self.pending_cursor_center {
+                self.center_cursor_in_view();
+                self.pending_cursor_center = false;
+            } else {
+                self.ensure_cursor_visible();
+            }
         }
     }
 

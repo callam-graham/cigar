@@ -10,6 +10,121 @@ use std::rc::Rc;
 use std::time::Duration;
 
 #[test]
+fn consult_buffer_centers_after_picker_closes_and_pane_expands() {
+    let mut app = App::new().expect("app");
+    let origin = app.editor.current_buffer;
+    let id = app.editor.alloc_id();
+    let mut buffer = Buffer::empty_for_path(id, PathBuf::from("center.txt"));
+    buffer.replace_text(&"line\n".repeat(100), false);
+    buffer.set_cursor_line_col(50, 2);
+    let target = app.editor.add_buffer(buffer);
+    app.switch_current_buffer(origin, false);
+    let mut terminal = Terminal::new(TestBackend::new(80, 30)).expect("terminal");
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+
+    app.open_buffer_picker();
+    app.minibuffer.selected = app
+        .minibuffer
+        .candidates
+        .iter()
+        .position(
+            |candidate| matches!(candidate.action, CandidateAction::Buffer(idx) if idx == target),
+        )
+        .unwrap();
+    app.apply_minibuffer_preview(MinibufferMode::BufferPicker);
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    let picker_rows = app.viewport_rows;
+    assert_eq!(app.active_viewport_top(), 50 - picker_rows / 2);
+
+    app.accept_minibuffer(MinibufferMode::BufferPicker);
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    assert!(app.viewport_rows > picker_rows);
+    assert_eq!(app.editor.current().line_col(), (50, 2));
+    assert_eq!(app.active_viewport_top(), 50 - app.viewport_rows / 2);
+}
+
+#[test]
+fn page_keys_center_preserve_selection_and_clamp_at_document_edges() {
+    let mut app = App::new().expect("app");
+    app.editor
+        .current_mut()
+        .replace_text(&"line\n".repeat(100), false);
+    app.update_pane_viewport_size(0, 20, 80);
+    app.editor.current_mut().set_cursor_line_col(50, 2);
+    app.set_active_viewport_top(45);
+    let anchor = app.editor.current().cursor;
+    app.handle_key(key(Key::PageDown, KeyModifiers::SHIFT));
+    assert_eq!(app.editor.current().line_col(), (60, 2));
+    assert_eq!(
+        app.editor.current().selection_ranges(),
+        vec![(anchor, app.editor.current().cursor)]
+    );
+    assert_eq!(app.active_viewport_top(), 50);
+    app.handle_key(key(Key::PageUp, KeyModifiers::NONE));
+    assert_eq!(app.editor.current().line_col().0, 50);
+    assert_eq!(app.active_viewport_top(), 40);
+
+    app.editor.current_mut().set_cursor_line_col(2, 0);
+    app.handle_key(key(Key::PageUp, KeyModifiers::NONE));
+    assert_eq!(app.editor.current().line_col().0, 0);
+    assert_eq!(app.active_viewport_top(), 0);
+    app.editor.current_mut().set_cursor_line_col(99, 0);
+    app.handle_key(key(Key::PageDown, KeyModifiers::NONE));
+    assert_eq!(app.editor.current().line_col().0, 100);
+    assert_eq!(app.active_viewport_top(), 81);
+}
+
+#[test]
+fn consult_line_highlights_only_selected_preview_and_clears_on_exit() {
+    let mut app = App::new().expect("app");
+    app.editor
+        .current_mut()
+        .replace_text("first match\nother\nsecond match\n", false);
+    app.editor.current_mut().set_cursor_line_col(1, 0);
+    let origin = app.editor.current().cursor;
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+    app.open_goto_line_prompt();
+    app.minibuffer.input = "match".into();
+    app.refresh_minibuffer_state(MinibufferMode::GotoLine);
+    let bg: ratatui::style::Color = app.theme.ui.selection_bg.into();
+    for selected in 0..2 {
+        app.minibuffer.selected = selected;
+        app.apply_minibuffer_preview(MinibufferMode::GotoLine);
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let row = app.editor.current().line_col().0 - app.active_viewport_top();
+        let screen = terminal.backend().buffer();
+        assert_eq!(
+            screen[(40, row as u16)].bg,
+            bg,
+            "highlight spans empty cells too"
+        );
+        assert_ne!(screen[(40, 1)].bg, bg);
+    }
+    app.handle_key(key(Key::Esc, KeyModifiers::NONE));
+    assert_eq!(app.editor.current().cursor, origin);
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    assert_ne!(terminal.backend().buffer()[(40, 2)].bg, bg);
+
+    app.open_goto_line_prompt();
+    app.accept_minibuffer(MinibufferMode::GotoLine);
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    assert_eq!(app.focus, Focus::Editor);
+    assert_ne!(terminal.backend().buffer()[(40, 0)].bg, bg);
+}
+
+#[test]
 fn worker_events_wake_frontend_subscribers_without_unbounded_notifications() {
     let (event_tx, _event_rx) = std::sync::mpsc::channel();
     let (wake_tx, wake_rx) = std::sync::mpsc::sync_channel(1);

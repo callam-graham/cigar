@@ -60,6 +60,9 @@ struct LspSession {
     /// server's view lets `did_change` send just the edited range instead of
     /// re-serialising the whole file on every keystroke.
     open_docs: HashMap<String, Rope>,
+    /// Remember the canonical URI so revisiting an open buffer does not touch
+    /// the filesystem, and edits keep using the URI sent in didOpen.
+    document_uris: HashMap<PathBuf, String>,
     sync_kind: TextSyncKind,
 }
 
@@ -169,6 +172,7 @@ impl LspManager {
             command: command.clone(),
             root: root.display().to_string(),
             open_docs: HashMap::new(),
+            document_uris: HashMap::new(),
             sync_kind: TextSyncKind::Full,
         };
 
@@ -279,8 +283,12 @@ impl LspManager {
         let Some(session) = self.session.as_mut() else {
             return;
         };
+        if session.document_uris.contains_key(path) {
+            return;
+        }
         let uri = path_to_uri(path);
         if session.open_docs.contains_key(&uri) {
+            session.document_uris.insert(path.to_path_buf(), uri);
             return;
         }
         let result = send_notification(
@@ -301,6 +309,9 @@ impl LspManager {
         }
         // Rope clones share structure, so keeping the server's view costs the
         // size of the edits rather than a second copy of the file.
+        session
+            .document_uris
+            .insert(path.to_path_buf(), uri.clone());
         session.open_docs.insert(uri, text.clone());
     }
 
@@ -312,7 +323,9 @@ impl LspManager {
         let Some(session) = self.session.as_mut() else {
             return;
         };
-        let uri = path_to_uri(path);
+        let Some(uri) = session.document_uris.get(path).cloned() else {
+            return;
+        };
         let Some(previous) = session.open_docs.get(&uri) else {
             return;
         };
@@ -351,7 +364,12 @@ impl LspManager {
         {
             self.last_did_close = Some(path.to_path_buf());
         }
-        let uri = path_to_uri(path);
+        let uri = self
+            .session
+            .as_ref()
+            .and_then(|session| session.document_uris.get(path))
+            .cloned()
+            .unwrap_or_else(|| path_to_uri(path));
         self.diagnostics.remove(&uri);
 
         let Some(session) = self.session.as_mut() else {
@@ -360,6 +378,9 @@ impl LspManager {
         if session.open_docs.remove(&uri).is_none() {
             return;
         }
+        session
+            .document_uris
+            .retain(|_, known_uri| known_uri != &uri);
         if let Err(err) = send_notification(
             &session.tx,
             "textDocument/didClose",
@@ -377,7 +398,9 @@ impl LspManager {
         let Some(session) = self.session.as_mut() else {
             return;
         };
-        let uri = path_to_uri(path);
+        let Some(uri) = session.document_uris.get(path).cloned() else {
+            return;
+        };
         if !session.open_docs.contains_key(&uri) {
             return;
         }
@@ -1390,6 +1413,61 @@ mod tests {
 #[cfg(test)]
 mod incremental_sync_tests {
     use super::*;
+
+    #[test]
+    fn open_document_revisit_and_edits_keep_the_original_uri() {
+        // Use an inert child handle; protocol messages are captured directly
+        // without an installed language server or an initialize round trip.
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        child.wait().unwrap();
+        let (tx, messages) = mpsc::channel();
+        let (_, rx) = mpsc::channel();
+        let (_, error_rx) = mpsc::channel();
+        let path = PathBuf::from("cached-document.py");
+        // Deliberately differs from canonicalizing `path` again, as can happen
+        // when a symlink target changes or a file is removed while still open.
+        let uri = "file:///original-target.py".to_string();
+        let old = Rope::from_str("value = 1\n");
+        let mut manager = LspManager::default();
+        manager.session = Some(LspSession {
+            child,
+            tx,
+            rx,
+            error_rx,
+            next_id: 1,
+            command: "test".into(),
+            root: String::new(),
+            open_docs: HashMap::from([(uri.clone(), old.clone())]),
+            document_uris: HashMap::from([(path.clone(), uri.clone())]),
+            sync_kind: TextSyncKind::Incremental,
+        });
+        manager.did_open(&path, "python", &old);
+        assert!(
+            messages.try_recv().is_err(),
+            "revisits must not resend didOpen"
+        );
+        manager.did_change(&path, 2, &Rope::from_str("value = 2\n"));
+        manager.did_save(&path, None);
+        manager.did_close(&path);
+        for method in [
+            "textDocument/didChange",
+            "textDocument/didSave",
+            "textDocument/didClose",
+        ] {
+            let WriterMessage::Json(message) = messages.try_recv().unwrap() else {
+                panic!("expected notification");
+            };
+            assert_eq!(message["method"], method);
+            assert_eq!(message["params"]["textDocument"]["uri"], uri);
+        }
+        let session = manager.session.take().unwrap();
+        assert!(session.open_docs.is_empty());
+        assert!(session.document_uris.is_empty());
+    }
 
     /// Applies a replacement the way a language server would: resolve the LSP
     /// positions against the document it currently holds, then splice. If this
