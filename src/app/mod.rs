@@ -38,6 +38,7 @@ use ropey::Rope;
 
 pub(crate) mod agenda;
 mod commands;
+mod consult_line;
 pub(crate) mod dired;
 mod editor_input;
 mod frontend_clipboard;
@@ -242,6 +243,11 @@ pub(crate) enum AppEvent {
     FindPreviewReady {
         request: previews::FindPreviewRequest,
         result: std::result::Result<Buffer, String>,
+    },
+    #[cfg_attr(test, allow(dead_code))]
+    ConsultLineReady {
+        request: consult_line::LineRequest,
+        candidates: Vec<Candidate>,
     },
     #[cfg_attr(test, allow(dead_code))]
     FileOpenReady {
@@ -1087,6 +1093,7 @@ pub struct App {
     theme_preview_origin: Option<&'static str>,
     find_preview_buffer_id: Option<usize>,
     previews: previews::PreviewState,
+    consult_line: consult_line::LineState,
     pending_confirm: Option<PendingConfirm>,
     pending_dired: Option<PendingDiredAction>,
     pending_agenda: Option<PendingAgendaState>,
@@ -1224,6 +1231,7 @@ impl App {
             theme_preview_origin: None,
             find_preview_buffer_id: None,
             previews: previews::PreviewState::default(),
+            consult_line: consult_line::LineState::default(),
             pending_confirm: None,
             pending_dired: None,
             pending_agenda: None,
@@ -1389,6 +1397,7 @@ impl App {
         }
         let terminal_changed = self.poll_terminal_sessions();
         let previews_changed = self.service_previews(Instant::now());
+        let consult_line_changed = self.service_consult_line();
         self.flush_pending_lsp_changes(false);
         let lsp_changed = self.lsp.poll();
         if let Some(status) = self.lsp.take_status_update() {
@@ -1409,6 +1418,7 @@ impl App {
         self.refresh_git_gutter();
         needs_redraw |= terminal_changed
             || previews_changed
+            || consult_line_changed
             || lsp_changed
             || inline_changed
             || completion_changed
@@ -1431,6 +1441,7 @@ impl App {
         self.running = false;
         self.shutdown_frontend_clipboard();
         self.cancel_preview_loads();
+        self.consult_line.shutdown();
         self.pending_lsp_change = None;
         self.pending_completion = None;
         self.pending_lsp_navigation = None;
@@ -1597,6 +1608,9 @@ impl App {
             } => self.apply_dired_preview_result(generation, key, text),
             AppEvent::FindPreviewReady { request, result } => {
                 self.apply_find_preview_result(request, result)
+            }
+            AppEvent::ConsultLineReady { request, candidates } => {
+                self.apply_consult_line_result(request, candidates)
             }
             AppEvent::FileOpenReady {
                 generation,
@@ -2165,6 +2179,7 @@ impl App {
     }
 
     fn finish_minibuffer_preview(&mut self, commit: bool) {
+        self.consult_line.cancel();
         self.cancel_find_preview_request();
         self.clear_find_preview_cache();
         if !commit {
@@ -2236,6 +2251,7 @@ impl App {
     }
 
     fn open_goto_line_prompt(&mut self) {
+        self.consult_line.begin_picker();
         self.start_minibuffer_preview();
         self.focus = Focus::Minibuffer(MinibufferMode::GotoLine);
         self.minibuffer.prompt = "consult-line ".to_string();
@@ -5837,30 +5853,6 @@ impl App {
         }
     }
 
-    fn goto_line_candidates(&self) -> Vec<Candidate> {
-        let buffer = self.editor.current();
-        let mut out = Vec::new();
-        for line_idx in 0..buffer.line_count() {
-            let mut text = buffer.text.line(line_idx).to_string();
-            if text.ends_with('\n') {
-                text.pop();
-            }
-            if text.ends_with('\r') {
-                text.pop();
-            }
-            if text.trim().is_empty() {
-                continue;
-            }
-            let preview = text.chars().take(160).collect::<String>();
-            out.push(Candidate {
-                label: format!("{:>5}: {}", line_idx + 1, preview),
-                annotation: "line".to_string(),
-                action: CandidateAction::GotoLine(line_idx),
-            });
-        }
-        out
-    }
-
     /// Non-blocking entry point for `consult-ripgrep`. Returns whatever results
     /// are already cached and schedules a background search when the query has
     /// changed. Fresh results arrive through `AppEvent::ProjectSearchReady`.
@@ -7118,6 +7110,7 @@ impl App {
     }
 
     fn remove_buffer_with_cleanup(&mut self, id: usize) -> Option<Buffer> {
+        self.forget_consult_line_buffer(id);
         if self
             .pending_lsp_change
             .as_ref()

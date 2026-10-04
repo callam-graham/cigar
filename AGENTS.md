@@ -66,8 +66,8 @@ an existing terminal frontend. The architecture is split into:
   backend, and internal clipboard/multi-cursor paste semantics remain shared.
 - Confirmed quit is finalized at the shared `App` boundary. The next service step
   clears pending frontend clipboard work, stops LSP and PTY children, joins LSP,
-  PTY reader and syntax worker threads, and returns `running = false`; `App::drop`
-  invokes the same idempotent teardown for abnormal frontend exits.
+  PTY reader, syntax and consult-line worker threads, and returns `running = false`;
+  `App::drop` invokes the same idempotent teardown for abnormal frontend exits.
 - Cigar deliberately has no daemon/client or client/server mode. Frontends share
   Rust library state and commands in-process.
 
@@ -144,12 +144,33 @@ High-level orchestration of editor behavior.
 - `src/app/helpers.rs`
 - Utility helpers used by app logic:
   - command candidate list generation
-  - fuzzy matching score
+  - prepared fuzzy queries with streamed candidate scoring
   - path normalization
   - line/column to char mapping
   - git branch detection
   - jump hint generation (currently numeric hints using `1-9`)
   - language-id mapping for LSP document open.
+
+- `src/app/consult_line.rs`
+- A lazy `cigar-consult-line` worker owns line indexing, fuzzy ranking and index
+  disposal. It caches two buffer/revision indexes of bounded 160-character
+  previews and normalized keys; already-lowercase labels share their search key.
+  It never serializes a full Rope line to create a preview. Blank classification
+  can inspect longer whitespace prefixes on the worker, with cancellation checks.
+- Ranking normalizes each query once and retains the best 200 matches in a bounded
+  heap, preserving score/label ordering and document order for an empty query.
+  Main-thread commands only hand off Rope snapshots and copy bounded results.
+- One job runs at a time with only the latest pending query retained. Query
+  cancellation does not interrupt indexing of an unchanged source; source/session
+  cancellation does. Results validate generation, picker session/origin, pane,
+  buffer/revision, focus and query. Cursor-only picker previews do not invalidate
+  the index. Closing buffers drops their indexes on the worker; final shutdown
+  cancels work and joins it. Most app tests process jobs inline; dedicated tests
+  exercise the real worker's event delivery, forgetting and shutdown.
+- Enter while results are loading keeps the picker open. Acceptance refreshes
+  stale-revision results before applying a line action. Command-picker completion
+  finishes the old picker before dispatch so commands opening a picker preserve
+  the new picker origin and background requests.
 
 - `src/app/previews.rs`
 - Owns terminal Dired and consult-find preview scheduling, bounded caches, and
@@ -328,6 +349,9 @@ Syntax highlighting engine.
 - Git gutter diff-mapping unit tests: `src/app/git_gutter.rs`.
 - Terminal screen/key-encoding unit tests: `src/app/terminal.rs`.
 - LSP worker/process tests: `src/lsp/client/tests.rs`, using a mock server subprocess for delayed/failed initialization, ordered synchronization, independent requests, restart cancellation, reaping and editor responsiveness. App tests use immediate domain-result hooks for deterministic stale-origin checks.
+- Consult-line indexing/ranking/worker tests: `src/app/consult_line/tests.rs`;
+  navigation, revision refresh and command-picker integration tests remain in
+  `src/app/tests/core.rs`.
 
 ## Runtime Data Flow (high-level)
 1. `main` creates `App` and enters app run loop.
@@ -375,6 +399,8 @@ Syntax highlighting engine.
   deferred Git section and branch-candidate loading, Git hunk/branch/stash/remote
   operations, `consult-ripgrep` project search, and git gutter marker computation.
   Dired and consult-find previews also load through background service events.
+  Consult-line indexing and ranking use a lazy dedicated worker with a coalesced
+  latest-query slot and generation/origin-validated service events.
 
 ## Project Search Invariants
 - `consult-ripgrep` never scans the filesystem on the UI thread. `ripgrep_candidates`

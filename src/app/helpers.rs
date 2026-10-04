@@ -67,35 +67,47 @@ fn short_head_commit(root: &Path) -> Option<String> {
     (!id.is_empty()).then_some(id)
 }
 
-pub(super) fn fuzzy_match_score(candidate: &str, input: &str) -> Option<usize> {
-    let needle: Vec<char> = input.chars().flat_map(|c| c.to_lowercase()).collect();
-    if needle.is_empty() {
-        return Some(0);
+/// Normalize the needle once, then stream candidate characters without a
+/// temporary lowercase character vector for each label and annotation.
+pub(super) struct FuzzyQuery {
+    needle: Vec<char>,
+}
+
+impl FuzzyQuery {
+    pub(super) fn new(input: &str) -> Self {
+        Self {
+            needle: input.chars().flat_map(char::to_lowercase).collect(),
+        }
     }
 
-    let hay: Vec<char> = candidate.chars().flat_map(|c| c.to_lowercase()).collect();
-    let mut score = 0usize;
-    let mut needle_idx = 0usize;
-    let mut prev_match = 0usize;
-    let mut first = true;
-
-    for (i, ch) in hay.iter().enumerate() {
-        if *ch != needle[needle_idx] {
-            continue;
-        }
-        if first {
-            score += i;
-            first = false;
-        } else {
-            score += i.saturating_sub(prev_match).saturating_sub(1);
-        }
-        prev_match = i;
-        needle_idx += 1;
-        if needle_idx == needle.len() {
-            return Some(score);
-        }
+    pub(super) fn score(&self, candidate: &str) -> Option<usize> {
+        self.score_chars(candidate.chars().flat_map(char::to_lowercase))
     }
-    None
+
+    pub(super) fn score_normalized(&self, candidate: &str) -> Option<usize> {
+        self.score_chars(candidate.chars())
+    }
+
+    fn score_chars(&self, chars: impl Iterator<Item = char>) -> Option<usize> {
+        if self.needle.is_empty() {
+            return Some(0);
+        }
+        let mut score = 0usize;
+        let mut needle_idx = 0usize;
+        let mut prev_match = None;
+        for (i, ch) in chars.enumerate() {
+            if ch != self.needle[needle_idx] {
+                continue;
+            }
+            score += prev_match.map_or(i, |previous| i.saturating_sub(previous).saturating_sub(1));
+            prev_match = Some(i);
+            needle_idx += 1;
+            if needle_idx == self.needle.len() {
+                return Some(score);
+            }
+        }
+        None
+    }
 }
 
 pub(super) fn line_col_to_char(text: &Rope, line: usize, col: usize) -> usize {

@@ -140,6 +140,77 @@ fn worker_events_wake_frontend_subscribers_without_unbounded_notifications() {
     assert!(wake_rx.try_recv().is_err());
 }
 
+#[test]
+fn consult_line_searches_beyond_the_display_limit_and_accepts_only_current_revision() {
+    let mut app = App::new().expect("app");
+    let source = format!(
+        "{}needle target\r\n",
+        (0..600)
+            .map(|line| format!("unrelated row {line}\r\n"))
+            .collect::<String>()
+    );
+    app.editor.current_mut().replace_text(&source, false);
+    app.handle_key(key(Key::Char('f'), KeyModifiers::CONTROL));
+    assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::GotoLine));
+    assert_eq!(app.minibuffer.candidates.len(), MAX_CANDIDATES);
+    assert!(matches!(
+        app.minibuffer.candidates[0].action,
+        CandidateAction::GotoLine(0)
+    ));
+    app.minibuffer.selected = MAX_CANDIDATES - 1;
+    app.minibuffer.input = "needle".into();
+    app.refresh_minibuffer_state(MinibufferMode::GotoLine);
+    assert_eq!(app.minibuffer.candidates.len(), 1);
+    assert!(matches!(
+        app.minibuffer.candidates[0].action,
+        CandidateAction::GotoLine(600)
+    ));
+    assert_eq!(app.minibuffer.selected, 0);
+    assert_eq!(app.editor.current().line_col().0, 600);
+
+    app.editor
+        .current_mut()
+        .replace_text("first\nneedle moved\n", false);
+    app.accept_minibuffer(MinibufferMode::GotoLine);
+    assert_eq!(app.focus, Focus::Editor);
+    assert_eq!(app.editor.current().line_col().0, 1);
+    assert!(app.status.contains("line 2"));
+}
+
+#[test]
+fn consult_line_opened_from_command_picker_keeps_its_origin_and_search_session() {
+    let mut app = App::new().expect("app");
+    app.editor
+        .current_mut()
+        .replace_text("first\nmiddle\nlast", false);
+    app.editor.current_mut().set_cursor_line_col(1, 0);
+    let origin = app.editor.current().cursor;
+    app.open_command_prompt("M-x ".into());
+    app.minibuffer.selected = app
+        .minibuffer
+        .candidates
+        .iter()
+        .position(|row| {
+            matches!(
+                row.action,
+                CandidateAction::Command(CommandId::ConsultGotoLine)
+            )
+        })
+        .expect("consult-line command");
+    app.accept_minibuffer(MinibufferMode::Command);
+    assert_eq!(app.focus, Focus::Minibuffer(MinibufferMode::GotoLine));
+    assert_eq!(
+        app.preview_origin,
+        Some((app.editor.current_buffer, origin))
+    );
+    assert!(!app.consult_line_is_loading());
+    app.minibuffer.input = "first".into();
+    app.refresh_minibuffer_state(MinibufferMode::GotoLine);
+    assert_eq!(app.editor.current().line_col().0, 0);
+    app.handle_key(key(Key::Esc, KeyModifiers::NONE));
+    assert_eq!(app.editor.current().cursor, origin);
+}
+
 #[derive(Clone)]
 struct StubSystemClipboard {
     copied: Rc<RefCell<Vec<String>>>,

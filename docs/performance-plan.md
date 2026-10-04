@@ -64,13 +64,13 @@ frontend boundaries.
 - Acceptance: drawing and candidate navigation perform no preview filesystem IO;
   late results cannot replace a newer selection's preview.
 
-### 5. Optimize consult-line candidate processing — pending
+### 5. Optimize consult-line candidate processing — completed
 
 - Cache bounded line previews and normalized search keys by buffer revision.
 - Normalize queries once and select the best 200 without sorting all matches.
 - Consider background indexing for large buffers with origin validation.
-- References: `src/app/mod.rs:goto_line_candidates`,
-  `src/app/minibuffer.rs:refresh_candidates`, `src/app/helpers.rs:fuzzy_match_score`.
+- References: `src/app/consult_line.rs` worker/cache/index/ranking,
+  `src/app/minibuffer.rs:refresh_candidates`, `src/app/helpers.rs:FuzzyQuery`.
 - Acceptance: query updates do not rebuild whole-document candidate strings;
   ranking and candidate navigation remain correct.
 
@@ -263,5 +263,44 @@ changed files. Report measured results separately from complexity improvements.
   - `git diff --check`: passed.
   - Updated `AGENTS.md`, including the existing background cold consult-find walk.
   - No release-build timings or allocation measurements claimed.
+  - Committed as `3030e32` (`Move Dired and consult-find previews off the UI thread`).
+- 2026-10-03: Step 5 completed. A lazy `cigar-consult-line` worker now owns line
+  indexing, query ranking and disposal of old indexes. Both cold indexing and
+  hot-query scans are off the UI thread; the app hands off structurally shared
+  Rope snapshots and receives/copies at most 200 candidates.
+  - The worker caches two buffer/revision indexes. Preview extraction copies only
+    160 characters and strips complete Rope line endings; long whitespace prefixes
+    may still be inspected to classify blank lines on the worker, without whole-line
+    string allocation. Normalized keys are reused across query updates, sharing the
+    label when it is already lowercase. Index memory scales with nonblank line count
+    and bounded preview length, rather than arbitrary full-line lengths.
+  - Each query is normalized once. A bounded heap selects the best 200 before
+    materializing candidates and sorting that final set; score/label tie-breaking,
+    line-number search, annotation matches and empty-query document order match the
+    prior implementation. The shared `FuzzyQuery` also eliminates repeated needle
+    normalization and temporary lowercase character vectors in other pickers.
+  - There is one active job and one latest pending query. Changing queries cancels
+    obsolete ranking but lets unchanged-source indexing finish for reuse. Changed
+    sources, sessions, focus or origins reject obsolete results; source cancellation
+    is checked between lines and within long whitespace runs. Closed-buffer cache
+    removal and index eviction happen on the worker. Quit/drop cancels and joins it.
+  - Enter during loading keeps the picker open instead of treating pending results
+    as no matches. Acceptance refreshes stale-revision candidates. Command-picker
+    completion now runs its cleanup before executing commands that open a new
+    picker, preserving the new consult-line session and cancel origin.
+  - Added eight regression tests: full-sort ranking equivalence over 750 entries
+    (including Unicode case folding, ties, annotations, empty and unmatched queries),
+    bounded long-line previews/line endings, index reuse and revision invalidation,
+    cache limits/cancellation, stale origins and reopened sessions, query coalescing
+    and loading acceptance, real worker delivery/forget/shutdown, and app navigation
+    beyond the first 200 rows plus command-picker and revision-refresh integration.
+  - `cargo test --quiet`: passed, 501 tests passed, 13 ignored, 0 failed.
+  - `cargo check`: passed; only the pre-existing `status_snapshot` dead-code warning.
+  - `rustfmt --check --edition 2024 src/app/consult_line.rs src/app/helpers.rs
+    src/app/minibuffer.rs`: passed, including the new worker test module.
+  - `git diff --check`: passed. Other touched files retain existing formatting
+    differences; new code follows formatter output.
+  - Updated `AGENTS.md` with indexing, ranking, cancellation and shutdown invariants.
+  - No release-build timings or allocation measurements claimed.
 
-Next implementation step: **5. Optimize consult-line candidate processing**.
+Next implementation step: **6. Background remaining Git operations and batch stage-all**.

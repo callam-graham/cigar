@@ -1,4 +1,4 @@
-use super::helpers::{command_candidates, fuzzy_match_score};
+use super::helpers::{FuzzyQuery, command_candidates};
 use super::*;
 
 pub(super) struct MinibufferController;
@@ -72,6 +72,13 @@ impl MinibufferController {
     }
 
     pub(super) fn accept(app: &mut App, mode: MinibufferMode) {
+        if mode == MinibufferMode::GotoLine && app.consult_line_is_loading() {
+            app.refresh_candidates(mode);
+            if app.consult_line_is_loading() {
+                app.status = "Consult-line results are still loading".to_string();
+                return;
+            }
+        }
         match mode {
             MinibufferMode::FindFile => {
                 let input = app.minibuffer.input.trim().to_string();
@@ -93,8 +100,15 @@ impl MinibufferController {
             | MinibufferMode::Ripgrep => {
                 let action = app.selected_minibuffer_candidate_action(mode);
                 if let Some(action) = action {
-                    app.execute_candidate(action);
-                    app.finish_minibuffer_preview(true);
+                    if mode == MinibufferMode::Command {
+                        // Finish the old picker before a command opens another
+                        // one, preserving the new picker's origin and requests.
+                        app.finish_minibuffer_preview(true);
+                        app.execute_candidate(action);
+                    } else {
+                        app.execute_candidate(action);
+                        app.finish_minibuffer_preview(true);
+                    }
                 } else {
                     app.finish_minibuffer_preview(false);
                     app.status = "No candidate selected".to_string();
@@ -258,6 +272,13 @@ impl MinibufferController {
     }
 
     pub(super) fn refresh_candidates(app: &mut App, mode: MinibufferMode) {
+        if mode == MinibufferMode::GotoLine {
+            app.minibuffer.candidates = app.goto_line_candidates();
+            if !app.consult_line_is_loading() {
+                app.clamp_minibuffer_selection(mode);
+            }
+            return;
+        }
         let input = app.minibuffer.input.trim().to_string();
         let mut candidates = match mode {
             MinibufferMode::Command => command_candidates(),
@@ -333,7 +354,7 @@ impl MinibufferController {
                     }
                 })
                 .collect(),
-            MinibufferMode::GotoLine => app.goto_line_candidates(),
+            MinibufferMode::GotoLine => unreachable!("consult-line ranks on its worker"),
             MinibufferMode::ThemePicker => app.theme_candidates(),
             MinibufferMode::FindFile => app.find_file_candidates(),
             MinibufferMode::Ripgrep => app.ripgrep_candidates(),
@@ -387,11 +408,12 @@ impl MinibufferController {
         };
 
         if !input.is_empty() && !matches!(mode, MinibufferMode::Ripgrep) {
+            let query = FuzzyQuery::new(&input);
             let mut scored = candidates
                 .into_iter()
                 .filter_map(|candidate| {
-                    let label_score = fuzzy_match_score(&candidate.label, &input);
-                    let annotation_score = fuzzy_match_score(&candidate.annotation, &input);
+                    let label_score = query.score(&candidate.label);
+                    let annotation_score = query.score(&candidate.annotation);
                     let score = match (label_score, annotation_score) {
                         (Some(a), Some(b)) => Some(a.min(b)),
                         (Some(a), None) => Some(a),
