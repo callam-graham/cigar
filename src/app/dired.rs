@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -19,6 +19,9 @@ use super::*;
 use crate::editor::{Buffer, DiredEntry, DiredState, MajorMode};
 
 const DIRED_PREVIEW_MAX_BYTES: u64 = 2 * 1024 * 1024;
+const DIRED_PREVIEW_MAX_ROWS: usize = 200;
+const DIRED_PREVIEW_MAX_LINE_CHARS: usize = 1024;
+const DIRED_PREVIEW_DIRECTORY_BUDGET: usize = 1000;
 const IMAGE_EXTENSIONS: &[&str] = &[
     "avif", "bmp", "gif", "jpeg", "jpg", "png", "svg", "tif", "tiff", "webp",
 ];
@@ -304,6 +307,90 @@ pub fn style_key_for_entry(entry: &DiredEntry) -> DiredStyleKey {
         Some("html") | Some("xml") => DiredStyleKey::Markup,
         _ => DiredStyleKey::Default,
     }
+}
+
+fn bounded_preview_line(line: &str) -> String {
+    let mut chars = line.chars();
+    let mut result = chars
+        .by_ref()
+        .take(DIRED_PREVIEW_MAX_LINE_CHARS)
+        .collect::<String>();
+    if chars.next().is_some() {
+        result.push('…');
+    }
+    result
+}
+
+/// Called only by the preview worker (inline in deterministic tests). Directory
+/// enumeration, metadata, reads, sorting and formatting never run during draw.
+pub(super) fn load_preview(entry: &DiredEntry) -> String {
+    let load = || -> Result<String> {
+        if entry.is_dir {
+            let mut names = fs::read_dir(&entry.path)?
+                .take(DIRED_PREVIEW_DIRECTORY_BUDGET)
+                .filter_map(|result| result.ok())
+                .map(|child| {
+                    let mut name = bounded_preview_line(&child.file_name().to_string_lossy());
+                    let is_dir = child.file_type().map_or_else(
+                        |_| child.path().is_dir(),
+                        |kind| kind.is_dir() || (kind.is_symlink() && child.path().is_dir()),
+                    );
+                    if is_dir {
+                        name.push('/');
+                    }
+                    name
+                })
+                .collect::<Vec<_>>();
+            names.sort();
+            let mut preview = vec![
+                bounded_preview_line(&entry.path.display().to_string()),
+                String::new(),
+            ];
+            if names.is_empty() {
+                preview.push("(empty directory)".to_string());
+            } else {
+                let limited = names.len() > DIRED_PREVIEW_MAX_ROWS - 3;
+                preview.extend(names.into_iter().take(DIRED_PREVIEW_MAX_ROWS - 3));
+                if limited {
+                    preview.push("(directory preview limited)".to_string());
+                }
+            }
+            return Ok(preview.join("\n"));
+        }
+        if !should_preview_file(entry) {
+            return Ok(format!(
+                "{}\n\n(preview skipped)",
+                bounded_preview_line(&entry.path.display().to_string())
+            ));
+        }
+        let metadata = fs::metadata(&entry.path)?;
+        if !metadata.is_file() || metadata.len() > DIRED_PREVIEW_MAX_BYTES {
+            return Ok("(preview skipped: not a regular file or exceeds 2 MiB)".to_string());
+        }
+        let mut bytes = Vec::new();
+        File::open(&entry.path)?
+            .take(DIRED_PREVIEW_MAX_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > DIRED_PREVIEW_MAX_BYTES {
+            return Ok("(preview skipped: file exceeds 2 MiB)".to_string());
+        }
+        if bytes.iter().take(4096).any(|byte| *byte == 0) {
+            return Ok("(binary preview skipped)".to_string());
+        }
+        let content = String::from_utf8_lossy(&bytes);
+        let preview = content
+            .lines()
+            .take(DIRED_PREVIEW_MAX_ROWS)
+            .map(bounded_preview_line)
+            .collect::<Vec<_>>()
+            .join("\n");
+        Ok(if preview.is_empty() {
+            "(empty file)".to_string()
+        } else {
+            preview
+        })
+    };
+    load().unwrap_or_else(|error| bounded_preview_line(&format!("(preview unavailable: {error})")))
 }
 
 fn should_preview_file(entry: &DiredEntry) -> bool {
@@ -1070,52 +1157,6 @@ impl App {
             DiredSortMode::ModifiedDesc => "modified",
             DiredSortMode::Alphabetical => "alpha",
         }
-    }
-
-    pub(crate) fn dired_preview_text_for_buffer(&self, buffer_index: usize) -> Option<String> {
-        let buffer = self.editor.buffers.get(buffer_index)?;
-        let index = buffer.line_col().0;
-        let MajorMode::Dired(state) = &buffer.major_mode else {
-            return None;
-        };
-        let entry = state.entries.get(index)?;
-        if entry.is_dir {
-            let mut names = fs::read_dir(&entry.path)
-                .ok()?
-                .filter_map(|result| result.ok())
-                .map(|child| {
-                    let mut name = child.file_name().to_string_lossy().to_string();
-                    if child.path().is_dir() {
-                        name.push('/');
-                    }
-                    name
-                })
-                .collect::<Vec<_>>();
-            names.sort();
-            let mut preview = vec![format!("{}", entry.path.display()), String::new()];
-            if names.is_empty() {
-                preview.push("(empty directory)".to_string());
-            } else {
-                preview.extend(names.into_iter().take(200));
-            }
-            return Some(preview.join("\n"));
-        }
-        if !should_preview_file(entry) {
-            return Some(format!("{}\n\n(preview skipped)", entry.path.display()));
-        }
-        let bytes = fs::read(&entry.path).ok()?;
-        if bytes.iter().take(4096).any(|byte| *byte == 0) {
-            return Some(format!(
-                "{}\n\n(binary preview skipped)",
-                entry.path.display()
-            ));
-        }
-        let content = String::from_utf8_lossy(&bytes);
-        let mut preview = content.lines().take(200).collect::<Vec<_>>().join("\n");
-        if preview.is_empty() {
-            preview = "(empty file)".to_string();
-        }
-        Some(preview)
     }
 
     fn dired_crumb_for_buffer_id(&self, buffer_id: usize) -> Option<DiredCrumb> {

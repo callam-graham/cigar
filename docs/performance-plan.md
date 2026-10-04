@@ -54,13 +54,13 @@ frontend boundaries.
 - Acceptance: Enter near EOF does not rescan the document prefix; indentation
   and multi-cursor regression cases pass.
 
-### 4. Move previews off the UI thread — pending
+### 4. Move previews off the UI thread — completed
 
 - Cache terminal Dired previews; perform reads/enumeration on a worker with
   generation validation and byte/line-length budgets.
 - Debounce and asynchronously load consult-find previews; retain a bounded cache.
-- References: `src/app/dired.rs:dired_preview_text_for_buffer`,
-  `src/app/mod.rs:preview_find_path`.
+- References: `src/app/previews.rs` scheduling/cache/origin validation,
+  `src/app/dired.rs:load_preview`, `src/app/mod.rs:preview_find_path`.
 - Acceptance: drawing and candidate navigation perform no preview filesystem IO;
   late results cannot replace a newer selection's preview.
 
@@ -197,6 +197,8 @@ changed files. Report measured results separately from complexity improvements.
     new code follows formatter output.
   - Updated `AGENTS.md` with windowed rendering and width-cache invariants.
   - No release-build timings or allocation measurements claimed.
+  - Committed with step 3 as `5d72909`
+    (`Window major-mode rendering and bound indentation inference`).
 - 2026-10-03: Step 3 completed in `src/editor.rs` and app regression coverage.
   Enter and structural indent/dedent now use bounded local inference instead of
   walking/allocating the document prefix. Blank-line inheritance is resolved in
@@ -222,5 +224,44 @@ changed files. Report measured results separately from complexity improvements.
     retains pre-existing formatting differences; new-code suggestions were applied.
   - `git diff --check`: passed.
   - No release-build timings or allocation measurements claimed.
+  - Committed with step 2 as `5d72909`.
+- 2026-10-03: Step 4 completed. `src/app/previews.rs` schedules preview loads from
+  service updates and applies `DiredPreviewReady` / `FindPreviewReady` events.
+  Drawing borrows cached Dired text; consult-find input only schedules work or
+  switches to an already-open/cached buffer, with no preview filesystem checks.
+  - Each flow has one active load and one latest desired selection. Cancellation
+    bumps its generation but keeps the active slot occupied until the obsolete
+    reply arrives, bounding concurrent IO even on slow filesystems.
+  - Dired retains six previews keyed by buffer id/revision/path; refreshed entry
+    lists invalidate stale content. Its worker caps reads at 2 MiB, directory
+    enumeration at 1,000 entries, output at 200 rows, and line text at 1,024
+    characters plus a truncation marker. Directory previews now show a sorted
+    bounded sample with a limited-output indicator rather than enumerating and
+    sorting every child on each redraw.
+  - Consult-find uses a 120 ms debounce and a four-Rope picker-session cache.
+    Oversized, binary, non-regular and unreadable files produce a preview status
+    without installing a partial editable buffer. Explicit file opening remains
+    available. Cache entries are cleared on picker completion/reopening and
+    filesystem-cache invalidation.
+  - Find replies validate generation, query/candidate, focus, pane, picker origin,
+    and current buffer id/revision/cursor. Dired replies validate current selection,
+    revision, visibility and generation. Existing opened/edited buffers take
+    precedence; cancelling a dirty transient preview preserves its edits.
+  - Frontend-managed GUI previews opt out of these core loads. Filesystem work runs
+    inline only in deterministic tests, which can advance the debounce clock.
+  - Added nine tests covering debounce/coalescing, stale origins and generations,
+    cache capacities and reuse, missing-file retry behavior, accept/cancel,
+    preservation of edited buffers, Dired refresh invalidation, bounded Unicode
+    lines/directories, size/binary/UTF-8 checks, and full editable preview contents.
+    Updated the terminal redraw regression to collect cached previews in service
+    steps before drawing.
+  - `cargo test`: passed, 493 tests passed, 13 ignored, 0 failed.
+  - `cargo check`: passed for production worker branches; only the pre-existing
+    `status_snapshot` dead-code warning remains.
+  - `rustfmt --check --edition 2024 src/app/previews.rs`: passed. Other touched
+    files retain pre-existing formatting differences; new suggestions were applied.
+  - `git diff --check`: passed.
+  - Updated `AGENTS.md`, including the existing background cold consult-find walk.
+  - No release-build timings or allocation measurements claimed.
 
-Next implementation step: **4. Move previews off the UI thread**.
+Next implementation step: **5. Optimize consult-line candidate processing**.

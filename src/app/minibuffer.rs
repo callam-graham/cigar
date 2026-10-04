@@ -63,7 +63,6 @@ impl MinibufferController {
                     }
                 } else if let Some(path) = path {
                     let _ = app.preview_find_path(path);
-                    app.center_cursor_in_view();
                 } else {
                     app.drop_find_preview_buffer();
                 }

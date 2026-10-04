@@ -50,6 +50,7 @@ pub(crate) mod keybindings;
 mod lsp_requests;
 mod minibuffer;
 mod panes;
+mod previews;
 mod terminal;
 
 use self::agenda::{
@@ -230,6 +231,17 @@ pub(crate) enum AppEvent {
         cwd: PathBuf,
         selected: Option<PathBuf>,
         result: std::result::Result<String, String>,
+    },
+    #[cfg_attr(test, allow(dead_code))]
+    DiredPreviewReady {
+        generation: u64,
+        key: previews::DiredPreviewKey,
+        text: String,
+    },
+    #[cfg_attr(test, allow(dead_code))]
+    FindPreviewReady {
+        request: previews::FindPreviewRequest,
+        result: std::result::Result<Buffer, String>,
     },
     #[cfg_attr(test, allow(dead_code))]
     FileOpenReady {
@@ -1074,6 +1086,7 @@ pub struct App {
     preview_origin: Option<(usize, usize)>,
     theme_preview_origin: Option<&'static str>,
     find_preview_buffer_id: Option<usize>,
+    previews: previews::PreviewState,
     pending_confirm: Option<PendingConfirm>,
     pending_dired: Option<PendingDiredAction>,
     pending_agenda: Option<PendingAgendaState>,
@@ -1210,6 +1223,7 @@ impl App {
             preview_origin: None,
             theme_preview_origin: None,
             find_preview_buffer_id: None,
+            previews: previews::PreviewState::default(),
             pending_confirm: None,
             pending_dired: None,
             pending_agenda: None,
@@ -1374,6 +1388,7 @@ impl App {
             };
         }
         let terminal_changed = self.poll_terminal_sessions();
+        let previews_changed = self.service_previews(Instant::now());
         self.flush_pending_lsp_changes(false);
         let lsp_changed = self.lsp.poll();
         if let Some(status) = self.lsp.take_status_update() {
@@ -1393,6 +1408,7 @@ impl App {
         let highlight_changed = self.syntax.poll_results();
         self.refresh_git_gutter();
         needs_redraw |= terminal_changed
+            || previews_changed
             || lsp_changed
             || inline_changed
             || completion_changed
@@ -1414,6 +1430,7 @@ impl App {
         self.shutdown_complete = true;
         self.running = false;
         self.shutdown_frontend_clipboard();
+        self.cancel_preview_loads();
         self.pending_lsp_change = None;
         self.pending_completion = None;
         self.pending_lsp_navigation = None;
@@ -1573,6 +1590,14 @@ impl App {
                 selected,
                 result,
             } => self.apply_dired_operation_result(generation, cwd, selected, result),
+            AppEvent::DiredPreviewReady {
+                generation,
+                key,
+                text,
+            } => self.apply_dired_preview_result(generation, key, text),
+            AppEvent::FindPreviewReady { request, result } => {
+                self.apply_find_preview_result(request, result)
+            }
             AppEvent::FileOpenReady {
                 generation,
                 buffer_id,
@@ -2140,6 +2165,8 @@ impl App {
     }
 
     fn finish_minibuffer_preview(&mut self, commit: bool) {
+        self.cancel_find_preview_request();
+        self.clear_find_preview_cache();
         if !commit {
             if let Some(theme_name) = self.theme_preview_origin {
                 self.apply_theme(theme_name, false);
@@ -2218,6 +2245,7 @@ impl App {
 
     fn open_find_file_picker(&mut self) {
         self.drop_find_preview_buffer();
+        self.clear_find_preview_cache();
         self.start_minibuffer_preview();
         self.focus = Focus::Minibuffer(MinibufferMode::FindFile);
         self.minibuffer.prompt = "consult-find ".to_string();
@@ -5632,44 +5660,22 @@ impl App {
     }
 
     fn preview_find_path(&mut self, path: impl AsRef<Path>) -> Result<()> {
-        let path = normalize_path(path.as_ref(), &self.root_dir);
-        if path.is_dir() {
-            return Ok(());
-        }
-        let current_path = self.editor.current().path.clone();
-        if current_path.as_deref() == Some(path.as_path()) {
-            return Ok(());
-        }
-        self.drop_find_preview_buffer();
-        if let Some(existing) = self.editor.find_buffer_by_path(&path) {
-            self.switch_current_buffer(existing, false);
-            self.clear_selection();
-            self.ensure_cursor_visible();
-            self.status = format!("Previewing {}", path.display());
-            return Ok(());
-        }
-
-        let id = self.editor.alloc_id();
-        let buffer = if path.exists() {
-            Buffer::from_path(id, path.clone())?
-        } else {
-            Buffer::empty_for_path(id, path.clone())
-        };
-
-        let idx = self.editor.add_buffer(buffer);
-        self.switch_current_buffer(idx, false);
-        self.find_preview_buffer_id = Some(id);
-        self.clear_selection();
-        self.set_active_viewport_top(0);
-        self.set_active_viewport_left(0);
-        self.status = format!("Previewing {}", path.display());
+        self.request_find_preview(normalize_path(path.as_ref(), &self.root_dir));
         Ok(())
     }
 
     fn drop_find_preview_buffer(&mut self) {
+        self.cancel_find_preview_request();
         let Some(id) = self.find_preview_buffer_id.take() else {
             return;
         };
+        if self
+            .editor
+            .find_buffer_index_by_id(id)
+            .is_some_and(|index| self.editor.buffers[index].dirty)
+        {
+            return;
+        }
         if self.remove_buffer_with_cleanup(id).is_some() {
             self.normalize_panes_after_buffer_change();
             self.ensure_cursor_visible();
@@ -6017,6 +6023,7 @@ impl App {
     }
 
     fn invalidate_project_search_cache(&mut self) {
+        self.invalidate_preview_caches();
         self.project_files_cache = None;
         self.project_find_cache = None;
         self.project_find_generation = self.project_find_generation.wrapping_add(1);

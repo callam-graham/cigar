@@ -1075,6 +1075,44 @@ fn dired_details_width_tracks_filter_refresh_and_directory_changes() {
 }
 
 #[test]
+fn dired_preview_cache_is_read_only_and_refresh_invalidates_it() {
+    let dir = unique_tmp_dir();
+    let path = dir.join("a.txt");
+    fs::write(&path, "cached preview").expect("write");
+    let mut app = App::new_with_initial_path(Some(dir.clone())).expect("app");
+    assert_eq!(
+        app.dired_preview_text_for_buffer(app.editor.current_buffer),
+        Some("(loading preview…)")
+    );
+    app.service_step();
+    assert_eq!(
+        app.dired_preview_text_for_buffer(app.editor.current_buffer),
+        Some("cached preview")
+    );
+    fs::remove_file(&path).expect("remove preview file");
+    assert_eq!(
+        app.dired_preview_text_for_buffer(app.editor.current_buffer),
+        Some("cached preview"),
+        "drawing does not touch the filesystem"
+    );
+    app.refresh_current_dired_buffer().expect("refresh");
+    app.service_step();
+    assert_eq!(
+        app.dired_preview_text_for_buffer(app.editor.current_buffer),
+        None
+    );
+
+    fs::write(&path, "new preview").expect("rewrite");
+    app.refresh_current_dired_buffer().expect("refresh new");
+    app.service_step();
+    assert_eq!(
+        app.dired_preview_text_for_buffer(app.editor.current_buffer),
+        Some("new preview")
+    );
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[test]
 fn dired_paste_skips_existing_destination_entries() {
     let tmp = unique_tmp_dir();
     let source = tmp.join("source");

@@ -151,6 +151,25 @@ High-level orchestration of editor behavior.
   - jump hint generation (currently numeric hints using `1-9`)
   - language-id mapping for LSP document open.
 
+- `src/app/previews.rs`
+- Owns terminal Dired and consult-find preview scheduling, bounded caches, and
+  generation/origin validation. Drawing and candidate navigation perform no
+  preview filesystem IO. Each flow has at most one active worker and retains only
+  the latest pending selection; cancellation does not free the active slot until
+  its reply arrives. Tests load inline through service steps with explicit clocks.
+- Dired caches up to six previews by buffer id, revision and selected path. Its
+  loader in `dired.rs` caps reads at 2 MiB, directory enumeration at 1,000 entries,
+  output at 200 rows, and each line at 1,024 characters plus a truncation marker.
+  Directory previews sort only the bounded sample and indicate limited output.
+  Directory refreshes/mutations invalidate old cached content.
+- Consult-find debounces new reads for 120 ms and caches up to four complete Rope
+  snapshots within a picker session. Automatic reads skip oversized, binary and
+  non-regular files; explicit opening remains available. Replies require the
+  matching query, candidate, pane, picker origin, buffer id/revision and cursor.
+  Existing open buffers take precedence over replies. Acceptance promotes a full
+  transient buffer; cancellation removes clean previews and preserves edited ones.
+  Frontends providing their own previews opt out of these core loads.
+
 ### `src/editor.rs`
 Editor data model and editing semantics.
 
@@ -355,6 +374,7 @@ Syntax highlighting engine.
 - Current background flows: git status refresh, Git previews and diff refreshes,
   deferred Git section and branch-candidate loading, Git hunk/branch/stash/remote
   operations, `consult-ripgrep` project search, and git gutter marker computation.
+  Dired and consult-find previews also load through background service events.
 
 ## Project Search Invariants
 - `consult-ripgrep` never scans the filesystem on the UI thread. `ripgrep_candidates`
@@ -363,8 +383,9 @@ Syntax highlighting engine.
   single pending slot, so only the latest query is queued.
 - Completed searches also refresh `project_files_cache` when they walked the app root,
   so `consult-find` benefits from the background walk.
-- Known limitation: `consult-find`'s own first walk (`project_file_paths`) is still
-  synchronous when the cache is cold.
+- Cold `consult-find` discovery also runs on a worker through
+  `request_project_file_walk`; the synchronous `project_file_paths` helper is
+  test-only. Candidate file previews are separately debounced and asynchronous.
 
 ## Git Gutter Invariants
 - Markers are only computed for `MajorMode::Text` buffers that have a path; terminal,

@@ -500,7 +500,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             frame.render_widget(block, preview_area);
             let preview = Text::from(
                 app.dired_preview_text_for_buffer(buffer_idx)
-                    .unwrap_or_else(|| "(preview unavailable)".to_string()),
+                    .unwrap_or("(preview unavailable)"),
             );
             frame.render_widget(Clear, inner);
             frame.render_widget(Paragraph::new(preview), inner);
@@ -2605,12 +2605,14 @@ mod tests {
         };
         let long_line = entry_line(&app, &long_path);
         app.editor.current_mut().set_cursor_line_col(long_line, 0);
+        app.service_step();
         terminal
             .draw(|frame| draw(frame, &mut app))
             .expect("draw long");
 
         let short_line = entry_line(&app, &short_path);
         app.editor.current_mut().set_cursor_line_col(short_line, 0);
+        app.service_step();
         terminal
             .draw(|frame| draw(frame, &mut app))
             .expect("draw short");

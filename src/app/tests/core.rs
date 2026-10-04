@@ -2788,6 +2788,84 @@ fn enter_and_structural_indent_use_local_style_in_a_large_buffer() {
 }
 
 #[test]
+fn consult_find_debounces_caches_and_cancels_previews_then_promotes_on_accept() {
+    let dir = unique_tmp_dir();
+    let first = dir.join("a.txt");
+    let second = dir.join("b.txt");
+    fs::write(&first, "first preview\n").expect("write first");
+    fs::write(&second, "second preview\n").expect("write second");
+    let mut app = App::new().expect("app");
+    app.root_dir = dir.clone();
+    app.project_files_cache = Some(vec![first.clone(), second.clone()]);
+    let origin = app.editor.current().id;
+    app.open_find_file_picker();
+    assert_eq!(
+        app.editor.current().id,
+        origin,
+        "input only schedules a preview"
+    );
+    assert!(app.find_preview_buffer_id.is_none());
+    app.service_previews(Instant::now() + Duration::from_secs(1));
+    assert_eq!(app.editor.current().text.to_string(), "first preview\n");
+
+    app.minibuffer.selected = 2;
+    app.apply_minibuffer_preview(MinibufferMode::FindFile);
+    app.service_previews(Instant::now() + Duration::from_secs(1));
+    assert_eq!(app.editor.current().text.to_string(), "second preview\n");
+    fs::remove_file(&first).expect("remove first");
+    app.minibuffer.selected = 1;
+    app.apply_minibuffer_preview(MinibufferMode::FindFile);
+    assert_eq!(
+        app.editor.current().text.to_string(),
+        "first preview\n",
+        "returning uses the cached Rope without rereading"
+    );
+    app.handle_key(key(Key::Esc, KeyModifiers::NONE));
+    assert_eq!(app.editor.current().id, origin);
+    assert_eq!(app.editor.buffers.len(), 1);
+
+    app.open_find_file_picker();
+    app.minibuffer.selected = 2;
+    app.apply_minibuffer_preview(MinibufferMode::FindFile);
+    app.service_previews(Instant::now() + Duration::from_secs(1));
+    let preview_id = app.editor.current().id;
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
+    assert_eq!(app.focus, Focus::Editor);
+    assert_eq!(app.editor.current().id, preview_id);
+    assert_eq!(app.editor.current().path.as_ref(), Some(&second));
+    assert!(app.find_preview_buffer_id.is_none());
+    assert_eq!(app.editor.current().text.to_string(), "second preview\n");
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[test]
+fn cancelling_consult_find_preserves_a_preview_that_was_edited() {
+    let dir = unique_tmp_dir();
+    let path = dir.join("a.txt");
+    fs::write(&path, "original").expect("write");
+    let mut app = App::new().expect("app");
+    app.root_dir = dir.clone();
+    app.project_files_cache = Some(vec![path]);
+    let origin = app.editor.current().id;
+    app.open_find_file_picker();
+    app.service_previews(Instant::now() + Duration::from_secs(1));
+    let preview_id = app.editor.current().id;
+    app.editor.current_mut().insert_str("edited ");
+    app.handle_key(key(Key::Esc, KeyModifiers::NONE));
+    assert_eq!(app.editor.current().id, origin);
+    let index = app
+        .editor
+        .find_buffer_index_by_id(preview_id)
+        .expect("edited preview kept");
+    assert!(app.editor.buffers[index].dirty);
+    assert_eq!(
+        app.editor.buffers[index].text.to_string(),
+        "edited original"
+    );
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[test]
 fn ctrl_alt_z_toggles_comments_for_a_selected_region() {
     let mut app = text_app("main.rs", "a\nb\nc\n");
     app.editor.current_mut().set_primary_selection(0, 4);

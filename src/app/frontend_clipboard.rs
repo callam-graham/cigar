@@ -27,9 +27,11 @@ impl App {
         self.frontend_async_file_loading = true;
     }
 
-    /// Let a frontend provide bounded, asynchronous picker previews instead of
-    /// opening a preview buffer from the app thread for each candidate change.
+    /// Let a frontend provide its own bounded, asynchronous previews instead of
+    /// the core's Dired cache and transient consult-find buffers.
     pub fn use_frontend_file_previews(&mut self) {
+        self.drop_find_preview_buffer();
+        self.clear_find_preview_cache();
         self.frontend_manages_file_previews = true;
     }
 
