@@ -397,7 +397,8 @@ Syntax highlighting engine.
   app-level LSP tests can inject immediate domain replies.
 - Current background flows: git status refresh, Git previews and diff refreshes,
   deferred Git section and branch-candidate loading, Git hunk/branch/stash/remote
-  operations, `consult-ripgrep` project search, and git gutter marker computation.
+  operations, Git file stage/unstage/commit/amend/discard mutations,
+  `consult-ripgrep` project search, and git gutter marker computation.
   Dired and consult-find previews also load through background service events.
   Consult-line indexing and ranking use a lazy dedicated worker with a coalesced
   latest-query slot and generation/origin-validated service events.

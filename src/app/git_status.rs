@@ -557,29 +557,9 @@ pub(crate) fn target_for_row(row: &GitStatusRow) -> Option<GitTarget> {
 
 pub(crate) fn stage_path(repo_root: &Path, rel_path: &Path) -> Result<()> {
     let repo = gix::discover(repo_root)?;
-    let (mut pipeline, index) = repo.filter_pipeline(None)?;
-    let mut index = index.into_owned();
-    let rel_bstr = repo_relative_bstring(rel_path);
-    let full_path = repo_root.join(rel_path);
-
-    match pipeline.worktree_file_to_object(rel_bstr.as_ref(), &index)? {
-        Some((id, kind, _)) => {
-            let stat = gix::index::entry::Stat::from_fs(
-                &gix::index::fs::Metadata::from_path_no_follow(&full_path)?,
-            )?;
-            replace_index_entry(
-                &mut index,
-                rel_bstr.as_ref(),
-                stat,
-                id,
-                gix::index::entry::Mode::from(kind),
-            );
-        }
-        None => {
-            remove_index_entry(&mut index, rel_bstr.as_ref());
-        }
-    }
-
+    let (mut pipeline, shared_index) = repo.filter_pipeline(None)?;
+    let mut index = shared_index.into_owned();
+    stage_path_into_index(repo_root, &mut pipeline, &mut index, rel_path)?;
     clear_index_extensions(&mut index);
     index.write(Default::default())?;
     Ok(())
@@ -600,9 +580,13 @@ pub(crate) fn stage_all_unstaged_paths(repo_root: &Path) -> Result<usize> {
         return Err(anyhow!("No unstaged changes to stage"));
     }
     let count = paths.len();
+    let (mut pipeline, shared_index) = repo.filter_pipeline(None)?;
+    let mut index = shared_index.into_owned();
     for path in paths {
-        stage_path(repo_root, &path)?;
+        stage_path_into_index(repo_root, &mut pipeline, &mut index, &path)?;
     }
+    clear_index_extensions(&mut index);
+    index.write(Default::default())?;
     Ok(count)
 }
 
@@ -893,8 +877,9 @@ pub(crate) fn stash_push_repo(
     }
 
     let mut worktree_index = gix::index::File::clone(&*index);
+    let (mut pipeline, _) = repo.filter_pipeline(None)?;
     for rel_path in &unstaged_tracked_paths {
-        stage_path_into_index(repo_root, &repo, &mut worktree_index, rel_path)?;
+        stage_path_into_index(repo_root, &mut pipeline, &mut worktree_index, rel_path)?;
     }
     let worktree_tree_id = write_tree_from_index(&repo, &worktree_index)?;
     if worktree_tree_id == head_tree_id && index_tree_id == head_tree_id {
@@ -1722,11 +1707,10 @@ fn repo_relative_bstring(path: &Path) -> BString {
 
 fn stage_path_into_index(
     repo_root: &Path,
-    repo: &gix::Repository,
+    pipeline: &mut gix::filter::Pipeline<'_>,
     index: &mut gix::index::File,
     rel_path: &Path,
 ) -> Result<()> {
-    let (mut pipeline, _) = repo.filter_pipeline(None)?;
     let rel_bstr = repo_relative_bstring(rel_path);
     let full_path = repo_root.join(rel_path);
 
@@ -1746,7 +1730,6 @@ fn stage_path_into_index(
         None => remove_index_entry(index, rel_bstr.as_ref()),
     }
 
-    clear_index_extensions(index);
     Ok(())
 }
 

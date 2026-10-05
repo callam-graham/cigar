@@ -895,6 +895,35 @@ fn git_status_s_on_unstaged_header_confirms_and_stages_all_unstaged_paths() {
 }
 
 #[test]
+fn stage_all_batches_tracked_untracked_and_deleted_paths() {
+    let dir = init_committed_repo();
+    fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");
+    fs::write(dir.join("new-a.txt"), "new a\n").expect("write untracked a");
+    fs::write(dir.join("new-b.txt"), "new b\n").expect("write untracked b");
+    fs::write(dir.join("deleted.txt"), "deleted\n").expect("write deleted");
+    run_git(&dir, &["add", "deleted.txt"]);
+    run_git(&dir, &["commit", "-m", "add deleted file"]);
+    fs::remove_file(dir.join("deleted.txt")).expect("delete tracked file");
+
+    let count = crate::app::git_status::stage_all_unstaged_paths(&dir).expect("stage all");
+    assert_eq!(count, 4);
+    let status = Command::new("git")
+        .args(["status", "--short"])
+        .current_dir(&dir)
+        .output()
+        .expect("git status");
+    let stdout = String::from_utf8_lossy(&status.stdout);
+    assert!(stdout.contains("M  tracked.txt"), "{stdout}");
+    assert!(stdout.contains("A  new-a.txt"), "{stdout}");
+    assert!(stdout.contains("A  new-b.txt"), "{stdout}");
+    assert!(stdout.contains("D  deleted.txt"), "{stdout}");
+    assert!(stdout.lines().all(|line| {
+        line.starts_with("M ") || line.starts_with("A ") || line.starts_with("D ")
+    }));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn git_status_k_discards_unstaged_tracked_change() {
     let dir = init_committed_repo();
     fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite tracked");

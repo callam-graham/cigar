@@ -4647,10 +4647,12 @@ impl App {
                     self.status = "Row is already staged".to_string();
                     return;
                 }
-                match git_stage_path(&repo_root, &path) {
-                    Ok(()) => self.refresh_git_status(),
-                    Err(err) => self.status = format!("Stage failed: {err}"),
-                }
+                let worker_root = repo_root.clone();
+                self.launch_git_operation(repo_root, "Staging file", move || {
+                    git_stage_path(&worker_root, &path)
+                        .map(|()| "Staged file".to_string())
+                        .map_err(|err| format!("Stage failed: {err}"))
+                });
             }
             _ => {
                 self.status = "No file on this row".to_string();
@@ -4684,10 +4686,12 @@ impl App {
             self.status = "Row is not staged".to_string();
             return;
         }
-        match git_unstage_path(&repo_root, &path) {
-            Ok(()) => self.refresh_git_status(),
-            Err(err) => self.status = format!("Unstage failed: {err}"),
-        }
+        let worker_root = repo_root.clone();
+        self.launch_git_operation(repo_root, "Unstaging file", move || {
+            git_unstage_path(&worker_root, &path)
+                .map(|()| "Unstaged file".to_string())
+                .map_err(|err| format!("Unstage failed: {err}"))
+        });
     }
 
     fn discard_git_status_current_item(&mut self) {
@@ -4830,24 +4834,13 @@ impl App {
             );
             return;
         }
-        let result = git_commit_repo(&pending.repo_root, &message);
-        match result {
-            Ok(commit_id) => {
-                self.start_git_status_refresh(pending.repo_root.clone(), false);
-                self.status = if pending.amend {
-                    format!("Amended {}", commit_id)
-                } else {
-                    format!("Committed {}", commit_id)
-                };
-            }
-            Err(err) => {
-                self.status = if pending.amend {
-                    format!("Amend failed: {err}")
-                } else {
-                    format!("Commit failed: {err}")
-                }
-            }
-        }
+        let repo_root = pending.repo_root;
+        let worker_root = repo_root.clone();
+        self.launch_git_operation(repo_root, "Committing changes", move || {
+            git_commit_repo(&worker_root, &message)
+                .map(|commit_id| format!("Committed {commit_id}"))
+                .map_err(|err| format!("Commit failed: {err}"))
+        });
     }
 
     fn resolve_git_stash_submit(&mut self) {
@@ -4957,13 +4950,12 @@ impl App {
             self.status = "Stage all cancelled".to_string();
             return;
         }
-        match self::git_status::stage_all_unstaged_paths(&repo_root) {
-            Ok(count) => {
-                self.refresh_git_status();
-                self.status = format!("Staged {count} unstaged path(s)");
-            }
-            Err(err) => self.status = format!("Stage all failed: {err}"),
-        }
+        let worker_root = repo_root.clone();
+        self.launch_git_operation(repo_root, "Staging all unstaged changes", move || {
+            self::git_status::stage_all_unstaged_paths(&worker_root)
+                .map(|count| format!("Staged {count} unstaged path(s)"))
+                .map_err(|err| format!("Stage all failed: {err}"))
+        });
     }
 
     fn resolve_git_destructive_confirmation(&mut self, confirm: bool) {
@@ -4979,10 +4971,14 @@ impl App {
         }
         let repo_root = pending.repo_root;
         match pending.action {
-            GitDestructiveAction::DiscardPath(path) => match git_discard_path(&repo_root, &path) {
-                Ok(()) => self.refresh_git_status(),
-                Err(err) => self.status = format!("Discard failed: {err}"),
-            },
+            GitDestructiveAction::DiscardPath(path) => {
+                let worker_root = repo_root.clone();
+                self.launch_git_operation(repo_root, "Discarding file changes", move || {
+                    git_discard_path(&worker_root, &path)
+                        .map(|()| format!("Discarded {}", path.display()))
+                        .map_err(|err| format!("Discard failed: {err}"))
+                });
+            }
             GitDestructiveAction::DiscardHunk { target, line } => {
                 let Some(mut state) = self.current_git_diff_state() else {
                     self.status = "Diff buffer was closed".to_string();
@@ -5083,13 +5079,12 @@ impl App {
                 });
             }
             GitDestructiveAction::Amend { message } => {
-                match self::git_status::amend_head_commit_repo(&repo_root, &message) {
-                    Ok(commit_id) => {
-                        self.start_git_status_refresh(repo_root, false);
-                        self.status = format!("Amended {commit_id}");
-                    }
-                    Err(err) => self.status = format!("Amend failed: {err}"),
-                }
+                let worker_root = repo_root.clone();
+                self.launch_git_operation(repo_root, "Amending HEAD", move || {
+                    self::git_status::amend_head_commit_repo(&worker_root, &message)
+                        .map(|commit_id| format!("Amended {commit_id}"))
+                        .map_err(|err| format!("Amend failed: {err}"))
+                });
             }
         }
     }

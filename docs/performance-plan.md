@@ -74,7 +74,7 @@ frontend boundaries.
 - Acceptance: query updates do not rebuild whole-document candidate strings;
   ranking and candidate navigation remain correct.
 
-### 6. Background remaining Git operations and batch stage-all — pending
+### 6. Background remaining Git operations and batch stage-all — completed
 
 - Move synchronous stage/unstage/commit/amend/discard work behind the Git worker
   boundary while retaining confirmation and stale-result protections.
@@ -302,5 +302,23 @@ changed files. Report measured results separately from complexity improvements.
     differences; new code follows formatter output.
   - Updated `AGENTS.md` with indexing, ranking, cancellation and shutdown invariants.
   - No release-build timings or allocation measurements claimed.
+- 2026-10-03: Step 6 completed. The remaining file stage/unstage, stage-all,
+  commit, discard-path and amend mutations now use the existing Git operation
+  worker/event boundary. Successful results refresh Git status; failures update
+  status without blocking editor input. Destructive operations remain confirmation
+  gated, and discard/amend still pass through the existing confirmation flow.
+  - Stage-all now computes changed paths once, discovers one repository/filter
+    context, clones/updates one index for all changed paths, clears extensions once,
+    and writes the index once. Single-file staging shares the same path-to-index
+    helper. Stash preparation also reuses its filter pipeline across paths.
+  - Added a batch staging integration test covering a modified file, multiple
+    untracked files, a deletion, and the staged count. Existing stage, stage-all,
+    commit, amend, discard, and stale Git-operation tests pass.
+  - `cargo test --quiet`: passed, 502 tests passed, 13 ignored, 0 failed.
+  - `cargo check`: passed; only the pre-existing `status_snapshot` dead-code warning.
+  - `rustfmt --check --edition 2024 src/app/git_status.rs`: passed.
+  - `git diff --check`: passed.
+  - Updated Git background-work notes in `AGENTS.md`.
+  - No release-build timings or allocation measurements claimed.
 
-Next implementation step: **6. Background remaining Git operations and batch stage-all**.
+Next implementation step: **7. Bound terminal long-line work**.
