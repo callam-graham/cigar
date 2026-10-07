@@ -191,7 +191,7 @@ impl SyntaxEngine {
     /// Returns the requested window of lines for `buffer`, always reflecting the
     /// buffer's current text. Lines whose highlighting is up to date come back
     /// styled; lines that changed since the last completed parse come back
-    /// unstyled until the worker catches up.
+    /// provisionally styled until the worker catches up.
     pub fn highlight_buffer_lines(
         &mut self,
         buffer: &Buffer,
@@ -309,8 +309,8 @@ impl SyntaxEngine {
 
     /// Renders the window from the buffer's current text, reusing styled lines
     /// from an older parse of the same buffer wherever the line is unchanged.
-    /// Only the lines actually being edited lose their colour, and only until
-    /// the worker reports back.
+    /// Edited lines retain styles on matching prefixes/suffixes until the worker
+    /// reports back; the rendered text is always current.
     fn stale_window(
         &self,
         buffer: &Buffer,
@@ -339,7 +339,8 @@ impl SyntaxEngine {
                 let current = expanded_line(buffer, idx);
                 match stale.get(idx) {
                     Some(line) if line_matches(line, &current) => line.clone(),
-                    _ => StyledLine::from(current),
+                    Some(line) => provisional_line(line, &current),
+                    None => StyledLine::from(current),
                 }
             })
             .collect()
@@ -352,26 +353,49 @@ impl SyntaxEngine {
         cursor: usize,
         kind: SemanticRegionKind,
     ) -> Option<(usize, usize)> {
-        let language = parser_language(extension)?;
-        let mut parser = Parser::new();
-        parser.set_language(&language).ok()?;
-        let source = buffer.text.to_string();
-        let tree = parser.parse(&source, None)?;
-        let cursor_byte = char_to_byte_idx(&source, cursor);
-        let mut node = tree
-            .root_node()
-            .descendant_for_byte_range(cursor_byte, cursor_byte)?;
+        Self::semantic_regions(&buffer.text, extension, &[cursor], kind)
+            .into_iter()
+            .next()
+            .flatten()
+    }
 
-        loop {
-            if matches_semantic_node(node.kind(), kind) {
-                let start = source[..node.start_byte()].chars().count();
-                let end = source[..node.end_byte()].chars().count();
-                if start < end {
-                    return Some((start, end));
-                }
-            }
-            node = node.parent()?;
+    /// Parse once for all cursors. App commands call this on their region worker.
+    pub fn semantic_regions(
+        text: &ropey::Rope,
+        extension: Option<&str>,
+        cursors: &[usize],
+        kind: SemanticRegionKind,
+    ) -> Vec<Option<(usize, usize)>> {
+        let Some(language) = parser_language(extension) else {
+            return vec![None; cursors.len()];
+        };
+        let mut parser = Parser::new();
+        if parser.set_language(&language).is_err() {
+            return vec![None; cursors.len()];
         }
+        let source = text.to_string();
+        let Some(tree) = parser.parse(&source, None) else {
+            return vec![None; cursors.len()];
+        };
+        cursors
+            .iter()
+            .map(|cursor| {
+                let cursor_byte = text.char_to_byte((*cursor).min(text.len_chars()));
+                let mut node = tree
+                    .root_node()
+                    .descendant_for_byte_range(cursor_byte, cursor_byte)?;
+                loop {
+                    if matches_semantic_node(node.kind(), kind) {
+                        let start = text.byte_to_char(node.start_byte());
+                        let end = text.byte_to_char(node.end_byte());
+                        if start < end {
+                            return Some((start, end));
+                        }
+                    }
+                    node = node.parent()?;
+                }
+            })
+            .collect()
     }
 }
 
@@ -719,14 +743,6 @@ fn matches_semantic_node(kind_name: &str, kind: SemanticRegionKind) -> bool {
     }
 }
 
-fn char_to_byte_idx(source: &str, char_idx: usize) -> usize {
-    source
-        .char_indices()
-        .nth(char_idx)
-        .map(|(idx, _)| idx)
-        .unwrap_or(source.len())
-}
-
 fn setup_rust_config() -> Option<HighlightConfiguration> {
     let rust_lang = tree_sitter_rust::LANGUAGE.into();
     let mut config = HighlightConfiguration::new(
@@ -739,6 +755,55 @@ fn setup_rust_config() -> Option<HighlightConfiguration> {
     .ok()?;
     config.configure(HIGHLIGHT_NAMES);
     Some(config)
+}
+
+/// Reconcile only bounded visible lines, always displaying the current text.
+fn provisional_line(previous: &StyledLine, current: &str) -> StyledLine {
+    const LIMIT: usize = 8192;
+    let mut old = Vec::new();
+    for span in &previous.spans {
+        for ch in span.text.chars() {
+            if old.len() == LIMIT {
+                return StyledLine::from(current);
+            }
+            old.push((ch, span.style));
+        }
+    }
+    let new: Vec<_> = current.chars().take(LIMIT + 1).collect();
+    if new.len() > LIMIT {
+        return StyledLine::from(current);
+    }
+    let prefix = old.iter().zip(&new).take_while(|(a, b)| a.0 == **b).count();
+    let suffix = old[prefix..]
+        .iter()
+        .rev()
+        .zip(new[prefix..].iter().rev())
+        .take_while(|(a, b)| a.0 == **b)
+        .count();
+    if prefix == 0 && suffix == 0 {
+        return StyledLine::from(current);
+    }
+    let inserted_style = old
+        .get(prefix)
+        .or_else(|| prefix.checked_sub(1).and_then(|i| old.get(i)))
+        .map(|(_, style)| *style)
+        .unwrap_or_default();
+    let mut spans: Vec<StyledSpan> = Vec::new();
+    for (i, ch) in new.iter().enumerate() {
+        let style = if i < prefix {
+            old[i].1
+        } else if i >= new.len() - suffix {
+            old[old.len() - (new.len() - i)].1
+        } else {
+            inserted_style
+        };
+        if let Some(last) = spans.last_mut().filter(|span| span.style == style) {
+            last.text.push(*ch);
+        } else {
+            spans.push(StyledSpan::styled(ch.to_string(), style));
+        }
+    }
+    StyledLine { spans }
 }
 
 fn setup_markdown_config() -> Option<HighlightConfiguration> {
@@ -1320,6 +1385,59 @@ mod tests {
             lines[0].spans.iter().any(|s| s.style != Style::default()),
             "the unchanged line keeps its highlighting"
         );
+    }
+
+    #[test]
+    fn markdown_edits_keep_provisional_styles_and_exact_current_text() {
+        let mut syntax = SyntaxEngine::new(default_theme());
+        for (before, after) in [
+            ("# Heading", "# Heading é"),
+            ("Some **bold** text", "Some **bolder** text"),
+            (
+                "[label](https://example.com)",
+                "[labels](https://example.com)",
+            ),
+            ("```rust\nlet x = 1;\n```", "```rust\nlet xy = 1;\n```"),
+        ] {
+            let mut buffer = Buffer::empty_for_path(90, PathBuf::from("preview.md"));
+            buffer.text = Rope::from_str(before);
+            syntax.highlight_buffer_lines(&buffer, Some("md"), 0, 10);
+            syntax.wait_for_idle();
+            let styled = syntax.highlight_buffer_lines(&buffer, Some("md"), 0, 10);
+            buffer.text = Rope::from_str(after);
+            buffer.text_revision += 1;
+            let pending = syntax.highlight_buffer_lines(&buffer, Some("md"), 0, 10);
+            assert_eq!(rendered(&pending).join("\n"), after);
+            if has_non_default_style(&styled) {
+                assert!(has_non_default_style(&pending), "{after}");
+            }
+            syntax.wait_for_idle();
+            let final_lines = syntax.highlight_buffer_lines(&buffer, Some("md"), 0, 10);
+            assert_eq!(rendered(&final_lines).join("\n"), after);
+            // Use distinct buffer revisions between independent samples.
+            syntax.cache.clear();
+        }
+    }
+
+    #[test]
+    fn provisional_styles_follow_unicode_insertions_and_deletions() {
+        let red = Style::default().fg(crate::style::Color::Red);
+        let blue = Style::default().fg(crate::style::Color::Blue);
+        let old = StyledLine {
+            spans: vec![
+                StyledSpan::styled("ébold", red),
+                StyledSpan::styled(" tail", blue),
+            ],
+        };
+        let inserted = provisional_line(&old, "ébo🙂ld tail");
+        assert_eq!(inserted.spans[0].text, "ébo🙂ld");
+        assert_eq!(inserted.spans[0].style, red);
+        assert_eq!(inserted.spans[1], StyledSpan::styled(" tail", blue));
+        let deleted = provisional_line(&old, "ébd tail");
+        assert_eq!(deleted.spans[0], StyledSpan::styled("ébd", red));
+        assert_eq!(deleted.spans[1], StyledSpan::styled(" tail", blue));
+        let long = "x".repeat(10_000);
+        assert_eq!(provisional_line(&old, &long), StyledLine::raw(long));
     }
 
     #[test]

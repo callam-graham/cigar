@@ -4,8 +4,9 @@
 - `Ctrl+Q`: Quit (prompts for unsaved buffers)
 - `Ctrl+S`: Save current buffer
 - `Ctrl+X` / `Ctrl+C` / `Ctrl+V`: Cut / copy / paste
-- `M-x copy-to-system-clipboard`: Copy the current selection to the OS clipboard
+- `M-x copy-to-system-clipboard`: Copy the current selection (or the whole buffer when nothing is selected) to the OS clipboard
 - `M-x paste-from-system-clipboard`: Paste from the OS clipboard at point
+- The terminal frontend uses native desktop clipboard access, retaining clipboard ownership while Cigar is running. Clipboard helper programs are a fallback; failures are shown in the status line with their diagnostic details.
 - `Ctrl+Z`: Undo
 - `Ctrl+Shift+Z`: Redo
 - `Alt+X` or `F4`: Open command minibuffer
@@ -136,7 +137,8 @@ Page movement also centers the cursor in dired, agenda, git status/diff/blame, a
 - `e`: Edit description
 - `l`: Follow the task link, if present
 - `g`: Refresh the agenda summary
-- `a`: Start task capture from agenda mode
+- `a`: Add a new task directly from agenda mode; no source buffer or selection is required
+- New tasks prompt for description, due date (`Backspace` clears), category and priority. Choose a category with arrows and `Enter`, type its name, or use `Tab` completion. Blank input without an explicit choice leaves the category unset; editing a category to blank clears it.
 - `?`: Open the agenda mode help popup
 
 ## Terminal Mode
@@ -260,10 +262,11 @@ status line shows `SCROLLBACK`.
 - `Ctrl+Alt+D`: Mark picker
 - `Alt+Up` / `Alt+Down`: Add cursor above / below (repeat to keep extending)
 - `Ctrl+Alt+L`: Clear secondary cursors
-- `Ctrl+Alt+N`: Expand region
+- `Ctrl+Alt+N`: Expand the region independently at every cursor; repeated expansion grows each selection, merging converging cursors
 - `M-x expand-region-function`: Expand selection to the current treesitter function when supported
 - `M-x expand-region-argument`: Expand selection to the current treesitter argument when supported
 - `M-x expand-region-class`: Expand selection to the current treesitter class/struct when supported
+- Function, argument and class expansion also apply independently to every cursor; cursors with no matching region are preserved.
 
 ## Macros
 - `Ctrl+Alt+V`: Toggle macro recording (start/stop)
@@ -282,7 +285,7 @@ Press `Ctrl+Alt+C`, then one of:
 - `r`: Ripgrep picker (`consult-ripgrep`)
 - `q`: Quit
 - `Ctrl+V`: Query replace
-- `s`: Regex multi-cursor prompt
+- `s`: Regex multi-cursor prompt for the current selection; matches in the viewport highlight live while typing, `Enter` creates cursors, and `Esc` cancels the preview
 - `Shift+S`: Add cursors on each line in current selection
 - `l`: Goto-line number prompt
 - `x`: Open the expand-region submenu
@@ -300,7 +303,7 @@ Press `Ctrl+Alt+C`, then one of:
 
 ## Commands
 - `M-x agenda`: Open agenda summary
-- `M-x agenda-capture`: Capture a task into `~/Documents/agenda.md` on Linux and `~/Notes/agenda.md` on Windows
+- `M-x agenda-capture`: Add a task into `~/Documents/agenda.md` on Linux and `~/Notes/agenda.md` on Windows, prompting for its details. Works directly in Agenda mode or from another buffer; a source selection optionally adds a link.
 - `M-x new-note`: Prompt for an optional title, create a timestamped markdown note in `~/Documents/Notes` on Linux and `~/Notes` on Windows, and add note metadata/front matter
 - `M-x query-replace`: Prompt for search text and replacement text, preview all matches in the current file, then confirm before replacing
 - `M-x find-file-at-point`: Open the file path under the cursor

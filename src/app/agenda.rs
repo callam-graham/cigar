@@ -983,10 +983,11 @@ impl App {
         }));
         self.focus = Focus::Minibuffer(MinibufferMode::AgendaCaptureDescription);
         self.minibuffer.prompt = "agenda task ".to_string();
+        self.minibuffer.candidate_chosen = false;
         self.minibuffer.input.clear();
         self.minibuffer.candidates.clear();
         self.minibuffer.selected = 0;
-        self.status = "Describe the task".to_string();
+        self.status = "Describe the new task (a source selection is optional)".to_string();
     }
 
     pub(super) fn resolve_agenda_capture_description(&mut self) {
@@ -1014,7 +1015,12 @@ impl App {
 
     pub(super) fn resolve_agenda_capture_category(&mut self) {
         let category = self.minibuffer.input.trim();
-        let value = if category.is_empty() {
+        let value = if self.minibuffer.candidate_chosen {
+            self.minibuffer
+                .candidates
+                .get(self.minibuffer.selected)
+                .map(|candidate| candidate.label.clone())
+        } else if category.is_empty() {
             Some(String::new())
         } else {
             agenda_categories()
@@ -1053,7 +1059,7 @@ impl App {
 
     pub(super) fn resolve_agenda_capture_priority(&mut self) {
         let priority = self.minibuffer.input.trim();
-        let value = if priority.is_empty() {
+        let value = if self.minibuffer.candidate_chosen || priority.is_empty() {
             self.minibuffer
                 .candidates
                 .get(self.minibuffer.selected)
@@ -1215,16 +1221,25 @@ impl App {
             }
             AgendaEditKind::Category => {
                 let value = self.minibuffer.input.trim();
-                let next = agenda_categories()
-                    .iter()
-                    .find(|item| item.eq_ignore_ascii_case(value))
-                    .map(|item| (*item).to_string())
-                    .or_else(|| {
-                        self.minibuffer
-                            .candidates
-                            .get(self.minibuffer.selected)
-                            .map(|candidate| candidate.label.clone())
-                    });
+                let next = if self.minibuffer.candidate_chosen {
+                    self.minibuffer
+                        .candidates
+                        .get(self.minibuffer.selected)
+                        .map(|candidate| candidate.label.clone())
+                } else if value.is_empty() {
+                    Some(String::new())
+                } else {
+                    agenda_categories()
+                        .iter()
+                        .find(|item| item.eq_ignore_ascii_case(value))
+                        .map(|item| (*item).to_string())
+                        .or_else(|| {
+                            self.minibuffer
+                                .candidates
+                                .get(self.minibuffer.selected)
+                                .map(|candidate| candidate.label.clone())
+                        })
+                };
                 let Some(next) = next else {
                     self.status = "Choose a valid agenda category".to_string();
                     return;

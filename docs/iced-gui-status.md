@@ -232,8 +232,9 @@ Background/direct state changes are also checked before inserting. Empty or
 unavailable results leave the document and internal clipboard unchanged. Paste
 is limited to text buffers in both frontends.
 
-The terminal frontend keeps its existing process clipboard backend. GUI native
-clipboard requests do not invoke those helper processes. Iced exposes no write
+The terminal frontend uses a retained native desktop clipboard handle with process
+helpers as fallback. GUI native clipboard requests do not invoke those helper
+processes. Iced exposes no write
 success acknowledgement and returns `None` for unavailable/non-text reads;
 actual OS clipboard round trips still require platform verification. A macro
 that issues more commands before an asynchronous system paste arrives cancels

@@ -86,6 +86,7 @@ pub(super) const SECTIONS: &[KeybindingSection] = &[
         &[
             "Typing an opening bracket or quote inserts its pair; markdown files skip single quotes.",
             "In markdown, Enter continues `-` lists and `- [ ]` / `- [x]` todo items, and exits on an empty item.",
+            "M-x copy-to-system-clipboard copies the selection, or the whole buffer if none. Native desktop clipboard access does not require helper programs; errors appear in the status line.",
         ],
     ),
     section(
@@ -121,7 +122,7 @@ pub(super) const SECTIONS: &[KeybindingSection] = &[
             ("Ctrl+Alt+L", "Clear secondary cursors"),
             (
                 "Ctrl+Alt+C then s",
-                "Add cursors on regex matches in the selection",
+                "Preview regex matches live; Enter adds cursors in the selection",
             ),
             (
                 "Ctrl+Alt+C then Shift+S",
@@ -252,12 +253,13 @@ pub(super) const SECTIONS: &[KeybindingSection] = &[
             ("c / e", "Edit the category / description"),
             ("l", "Follow the task link, if present"),
             ("g", "Refresh the agenda summary"),
-            ("a", "Capture a new task"),
+            ("a", "Add a new task (no source buffer required)"),
             ("?", "Agenda mode help popup"),
         ],
         &[
             "Tasks come from ~/Documents/agenda.md on Linux and ~/Notes/agenda.md on Windows.",
             "The summary is grouped by category; toggling a task keeps it visible until the next refresh.",
+            "New tasks prompt for description, due date, category and priority. Arrow keys choose a category; blank leaves it unset.",
         ],
     ),
     section(

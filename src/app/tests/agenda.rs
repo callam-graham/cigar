@@ -163,6 +163,58 @@ fn agenda_capture_category_can_be_left_blank() {
 }
 
 #[test]
+fn agenda_a_adds_standalone_task_and_saves_navigated_category_and_priority() {
+    let _lock = lock_agenda_env();
+    let home = unique_tmp_dir();
+    let path = agenda_path_for(&home);
+    let _guard = set_agenda_path(&path);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "").unwrap();
+    let mut app = App::new().unwrap();
+    app.open_agenda_command();
+    app.handle_key(key(Key::Char('a'), KeyModifiers::NONE));
+    for ch in "Standalone task".chars() {
+        app.handle_key(key(Key::Char(ch), KeyModifiers::NONE));
+    }
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
+    app.handle_key(key(Key::Backspace, KeyModifiers::NONE)); // no due date
+    app.handle_key(key(Key::Down, KeyModifiers::NONE));
+    let expected_category = app.minibuffer.candidates[app.minibuffer.selected]
+        .label
+        .clone();
+    assert!(app.minibuffer.input.is_empty());
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
+    for _ in 0.."neutral".len() {
+        app.handle_key(key(Key::Backspace, KeyModifiers::NONE));
+    }
+    app.handle_key(key(Key::Down, KeyModifiers::NONE));
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
+    let saved = fs::read_to_string(&path).unwrap();
+    let tasks = crate::app::agenda::parse_agenda_tasks(&saved);
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].description, "Standalone task");
+    assert_eq!(tasks[0].category, expected_category);
+    assert_eq!(tasks[0].priority, crate::editor::AgendaPriority::High);
+    assert!(tasks[0].due_date.is_none());
+    assert!(tasks[0].link.is_none());
+    assert!(
+        app.editor
+            .current()
+            .text
+            .to_string()
+            .contains(&expected_category)
+    );
+    app.handle_key(key(Key::Char('c'), KeyModifiers::NONE));
+    while !app.minibuffer.input.is_empty() {
+        app.handle_key(key(Key::Backspace, KeyModifiers::NONE));
+    }
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
+    let tasks = crate::app::agenda::parse_agenda_tasks(&fs::read_to_string(&path).unwrap());
+    assert!(tasks[0].category.is_empty());
+    let _ = fs::remove_dir_all(home);
+}
+
+#[test]
 fn leader_k_starts_agenda_capture() {
     let _lock = lock_agenda_env();
     let home = unique_tmp_dir();
@@ -184,6 +236,46 @@ fn leader_k_starts_agenda_capture() {
     );
 
     let _ = fs::remove_dir_all(home);
+}
+
+#[test]
+fn agenda_category_accepts_typed_tab_and_pointer_choices() {
+    use crate::frontend::{FrontendCommand, FrontendController};
+    for choice in ["typed", "tab", "pointer"] {
+        let mut app = App::new().unwrap();
+        app.pending_agenda = Some(PendingAgendaState::Capture(PendingAgendaCapture {
+            description: "Task".into(),
+            due_date: None,
+            category: String::new(),
+            priority: crate::editor::AgendaPriority::Neutral,
+            link: None,
+        }));
+        app.focus = Focus::Minibuffer(MinibufferMode::AgendaCaptureCategory);
+        let expected = crate::app::agenda::agenda_categories()[1].to_string();
+        if choice == "typed" {
+            app.minibuffer.set_input(expected.to_lowercase());
+            app.refresh_candidates(MinibufferMode::AgendaCaptureCategory);
+        } else if choice == "tab" {
+            app.minibuffer.set_input(expected[..1].to_lowercase());
+            app.refresh_candidates(MinibufferMode::AgendaCaptureCategory);
+            app.minibuffer.selected = app.minibuffer.candidates.iter()
+                .position(|candidate| candidate.label == expected).unwrap();
+            app.handle_key(key(Key::Tab, KeyModifiers::NONE));
+        } else {
+            app.minibuffer.set_input(String::new());
+            app.refresh_candidates(MinibufferMode::AgendaCaptureCategory);
+            app.dispatch(FrontendCommand::SelectMinibufferCandidate(1));
+        }
+        app.handle_key(key(Key::Enter, KeyModifiers::NONE));
+        let Some(PendingAgendaState::Capture(capture)) = &app.pending_agenda else {
+            panic!("capture");
+        };
+        assert_eq!(capture.category, expected, "{choice}");
+        assert_eq!(
+            app.focus,
+            Focus::Minibuffer(MinibufferMode::AgendaCapturePriority)
+        );
+    }
 }
 
 #[test]

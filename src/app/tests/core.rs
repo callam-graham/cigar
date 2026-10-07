@@ -2375,6 +2375,47 @@ fn copy_to_system_clipboard_command_uses_selection() {
 }
 
 #[test]
+fn command_picker_copies_unicode_selection_without_changing_editor_state() {
+    let copied = Rc::new(RefCell::new(Vec::new()));
+    let mut app = App::new().unwrap();
+    app.system_clipboard = Box::new(StubSystemClipboard {
+        copied: copied.clone(), pasted: Rc::new(RefCell::new(Ok(String::new()))),
+    });
+    app.editor.current_mut().text = Rope::from_str("prefix é🙂\nselected\nsuffix");
+    app.editor.current_mut().set_primary_selection(7, 18);
+    let before = app.editor.current().text.clone();
+    let selections = app.editor.current().selection_ranges();
+    app.handle_key(key(Key::F(4), KeyModifiers::NONE));
+    for ch in "copy-to-system-clipboard".chars() {
+        app.handle_key(key(Key::Char(ch), KeyModifiers::NONE));
+    }
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
+    assert_eq!(copied.borrow().as_slice(), &["é🙂\nselected".to_string()]);
+    assert_eq!(app.focus, Focus::Editor);
+    assert!(app.status.starts_with("Copied 11 chars to system clipboard"));
+    assert_eq!(app.editor.current().text, before);
+    assert_eq!(app.editor.current().selection_ranges(), selections);
+}
+
+#[test]
+fn system_clipboard_command_reports_failures_and_preserves_internal_clipboard() {
+    struct Unavailable;
+    impl SystemClipboard for Unavailable {
+        fn write_text(&self, _: &str) -> io::Result<()> {
+            Err(io::Error::other("cannot connect to desktop clipboard"))
+        }
+        fn read_text(&self) -> io::Result<String> { unreachable!() }
+    }
+    let mut app = App::new().unwrap();
+    app.system_clipboard = Box::new(Unavailable);
+    app.editor.current_mut().text = Rope::from_str("new text");
+    app.clipboard.text.set_plain("previous clipboard".into());
+    app.run_command(CommandId::CopyToSystemClipboard);
+    assert_eq!(app.clipboard.text.text, "previous clipboard");
+    assert_eq!(app.status, "System clipboard copy failed: cannot connect to desktop clipboard");
+}
+
+#[test]
 fn paste_from_system_clipboard_command_inserts_text() {
     let copied = Rc::new(RefCell::new(Vec::new()));
     let pasted = Rc::new(RefCell::new(Ok(String::from("from-system"))));
@@ -4197,6 +4238,122 @@ fn leader_regex_multi_cursor_uses_active_selection() {
     assert_eq!(app.editor.current().cursor, 0);
     assert_eq!(app.editor.current().secondary_cursors(), &[8]);
     assert_eq!(app.status, "Added 2 cursors from regex");
+}
+
+#[test]
+fn regex_preview_tracks_input_without_changing_selection_and_clears_on_cancel() {
+    let mut app = App::new().unwrap();
+    app.editor.current_mut().text = Rope::from_str("éfoo\nfoo\nfoo outside");
+    app.editor.current_mut().set_primary_selection(0, 8);
+    app.viewport_rows = 1;
+    app.set_active_viewport_top(1);
+    let id = app.editor.current().id;
+    app.open_regex_multi_cursor_prompt();
+    for ch in "foo".chars() {
+        app.handle_key(key(Key::Char(ch), KeyModifiers::NONE));
+    }
+    assert_eq!(app.regex_preview_matches(id), &[(5, 8)]);
+    assert_eq!(app.editor.current().primary_selection_range(), Some((0, 8)));
+    assert!(app.editor.current().secondary_cursors().is_empty());
+    app.handle_key(key(Key::Char('['), KeyModifiers::NONE));
+    assert!(app.regex_preview_matches(id).is_empty());
+    assert_eq!(app.status, "Invalid regex");
+    app.handle_key(key(Key::Backspace, KeyModifiers::NONE));
+    assert_eq!(app.regex_preview_matches(id), &[(5, 8)]);
+    assert!(app.regex_preview_matches(id + 1).is_empty());
+    app.handle_key(key(Key::Esc, KeyModifiers::NONE));
+    assert!(app.regex_preview_matches(id).is_empty());
+    assert_eq!(app.editor.current().primary_selection_range(), Some((0, 8)));
+}
+
+#[test]
+fn regex_preview_multiline_matches_and_acceptance_use_unicode_positions() {
+    let mut app = App::new().unwrap();
+    app.editor.current_mut().text = Rope::from_str("éfoo\nbar éfoo\nbar");
+    let len = app.editor.current().len_chars();
+    app.editor.current_mut().set_primary_selection(0, len);
+    let id = app.editor.current().id;
+    app.viewport_rows = 10;
+    app.open_regex_multi_cursor_prompt();
+    for ch in "foo\\nbar".chars() {
+        app.handle_key(key(Key::Char(ch), KeyModifiers::NONE));
+    }
+    assert_eq!(app.regex_preview_matches(id), &[(1, 8), (10, 17)]);
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
+    assert_eq!(app.editor.current().cursor, 1);
+    assert_eq!(app.editor.current().secondary_cursors(), &[10]);
+    assert!(app.regex_preview_matches(id).is_empty());
+}
+
+#[test]
+fn expand_region_selects_each_cursor_then_replaces_as_one_undo_transaction() {
+    use crate::frontend::{FrontendCommand, FrontendController};
+    let mut app = App::new().unwrap();
+    app.editor.current_mut().text = Rope::from_str("alpha one\nbeta two\n");
+    app.editor.current_mut().set_cursors(1, vec![11]);
+    app.handle_key(key(
+        Key::Char('n'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ));
+    assert_eq!(
+        app.editor.current().selection_ranges(),
+        vec![(0, 5), (10, 14)]
+    );
+    assert_eq!(app.editor.current().secondary_cursors().len(), 1);
+    app.dispatch(FrontendCommand::InsertText("X".into()));
+    assert_eq!(app.editor.current().text.to_string(), "X one\nX two\n");
+    app.editor.current_mut().undo();
+    assert_eq!(
+        app.editor.current().text.to_string(),
+        "alpha one\nbeta two\n"
+    );
+}
+
+#[test]
+fn expand_region_repeatedly_grows_each_selection_and_merges_converging_cursors() {
+    let mut app = App::new().unwrap();
+    app.editor.current_mut().text = Rope::from_str("one two\n\nthree four\n");
+    app.editor.current_mut().set_cursors(1, vec![10]);
+    app.expand_region();
+    assert_eq!(
+        app.editor.current().selection_ranges(),
+        vec![(0, 3), (9, 14)]
+    );
+    app.expand_region();
+    assert_eq!(
+        app.editor.current().selection_ranges(),
+        vec![(0, 8), (9, 20)]
+    );
+    app.expand_region();
+    assert_eq!(app.editor.current().selection_ranges(), vec![(0, 20)]);
+    assert!(app.editor.current().secondary_cursors().is_empty());
+}
+
+#[test]
+fn semantic_expansion_keeps_cursors_without_matching_regions() {
+    let mut app = App::new().unwrap();
+    app.editor.current_mut().path = Some(PathBuf::from("regions.rs"));
+    app.editor.current_mut().text = Rope::from_str("// outside\nfn alpha() {}\nfn beta() {}\n");
+    app.editor.current_mut().set_cursors(14, vec![1, 28]);
+    app.expand_region_semantic(SemanticExpandTarget::Function);
+    assert_eq!(
+        app.editor.current().selection_ranges(),
+        vec![(11, 24), (25, 37)]
+    );
+    assert_eq!(app.editor.current().secondary_cursors().len(), 2);
+    assert!(app.editor.current().secondary_cursors().contains(&1));
+}
+
+#[test]
+fn expansion_preserves_a_cursor_with_no_larger_region() {
+    let mut app = App::new().unwrap();
+    app.editor.current_mut().text = Rope::from_str("alpha beta");
+    app.editor.current_mut().set_cursors(10, vec![1]);
+    app.editor.current_mut().apply_expanded_regions(&[Some((0, 10)), None]);
+    app.expand_region();
+    assert_eq!(app.editor.current().selection_ranges(), vec![(0, 5), (0, 10)]);
+    assert_eq!(app.editor.current().cursor, 10);
+    assert_eq!(app.editor.current().secondary_cursors(), &[5]);
 }
 
 #[test]

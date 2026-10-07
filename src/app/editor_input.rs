@@ -931,7 +931,11 @@ impl App {
             MinibufferAction::Cancel => self.cancel_minibuffer("Cancelled"),
             MinibufferAction::Accept => self.accept_minibuffer(mode),
             MinibufferAction::Backspace => {
+                self.minibuffer.candidate_chosen = false;
                 self.minibuffer.backspace();
+                if mode == MinibufferMode::RegexMultiCursor {
+                    self.service_regex_preview();
+                }
                 if matches!(mode, MinibufferMode::JumpCharHint) {
                     if let Some(state) = &mut self.jump {
                         state.input = self.minibuffer.input.clone();
@@ -949,12 +953,14 @@ impl App {
             MinibufferAction::MoveHome => self.minibuffer.cursor = 0,
             MinibufferAction::MoveEnd => self.minibuffer.set_cursor_to_end(),
             MinibufferAction::MoveUp => {
+                self.minibuffer.candidate_chosen = true;
                 self.minibuffer.selected = self.minibuffer.selected.saturating_sub(1);
                 if Self::mode_uses_preview(mode) {
                     self.apply_minibuffer_preview(mode);
                 }
             }
             MinibufferAction::MoveDown => {
+                self.minibuffer.candidate_chosen = true;
                 self.move_minibuffer_selection_down(mode);
                 if Self::mode_uses_preview(mode) {
                     self.apply_minibuffer_preview(mode);
@@ -1008,6 +1014,9 @@ impl App {
             return;
         }
         self.minibuffer.insert_char(ch);
+        if mode == MinibufferMode::RegexMultiCursor {
+            self.service_regex_preview();
+        }
         if matches!(mode, MinibufferMode::JumpCharHint) {
             if let Some(state) = &mut self.jump {
                 state.input = self.minibuffer.input.to_lowercase();

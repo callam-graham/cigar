@@ -1831,25 +1831,76 @@ impl Buffer {
     }
 
     pub fn expand_region_next(&self) -> Option<(usize, usize)> {
+        let chars: Vec<char> = self.text.chars().collect();
+        self.expand_region_at(self.cursor, self.selection_anchor, &chars)
+    }
+
+    /// Ordered cursor/anchor pairs, primary first; selection identity is preserved.
+    pub fn cursor_selections(&self) -> Vec<(usize, Option<usize>)> {
+        std::iter::once((self.cursor, self.selection_anchor))
+            .chain(
+                self.secondary_cursors
+                    .iter()
+                    .copied()
+                    .zip(self.secondary_selection_anchors.iter().copied()),
+            )
+            .collect()
+    }
+
+    /// Compute expansions against one immutable snapshot. Called on the app worker.
+    pub fn expanded_regions(&self) -> Vec<Option<(usize, usize)>> {
+        let chars: Vec<char> = self.text.chars().collect();
+        self.cursor_selections()
+            .into_iter()
+            .map(|(cursor, anchor)| self.expand_region_at(cursor, anchor, &chars))
+            .collect()
+    }
+
+    pub fn apply_expanded_regions(&mut self, regions: &[Option<(usize, usize)>]) -> usize {
+        let mut pairs = self.cursor_selections();
+        let mut count = 0;
+        for (pair, region) in pairs.iter_mut().zip(regions) {
+            if let Some((start, end)) = region {
+                *pair = (
+                    (*end).min(self.len_chars()),
+                    Some((*start).min(self.len_chars())),
+                );
+                count += 1;
+            }
+        }
+        self.cursor = pairs[0].0;
+        self.selection_anchor = pairs[0].1;
+        self.secondary_cursors = pairs.iter().skip(1).map(|pair| pair.0).collect();
+        self.secondary_selection_anchors = pairs.iter().skip(1).map(|pair| pair.1).collect();
+        self.normalize_secondary_pairs();
+        self.collapse_empty_selection();
+        count
+    }
+
+    fn expand_region_at(
+        &self,
+        cursor: usize,
+        anchor: Option<usize>,
+        chars: &[char],
+    ) -> Option<(usize, usize)> {
         let len = self.len_chars();
         if len == 0 {
             return None;
         }
-        let current = self
-            .primary_selection_range()
-            .unwrap_or((self.cursor.min(len), self.cursor.min(len)));
-        let text = self.text.to_string();
-        let chars: Vec<char> = text.chars().collect();
+        let cursor = cursor.min(len);
+        let current = anchor
+            .map(|anchor| (anchor.min(cursor), anchor.max(cursor)))
+            .unwrap_or((cursor, cursor));
         let mut candidates = Vec::new();
 
         let pivot = if current.0 < current.1 {
             current.0
         } else {
-            self.cursor.min(len.saturating_sub(1))
+            cursor.min(len.saturating_sub(1))
         };
 
         let mut has_word_candidate = false;
-        if let Some(word) = word_range_at(&chars, pivot)
+        if let Some(word) = word_range_at(chars, pivot)
             && range_contains(word, current)
         {
             has_word_candidate = true;
@@ -1857,13 +1908,13 @@ impl Buffer {
         }
         if current.0 == current.1
             && !has_word_candidate
-            && let Some(ch) = char_range_at(self.cursor.min(len), len)
+            && let Some(ch) = char_range_at(cursor, len)
         {
             candidates.push(ch);
         }
 
         for quote in ['"', '\'', '`'] {
-            if let Some((left, right)) = enclosing_quote_range(&chars, current.0, current.1, quote)
+            if let Some((left, right)) = enclosing_quote_range(chars, current.0, current.1, quote)
             {
                 if left + 1 <= right {
                     candidates.push((left + 1, right));
@@ -1874,7 +1925,7 @@ impl Buffer {
 
         for (open, close) in [('(', ')'), ('[', ']'), ('{', '}')] {
             if let Some((left, right)) =
-                enclosing_pair_range(&chars, current.0, current.1, open, close)
+                enclosing_pair_range(chars, current.0, current.1, open, close)
             {
                 if left + 1 <= right {
                     candidates.push((left + 1, right));
@@ -2397,31 +2448,19 @@ fn enclosing_pair_range(
     if chars.is_empty() {
         return None;
     }
-    let bounded_start = start.min(chars.len().saturating_sub(1));
     let bounded_end = end.min(chars.len());
     let mut best: Option<(usize, usize)> = None;
-
-    for left in (0..=bounded_start).rev() {
-        if chars[left] != open {
-            continue;
-        }
-        let mut depth = 0usize;
-        for (right, ch) in chars.iter().enumerate().skip(left) {
-            if *ch == open {
-                depth += 1;
-            } else if *ch == close {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    if left <= start && right + 1 >= bounded_end {
-                        let candidate = (left, right);
-                        if best
-                            .map(|old| (old.1 - old.0) > (candidate.1 - candidate.0))
-                            .unwrap_or(true)
-                        {
-                            best = Some(candidate);
-                        }
-                    }
-                    break;
+    let mut stack = Vec::new();
+    for (right, ch) in chars.iter().enumerate() {
+        if *ch == open {
+            stack.push(right);
+        } else if *ch == close
+            && let Some(left) = stack.pop()
+        {
+            if left <= start && right + 1 >= bounded_end {
+                let candidate = (left, right);
+                if best.map(|old| old.1 - old.0 > right - left).unwrap_or(true) {
+                    best = Some(candidate);
                 }
             }
         }

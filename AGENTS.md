@@ -62,8 +62,12 @@ an existing terminal frontend. The architecture is split into:
 - GUI clipboard integration opts into ordered neutral `ClipboardRequest` effects;
   Iced performs native reads/writes. `src/app/frontend_clipboard.rs` rejects stale
   asynchronous paste replies by request ID and origin editor state. New core
-  commands/keys cancel pending reads. The terminal frontend retains its process clipboard
-  backend, and internal clipboard/multi-cursor paste semantics remain shared.
+  commands/keys cancel pending reads. The terminal frontend uses a lazy retained
+  native desktop clipboard handle in `src/app/system_clipboard.rs`, with process
+  helpers as fallback. Helper IO uses anonymous files to avoid pipe/daemon hangs;
+  each helper has a two-second timeout, failed children are reaped, and errors keep
+  diagnostic details. The native handle is dropped during shared shutdown.
+  Internal clipboard/multi-cursor paste semantics remain shared.
 - Confirmed quit is finalized at the shared `App` boundary. The next service step
   clears pending frontend clipboard work, stops LSP and PTY children, joins LSP,
   PTY reader, syntax and consult-line worker threads, and returns `running = false`;
@@ -325,6 +329,10 @@ Syntax highlighting engine.
   - `App::service_step` calls `SyntaxEngine::poll_results()` each iteration to collect finished parses and trigger a redraw.
 - Highlight output is cached by `(buffer_id, text_revision, language_key, theme_name)`, most-recently-used first, holding several entries so a split showing two buffers does not re-highlight both every frame.
 - While a parse is in flight the window is rendered from the buffer's **current** text, reusing styled lines from the previous parse wherever a line is unchanged. Rendered text must always match the buffer; only styling is allowed to lag.
+- Edited visible lines retain provisional prefix/suffix styles using bounded
+  Unicode-aware reconciliation (8,192 characters); inserted text inherits the
+  neighboring style until the worker's authoritative parse arrives. Longer lines
+  use plain current text. GUI source-style queries still require an exact revision.
 - Buffers with no grammar (plain text) skip the worker entirely and render the window directly.
 - Converts highlight events into Ratatui `Text`/`Line`/`Span` for rendering.
 - Highlighted and fallback display lines use Rope's line-break semantics, including
@@ -346,6 +354,19 @@ Syntax highlighting engine.
 - Keybinding-manual tests: `src/app/tests/keybindings.rs`
 - Dired unit tests for row/goto helpers: `src/app/dired.rs` (`#[cfg(test)]` module).
 - Editing-semantics unit tests (including structural line editing): `src/editor.rs`.
+- Regex viewport previews use a lazy coalesced worker in `src/app/regex_preview.rs`.
+  Queries serialize/match the selected Rope snapshot off-thread and return only
+  visible character ranges; buffer/revision/selection/pane/query generations reject
+  stale results. Preview overlays never mutate cursors and disappear on accept/cancel.
+- Region discovery in `src/app/region.rs` runs off-thread against a shared Rope
+  snapshot and applies each cursor's expansion together through editor primitives.
+  Semantic expansions parse once per cursor batch. Input epochs, generations,
+  pane/buffer/revision and cursor/anchor origins reject late results; both workers
+  are joined during final teardown.
+- Agenda `a` / `agenda-capture` add standalone tasks as well as linked captures.
+  Explicit candidate navigation (including frontend pointer choice) wins on Enter
+  for category/priority prompts; blank unchosen categories stay unset, and blank
+  category edits clear the field.
 - Git gutter diff-mapping unit tests: `src/app/git_gutter.rs`.
 - Terminal screen/key-encoding unit tests: `src/app/terminal.rs`.
 - LSP worker/process tests: `src/lsp/client/tests.rs`, using a mock server subprocess for delayed/failed initialization, ordered synchronization, independent requests, restart cancellation, reaping and editor responsiveness. App tests use immediate domain-result hooks for deterministic stale-origin checks.

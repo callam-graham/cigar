@@ -52,6 +52,9 @@ mod lsp_requests;
 mod minibuffer;
 mod panes;
 mod previews;
+mod regex_preview;
+mod region;
+mod system_clipboard;
 mod terminal;
 
 use self::agenda::{
@@ -127,6 +130,8 @@ pub(crate) enum AppEvent {
     Resize(u16, u16),
     TerminalWake,
     LspWake,
+    RegexPreviewWake,
+    RegionExpanded(Box<region::Reply>),
     #[cfg_attr(test, allow(dead_code))]
     GitStatusReady {
         generation: u64,
@@ -553,6 +558,7 @@ pub struct MinibufferState {
     pub candidates: Vec<Candidate>,
     pub selected: usize,
     pub cursor: usize,
+    candidate_chosen: bool,
 }
 
 impl MinibufferState {
@@ -563,6 +569,7 @@ impl MinibufferState {
             candidates: Vec::new(),
             selected: 0,
             cursor: 0,
+            candidate_chosen: false,
         }
     }
 
@@ -579,6 +586,7 @@ impl MinibufferState {
     }
 
     pub(crate) fn set_input(&mut self, input: String) {
+        self.candidate_chosen = false;
         self.input = input;
         self.set_cursor_to_end();
     }
@@ -632,6 +640,7 @@ impl MinibufferState {
     }
 
     fn insert_char(&mut self, ch: char) {
+        self.candidate_chosen = false;
         self.clamp_cursor();
         let byte_idx = self.cursor_byte_index();
         self.input.insert(byte_idx, ch);
@@ -950,112 +959,7 @@ impl ExternalLauncher for ProcessExternalLauncher {
 trait SystemClipboard {
     fn write_text(&self, text: &str) -> io::Result<()>;
     fn read_text(&self) -> io::Result<String>;
-}
-
-#[derive(Default)]
-struct ProcessSystemClipboard;
-
-impl ProcessSystemClipboard {
-    #[cfg(target_os = "macos")]
-    fn write_candidates() -> &'static [(&'static str, &'static [&'static str])] {
-        &[("pbcopy", &[])]
-    }
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    fn write_candidates() -> &'static [(&'static str, &'static [&'static str])] {
-        &[
-            ("wl-copy", &[]),
-            ("xclip", &["-selection", "clipboard"]),
-            ("xsel", &["--clipboard", "--input"]),
-        ]
-    }
-
-    #[cfg(windows)]
-    fn write_candidates() -> &'static [(&'static str, &'static [&'static str])] {
-        &[("clip", &[])]
-    }
-
-    #[cfg(target_os = "macos")]
-    fn read_candidates() -> &'static [(&'static str, &'static [&'static str])] {
-        &[("pbpaste", &[])]
-    }
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    fn read_candidates() -> &'static [(&'static str, &'static [&'static str])] {
-        &[
-            ("wl-paste", &["--no-newline"]),
-            ("xclip", &["-selection", "clipboard", "-o"]),
-            ("xsel", &["--clipboard", "--output"]),
-        ]
-    }
-
-    #[cfg(windows)]
-    fn read_candidates() -> &'static [(&'static str, &'static [&'static str])] {
-        &[(
-            "powershell",
-            &["-NoProfile", "-Command", "Get-Clipboard -Raw"],
-        )]
-    }
-}
-
-impl SystemClipboard for ProcessSystemClipboard {
-    fn write_text(&self, text: &str) -> io::Result<()> {
-        let mut last_err = None;
-        for (program, args) in Self::write_candidates() {
-            let mut child = match ProcessCommand::new(program)
-                .args(*args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                Ok(child) => child,
-                Err(err) => {
-                    last_err = Some(err);
-                    continue;
-                }
-            };
-            if let Some(stdin) = child.stdin.as_mut() {
-                use std::io::Write as _;
-                if let Err(err) = stdin.write_all(text.as_bytes()) {
-                    last_err = Some(err);
-                    let _ = child.kill();
-                    continue;
-                }
-            }
-            match child.wait() {
-                Ok(status) if status.success() => return Ok(()),
-                Ok(status) => {
-                    last_err = Some(io::Error::other(format!(
-                        "{program} exited with status {status}"
-                    )))
-                }
-                Err(err) => last_err = Some(err),
-            }
-        }
-        Err(last_err
-            .unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "clipboard tool not found")))
-    }
-
-    fn read_text(&self) -> io::Result<String> {
-        let mut last_err = None;
-        for (program, args) in Self::read_candidates() {
-            match ProcessCommand::new(program).args(*args).output() {
-                Ok(output) if output.status.success() => {
-                    return Ok(String::from_utf8_lossy(&output.stdout).to_string());
-                }
-                Ok(output) => {
-                    last_err = Some(io::Error::other(format!(
-                        "{program} exited with status {}",
-                        output.status
-                    )));
-                }
-                Err(err) => last_err = Some(err),
-            }
-        }
-        Err(last_err
-            .unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "clipboard tool not found")))
-    }
+    fn shutdown(&self) {}
 }
 
 pub struct App {
@@ -1094,6 +998,8 @@ pub struct App {
     find_preview_buffer_id: Option<usize>,
     previews: previews::PreviewState,
     consult_line: consult_line::LineState,
+    regex_preview: regex_preview::PreviewState,
+    region: region::RegionState,
     pending_confirm: Option<PendingConfirm>,
     pending_dired: Option<PendingDiredAction>,
     pending_agenda: Option<PendingAgendaState>,
@@ -1237,6 +1143,8 @@ impl App {
             pending_agenda: None,
             pending_new_note: None,
             pending_query_replace: None,
+            regex_preview: regex_preview::PreviewState::default(),
+            region: region::RegionState::default(),
             pending_git_commit: None,
             pending_git_stash: None,
             pending_git_branch_create: None,
@@ -1301,7 +1209,7 @@ impl App {
             pending_resize: None,
             fs: Box::new(RealFileSystem),
             external_launcher: Box::new(ProcessExternalLauncher),
-            system_clipboard: Box::new(ProcessSystemClipboard),
+            system_clipboard: Box::new(system_clipboard::DesktopSystemClipboard::default()),
             frontend_clipboard: None,
             frontend_manages_file_previews: false,
         };
@@ -1398,6 +1306,7 @@ impl App {
         let terminal_changed = self.poll_terminal_sessions();
         let previews_changed = self.service_previews(Instant::now());
         let consult_line_changed = self.service_consult_line();
+        let regex_changed = self.service_regex_preview();
         self.flush_pending_lsp_changes(false);
         let lsp_changed = self.lsp.poll();
         if let Some(status) = self.lsp.take_status_update() {
@@ -1419,6 +1328,7 @@ impl App {
         needs_redraw |= terminal_changed
             || previews_changed
             || consult_line_changed
+            || regex_changed
             || lsp_changed
             || inline_changed
             || completion_changed
@@ -1440,8 +1350,11 @@ impl App {
         self.shutdown_complete = true;
         self.running = false;
         self.shutdown_frontend_clipboard();
+        self.system_clipboard.shutdown();
         self.cancel_preview_loads();
         self.consult_line.shutdown();
+        self.regex_preview.shutdown();
+        self.region.shutdown();
         self.pending_lsp_change = None;
         self.pending_completion = None;
         self.pending_lsp_navigation = None;
@@ -1632,7 +1545,8 @@ impl App {
                 repo_root,
                 marks,
             } => self.apply_git_gutter_result(generation, buffer_id, revision, repo_root, marks),
-            AppEvent::TerminalWake | AppEvent::LspWake => false,
+            AppEvent::TerminalWake | AppEvent::LspWake | AppEvent::RegexPreviewWake => false,
+            AppEvent::RegionExpanded(reply) => self.apply_region_expansion(*reply),
         }
     }
 
@@ -2331,10 +2245,15 @@ impl App {
     fn open_regex_multi_cursor_prompt(&mut self) {
         self.focus = Focus::Minibuffer(MinibufferMode::RegexMultiCursor);
         self.minibuffer.prompt = "multi-cursor-regex ".to_string();
-        self.minibuffer.input.clear();
+        self.minibuffer.set_input(String::new());
         self.minibuffer.candidates.clear();
         self.minibuffer.selected = 0;
-        self.status = "Type regex and press Enter".to_string();
+        self.status = if self.editor.current().primary_selection_range().is_some() {
+            "Type regex and press Enter".to_string()
+        } else {
+            "Select a region first".to_string()
+        };
+        self.service_regex_preview();
     }
 
     fn open_move_to_char_forward_prompt(&mut self) {
@@ -7142,51 +7061,11 @@ impl App {
     }
 
     fn expand_region(&mut self) {
-        let Some((start, end)) = self.editor.current().expand_region_next() else {
-            self.status = "No larger region".to_string();
-            return;
-        };
-        self.editor.current_mut().set_primary_selection(start, end);
-        self.ensure_cursor_visible();
-        self.status = format!("Expanded region to {} chars", end.saturating_sub(start));
+        self.request_region_expansion(None);
     }
 
     fn expand_region_semantic(&mut self, target: SemanticExpandTarget) {
-        let extension = self
-            .editor
-            .current()
-            .path
-            .as_ref()
-            .and_then(|path| path.extension())
-            .and_then(|ext| ext.to_str());
-        let cursor = self.editor.current().cursor;
-        let kind = match target {
-            SemanticExpandTarget::Function => crate::syntax::SemanticRegionKind::Function,
-            SemanticExpandTarget::Argument => crate::syntax::SemanticRegionKind::Argument,
-            SemanticExpandTarget::Class => crate::syntax::SemanticRegionKind::Class,
-        };
-        let Some((start, end)) =
-            self.syntax
-                .semantic_region(self.editor.current(), extension, cursor, kind)
-        else {
-            self.status = match target {
-                SemanticExpandTarget::Function => {
-                    "No treesitter function region at cursor".to_string()
-                }
-                SemanticExpandTarget::Argument => {
-                    "No treesitter argument region at cursor".to_string()
-                }
-                SemanticExpandTarget::Class => "No treesitter class region at cursor".to_string(),
-            };
-            return;
-        };
-        self.editor.current_mut().set_primary_selection(start, end);
-        self.ensure_cursor_visible();
-        self.status = match target {
-            SemanticExpandTarget::Function => "Expanded region to function".to_string(),
-            SemanticExpandTarget::Argument => "Expanded region to argument".to_string(),
-            SemanticExpandTarget::Class => "Expanded region to class".to_string(),
-        };
+        self.request_region_expansion(Some(target));
     }
 
     fn open_query_replace_search_prompt(&mut self) {

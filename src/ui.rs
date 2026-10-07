@@ -446,6 +446,15 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 text_area,
                 app.theme.ui.jump_hint_bg.into(),
             );
+            draw_ranges_overlay(
+                frame,
+                buffer,
+                app.regex_preview_matches(buffer.id),
+                viewport_top,
+                viewport_left,
+                text_area,
+                app.theme.ui.jump_hint_bg.into(),
+            );
             draw_secondary_cursors(
                 frame,
                 buffer,
@@ -2023,6 +2032,39 @@ mod tests {
         let mut buffer = Buffer::empty_for_path(1, PathBuf::from("wide.txt"));
         buffer.text = Rope::from_str("a😀b\n");
         assert_eq!(char_col_to_screen_col(&buffer, 0, 2), 3);
+    }
+
+    #[test]
+    fn regex_preview_is_painted_and_removed_on_escape() {
+        use crate::app::CommandId;
+        use crate::frontend::{FrontendCommand, FrontendController};
+        use crate::keys::{Key, KeyModifiers, KeyPress};
+        let mut app = App::new().unwrap();
+        app.editor.current_mut().text = Rope::from_str("foo bar foo");
+        app.editor.current_mut().set_primary_selection(0, 11);
+        app.dispatch(FrontendCommand::Execute(CommandId::MultiCursorRegex));
+        let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        for ch in "foo".chars() {
+            app.dispatch(FrontendCommand::Key(KeyPress::new(
+                Key::Char(ch),
+                KeyModifiers::NONE,
+            )));
+        }
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let highlight: Color = app.theme.ui.jump_hint_bg.into();
+        let cells = terminal.backend().buffer();
+        let x = super::EDITOR_HORIZONTAL_PADDING;
+        assert_eq!(cells[(x, 0)].bg, highlight);
+        assert_eq!(cells[(x + 2, 0)].bg, highlight);
+        assert_eq!(cells[(x + 8, 0)].bg, highlight);
+        assert_ne!(cells[(x + 4, 0)].bg, highlight);
+        app.dispatch(FrontendCommand::Key(KeyPress::new(
+            Key::Esc,
+            KeyModifiers::NONE,
+        )));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert_ne!(terminal.backend().buffer()[(x, 0)].bg, highlight);
     }
 
     #[test]

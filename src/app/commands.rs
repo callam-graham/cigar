@@ -34,7 +34,7 @@ pub(super) const COMMANDS: &[CommandEntry] = &[
         spec: CommandSpec {
             id: CommandId::AgendaCapture,
             name: "agenda-capture",
-            annotation: "Capture a task into ~/Notes/agenda.md",
+            annotation: "Add an agenda task; a source selection is optional",
         },
         handler: App::capture_agenda_command,
     },
@@ -554,7 +554,7 @@ pub(super) const COMMANDS: &[CommandEntry] = &[
         spec: CommandSpec {
             id: CommandId::CopyToSystemClipboard,
             name: "copy-to-system-clipboard",
-            annotation: "Copy selected text to the OS clipboard",
+            annotation: "Copy selection (or whole buffer) to the OS clipboard",
         },
         handler: copy_to_system_clipboard,
     },

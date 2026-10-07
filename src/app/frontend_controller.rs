@@ -181,6 +181,7 @@ impl FrontendController for App {
                 if let super::Focus::Minibuffer(mode) | super::Focus::Calendar(mode) = self.focus
                     && !self.minibuffer.candidates.is_empty()
                 {
+                    self.minibuffer.candidate_chosen = true;
                     self.minibuffer.selected =
                         target.min(self.minibuffer.candidates.len().saturating_sub(1));
                     self.apply_minibuffer_preview(mode);

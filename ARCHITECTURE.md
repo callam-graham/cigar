@@ -54,7 +54,9 @@ trigger recoloring. Stale document/language/theme styles are not applied.
 Native GUI clipboard effects are drained after command/service updates and run
 through Iced tasks. Asynchronous paste replies are guarded by request ID and
 origin buffer/revision/cursor/selection; later input cancels pending reads.
-The internal clipboard and terminal process backend remain in the core.
+The internal clipboard and terminal desktop backend remain in the core. The latter
+keeps a native clipboard handle alive for Linux selection ownership and falls back
+to helper processes with bounded waits and reported diagnostics.
 Confirmed quit is also owned by the shared `App` boundary. The service step
 performs idempotent teardown: pending frontend clipboard work is discarded, LSP
 is shut down, PTY children are reaped and reader threads joined, and the syntax
