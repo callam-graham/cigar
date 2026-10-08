@@ -12,6 +12,10 @@ pub(super) fn classify(key: KeyPress, viewport_rows: usize) -> Option<EditorActi
         (Key::Char('e'), KeyModifiers::NONE) => EditorAction::AgendaEditDescription,
         (Key::Char('l'), KeyModifiers::NONE) => EditorAction::AgendaFollowLink,
         (Key::Char('g'), KeyModifiers::NONE) => EditorAction::AgendaRefresh,
+        (Key::Char('v'), KeyModifiers::NONE) => EditorAction::AgendaToggleView,
+        (Key::Char('['), KeyModifiers::NONE) => EditorAction::AgendaMoveWeek(-1),
+        (Key::Char(']'), KeyModifiers::NONE) => EditorAction::AgendaMoveWeek(1),
+        (Key::Char('.'), KeyModifiers::NONE) => EditorAction::AgendaThisWeek,
         (Key::Char('a'), KeyModifiers::NONE) => EditorAction::AgendaCapture,
         (Key::Up, _) => EditorAction::MoveVertical {
             direction: -1,

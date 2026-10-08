@@ -6,7 +6,7 @@ use time::{Date, Duration, Month, OffsetDateTime};
 
 use super::*;
 use crate::editor::{
-    AgendaLink, AgendaPriority, AgendaRow, AgendaState, AgendaTask, Buffer, MajorMode,
+    AgendaLink, AgendaPriority, AgendaRow, AgendaState, AgendaTask, AgendaView, Buffer, MajorMode,
 };
 
 const AGENDA_FILE_NAME: &str = "agenda.md";
@@ -496,6 +496,47 @@ fn agenda_rows(tasks: Vec<AgendaTask>) -> Vec<AgendaRow> {
     rows
 }
 
+fn current_week_view() -> AgendaView {
+    let today = current_local_date();
+    AgendaView::Weekly {
+        week_start: today - Duration::days(i64::from(today.weekday().number_days_from_monday())),
+    }
+}
+
+fn agenda_view_rows(tasks: Vec<AgendaTask>, view: &AgendaView, today: Date) -> Vec<AgendaRow> {
+    let AgendaView::Weekly { week_start } = view else {
+        return agenda_rows(tasks);
+    };
+    let mut days: [Vec<AgendaTask>; 7] = Default::default();
+    for task in tasks {
+        let Some(due) = task.due_date.as_deref().and_then(parse_agenda_date) else {
+            continue;
+        };
+        let offset = (due - *week_start).whole_days();
+        if (0..7).contains(&offset) {
+            days[offset as usize].push(task);
+        }
+    }
+    let mut rows = Vec::new();
+    for (offset, mut tasks) in days.into_iter().enumerate() {
+        let date = *week_start + Duration::days(offset as i64);
+        let marker = if date == today { " (today)" } else { "" };
+        rows.push(AgendaRow::Header(format!(
+            "{} {}{marker}",
+            date.weekday(),
+            format_agenda_date(date),
+        )));
+        tasks.sort_by(|a, b| {
+            agenda_priority_sort_key(a.priority)
+                .cmp(&agenda_priority_sort_key(b.priority))
+                .then_with(|| a.category.cmp(&b.category))
+                .then_with(|| a.description.cmp(&b.description))
+        });
+        rows.extend(tasks.into_iter().map(AgendaRow::Task));
+    }
+    rows
+}
+
 fn agenda_summary_text(rows: &[AgendaRow]) -> String {
     if rows.is_empty() {
         "(no pending tasks)".to_string()
@@ -667,7 +708,18 @@ impl App {
     ) -> Result<()> {
         let path = agenda_file_path().ok_or_else(|| anyhow!("Home directory is not available"))?;
         let text = self.read_agenda_text(&path)?;
-        let rows = agenda_rows(filtered_agenda_tasks(parse_agenda_tasks(&text)));
+        let view = self
+            .find_agenda_buffer_index()
+            .and_then(|idx| match &self.editor.buffers[idx].major_mode {
+                MajorMode::Agenda(state) => Some(state.view.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(current_week_view);
+        let rows = agenda_view_rows(
+            filtered_agenda_tasks(parse_agenda_tasks(&text)),
+            &view,
+            current_local_date(),
+        );
         let display_text = agenda_summary_text(&rows);
         let idx = if let Some(existing) = self.find_agenda_buffer_index() {
             existing
@@ -693,11 +745,17 @@ impl App {
             })
             .unwrap_or(0);
         let buffer = &mut self.editor.buffers[idx];
-        buffer.name = "*agenda*".to_string();
+        buffer.name = match &view {
+            AgendaView::Weekly { week_start } => {
+                format!("*agenda: week of {}*", format_agenda_date(*week_start))
+            }
+            AgendaView::Global => "*agenda: global*".to_string(),
+        };
         buffer.path = None;
         buffer.major_mode = MajorMode::Agenda(AgendaState {
             agenda_path: path,
             rows,
+            view,
         });
         buffer.text = Rope::from_str(&display_text);
         let row = selected_row.min(buffer.text.len_lines().saturating_sub(1));
@@ -710,7 +768,9 @@ impl App {
         self.set_active_viewport_top(0);
         self.set_active_viewport_left(0);
         self.ensure_cursor_visible();
-        self.status = "Agenda refreshed".to_string();
+        self.status =
+            "Agenda refreshed | v weekly/global | [ previous week | ] next week | . this week"
+                .to_string();
         if focus_editor {
             self.focus = Focus::Editor;
         }
@@ -722,6 +782,52 @@ impl App {
         if let Err(err) = self.open_agenda_summary(selected, true) {
             self.status = format!("Failed to refresh agenda: {err}");
         }
+    }
+
+    fn set_agenda_view(&mut self, view: AgendaView) {
+        let selected = self.current_agenda_task().map(|task| task.source_line);
+        let Some(previous) = self.current_agenda_state().map(|state| state.view.clone()) else {
+            return;
+        };
+        if let MajorMode::Agenda(state) = &mut self.editor.current_mut().major_mode {
+            state.view = view;
+        }
+        if let Err(err) = self.open_agenda_summary(selected, true) {
+            if let MajorMode::Agenda(state) = &mut self.editor.current_mut().major_mode {
+                state.view = previous;
+            }
+            self.status = format!("Failed to refresh agenda: {err}");
+        }
+    }
+
+    pub(super) fn agenda_toggle_view(&mut self) {
+        let Some(state) = self.current_agenda_state() else {
+            return;
+        };
+        let view = match state.view {
+            AgendaView::Weekly { .. } => AgendaView::Global,
+            AgendaView::Global => current_week_view(),
+        };
+        self.set_agenda_view(view);
+    }
+
+    pub(super) fn agenda_move_week(&mut self, direction: i64) {
+        let Some(state) = self.current_agenda_state() else {
+            return;
+        };
+        let AgendaView::Weekly { week_start } = state.view else {
+            self.status = "Switch to weekly view with v to browse weeks".to_string();
+            return;
+        };
+        if let Some(week_start) = week_start.checked_add(Duration::weeks(direction)) {
+            if week_start.checked_add(Duration::days(6)).is_some() {
+                self.set_agenda_view(AgendaView::Weekly { week_start });
+            }
+        }
+    }
+
+    pub(super) fn agenda_this_week(&mut self) {
+        self.set_agenda_view(current_week_view());
     }
 
     pub(super) fn agenda_open_selected_source(&mut self) {
@@ -1288,6 +1394,73 @@ mod tests {
             link: None,
             done: false,
         }
+    }
+
+    #[test]
+    fn weekly_rows_group_dates_and_keep_empty_days_across_year_boundary() {
+        let monday = parse_agenda_date("2025-12-29").unwrap();
+        let today = parse_agenda_date("2026-01-01").unwrap();
+        let tasks = vec![
+            task("Sunday", Some("2026-01-04"), "Work", AgendaPriority::Low),
+            task("Today low", Some("2026-01-01"), "Home", AgendaPriority::Low),
+            task(
+                "Monday",
+                Some("2025-12-29"),
+                "Work",
+                AgendaPriority::Neutral,
+            ),
+            task(
+                "Today high",
+                Some("2026-01-01"),
+                "Work",
+                AgendaPriority::High,
+            ),
+            task("Overdue", Some("2025-12-28"), "Home", AgendaPriority::High),
+            task(
+                "Next week",
+                Some("2026-01-05"),
+                "Home",
+                AgendaPriority::Neutral,
+            ),
+            task("Undated", None, "Home", AgendaPriority::Neutral),
+            task("Invalid", Some("bad-date"), "Home", AgendaPriority::Neutral),
+        ];
+        let rows = agenda_view_rows(tasks, &AgendaView::Weekly { week_start: monday }, today);
+        let headings: Vec<_> = rows
+            .iter()
+            .filter_map(|row| match row {
+                AgendaRow::Header(heading) => Some(heading.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            headings,
+            vec![
+                "Monday 2025-12-29",
+                "Tuesday 2025-12-30",
+                "Wednesday 2025-12-31",
+                "Thursday 2026-01-01 (today)",
+                "Friday 2026-01-02",
+                "Saturday 2026-01-03",
+                "Sunday 2026-01-04",
+            ]
+        );
+        let descriptions: Vec<_> = rows
+            .iter()
+            .filter_map(|row| match row {
+                AgendaRow::Task(task) => Some(task.description.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            descriptions,
+            vec!["Monday", "Today high", "Today low", "Sunday"]
+        );
+        // Tuesday and Wednesday stay visible even without tasks.
+        assert!(matches!(
+            (&rows[2], &rows[3]),
+            (AgendaRow::Header(_), AgendaRow::Header(_))
+        ));
     }
 
     #[test]

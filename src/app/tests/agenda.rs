@@ -55,6 +55,25 @@ fn agenda_path_for(home: &Path) -> PathBuf {
     home.join("Notes").join("agenda.md")
 }
 
+// Existing task-action tests use the global view so fixed due dates remain visible.
+fn open_global_agenda(app: &mut App) {
+    app.open_agenda_command();
+    if matches!(
+        app.current_agenda_state().unwrap().view,
+        crate::editor::AgendaView::Weekly { .. }
+    ) {
+        app.handle_key(key(Key::Char('v'), KeyModifiers::NONE));
+    }
+}
+
+fn selected_agenda_task(app: &App) -> &crate::editor::AgendaTask {
+    let row = app.editor.current().line_col().0;
+    let crate::editor::AgendaRow::Task(task) = &app.current_agenda_state().unwrap().rows[row] else {
+        panic!("expected selected task");
+    };
+    task
+}
+
 #[test]
 fn leader_a_can_create_and_open_agenda_buffer() {
     let _lock = lock_agenda_env();
@@ -81,7 +100,7 @@ fn leader_a_can_create_and_open_agenda_buffer() {
         app.editor.current().major_mode,
         MajorMode::Agenda(_)
     ));
-    assert_eq!(app.editor.current().text.to_string(), "(no pending tasks)");
+    assert_eq!(app.current_agenda_state().unwrap().rows.len(), 7);
 
     let _ = fs::remove_dir_all(home);
 }
@@ -171,7 +190,7 @@ fn agenda_a_adds_standalone_task_and_saves_navigated_category_and_priority() {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, "").unwrap();
     let mut app = App::new().unwrap();
-    app.open_agenda_command();
+    open_global_agenda(&mut app);
     app.handle_key(key(Key::Char('a'), KeyModifiers::NONE));
     for ch in "Standalone task".chars() {
         app.handle_key(key(Key::Char(ch), KeyModifiers::NONE));
@@ -343,7 +362,7 @@ fn agenda_question_opens_mode_help_popup() {
     fs::write(&agenda_path, "- [ ] Review draft | category:Work\n").expect("write agenda");
 
     let mut app = App::new().expect("app");
-    app.open_agenda_command();
+    open_global_agenda(&mut app);
     app.handle_key(key(Key::Char('?'), KeyModifiers::NONE));
 
     assert!(app.is_leader_popup_visible());
@@ -398,7 +417,7 @@ fn agenda_mode_filters_done_tasks_and_toggle_hides_completed_item() {
     .expect("write agenda");
 
     let mut app = App::new().expect("app");
-    app.open_agenda_command();
+    open_global_agenda(&mut app);
 
     assert!(matches!(
         app.editor.current().major_mode,
@@ -446,7 +465,7 @@ fn agenda_enter_opens_source_line_and_l_follows_link() {
     .expect("write agenda");
 
     let mut app = App::new().expect("app");
-    app.open_agenda_command();
+    open_global_agenda(&mut app);
     app.handle_key(key(Key::Enter, KeyModifiers::NONE));
 
     assert_eq!(
@@ -455,7 +474,7 @@ fn agenda_enter_opens_source_line_and_l_follows_link() {
     );
     assert_eq!(app.editor.current().line_col().0, 0);
 
-    app.open_agenda_command();
+    open_global_agenda(&mut app);
     app.handle_key(key(Key::Char('l'), KeyModifiers::NONE));
 
     assert_eq!(app.editor.current().path.as_deref(), Some(linked.as_path()));
@@ -478,7 +497,7 @@ fn agenda_edit_prompts_update_underlying_markdown() {
     .expect("write agenda");
 
     let mut app = App::new().expect("app");
-    app.open_agenda_command();
+    open_global_agenda(&mut app);
 
     app.handle_key(key(Key::Char('e'), KeyModifiers::NONE));
     app.minibuffer.input = "Review final draft".to_string();
@@ -526,7 +545,7 @@ fn agenda_mutations_preserve_open_dirty_agenda_buffer() {
     );
     assert!(app.editor.current().dirty);
 
-    app.open_agenda_command();
+    open_global_agenda(&mut app);
     app.handle_key(key(Key::Char('t'), KeyModifiers::NONE));
 
     let agenda = fs::read_to_string(&agenda_path).expect("read agenda");
@@ -580,7 +599,7 @@ fn agenda_summary_keeps_each_category_in_one_section() {
     .expect("write agenda");
 
     let mut app = App::new().expect("app");
-    app.open_agenda_command();
+    open_global_agenda(&mut app);
 
     let text = app.editor.current().text.to_string();
     assert_eq!(text.matches("Home:").count(), 1);
@@ -638,7 +657,7 @@ fn cancelling_agenda_edit_calendar_clears_pending_state() {
     .expect("write agenda");
 
     let mut app = App::new().expect("app");
-    app.open_agenda_command();
+    open_global_agenda(&mut app);
     app.handle_key(key(Key::Char('d'), KeyModifiers::NONE));
 
     assert_eq!(
@@ -682,7 +701,7 @@ fn agenda_summary_reads_from_open_clean_text_buffer() {
         false,
     );
 
-    app.open_agenda_command();
+    open_global_agenda(&mut app);
 
     let text = app.editor.current().text.to_string();
     assert!(matches!(
@@ -713,7 +732,7 @@ fn agenda_following_broken_link_keeps_current_buffer() {
     .expect("write agenda");
 
     let mut app = App::new().expect("app");
-    app.open_agenda_command();
+    open_global_agenda(&mut app);
     let current_id = app.editor.current().id;
     app.handle_key(key(Key::Char('l'), KeyModifiers::NONE));
 
@@ -741,7 +760,7 @@ fn agenda_header_row_rejects_edit_actions() {
     .expect("write agenda");
 
     let mut app = App::new().expect("app");
-    app.open_agenda_command();
+    open_global_agenda(&mut app);
     app.editor.current_mut().set_cursor_line_col(0, 0);
 
     app.handle_key(key(Key::Char('d'), KeyModifiers::NONE));
@@ -752,5 +771,119 @@ fn agenda_header_row_rejects_edit_actions() {
     assert_eq!(app.status, "No agenda task selected");
     assert_eq!(app.focus, Focus::Editor);
 
+    let _ = fs::remove_dir_all(home);
+}
+
+#[test]
+fn agenda_weekly_toggle_navigation_and_edits_preserve_task_origins() {
+    use crate::app::agenda::{current_local_date, format_agenda_date};
+    use crate::editor::{AgendaRow, AgendaView};
+    use time::Duration;
+
+    let _lock = lock_agenda_env();
+    let home = unique_tmp_dir();
+    let path = agenda_path_for(&home);
+    let _guard = set_agenda_path(&path);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let today = current_local_date();
+    let monday = today - Duration::days(i64::from(today.weekday().number_days_from_monday()));
+    let next_week = monday + Duration::weeks(1);
+    fs::write(&path, format!(
+        "- [ ] This week | due:{} | category:Work\n- [ ] Undated | due:- | category:Home\n- [ ] Next week | due:{} | category:Work\n- [ ] Overdue | due:{} | category:Home\n- [x] Completed | due:{} | category:Work\n",
+        format_agenda_date(today), format_agenda_date(next_week),
+        format_agenda_date(monday - Duration::days(1)), format_agenda_date(today),
+    )).unwrap();
+    let mut app = App::new().unwrap();
+    app.open_agenda_command();
+    let id = app.editor.current().id;
+    assert_eq!(
+        app.current_agenda_state().unwrap().view,
+        AgendaView::Weekly { week_start: monday }
+    );
+    let text = app.editor.current().text.to_string();
+    assert!(text.contains("This week"));
+    assert!(text.contains("(today)"));
+    for hidden in ["Undated", "Next week", "Overdue", "Completed"] {
+        assert!(!text.contains(hidden));
+    }
+
+    app.handle_key(key(Key::Char('v'), KeyModifiers::NONE));
+    assert_eq!(app.editor.current().id, id);
+    assert_eq!(app.current_agenda_state().unwrap().view, AgendaView::Global);
+    assert_eq!(selected_agenda_task(&app).source_line, 0);
+    let text = app.editor.current().text.to_string();
+    for visible in ["This week", "Undated", "Next week", "Overdue"] {
+        assert!(text.contains(visible));
+    }
+    assert!(!text.contains("Completed"));
+    app.handle_key(key(Key::Char('g'), KeyModifiers::NONE));
+    app.open_agenda_command();
+    assert_eq!(app.current_agenda_state().unwrap().view, AgendaView::Global);
+
+    app.handle_key(key(Key::Char('v'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char(']'), KeyModifiers::NONE));
+    assert_eq!(
+        app.current_agenda_state().unwrap().view,
+        AgendaView::Weekly {
+            week_start: next_week
+        }
+    );
+    assert_eq!(selected_agenda_task(&app).source_line, 2);
+    assert!(app.editor.current().text.to_string().contains("Next week"));
+    assert!(!app.editor.current().text.to_string().contains("This week"));
+
+    // Edit the selected task after headings have changed its displayed row.
+    app.handle_key(key(Key::Char('e'), KeyModifiers::NONE));
+    app.minibuffer.input = "Edited next week".into();
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        app.current_agenda_state().unwrap().view,
+        AgendaView::Weekly {
+            week_start: next_week
+        }
+    );
+    assert_eq!(selected_agenda_task(&app).source_line, 2);
+    app.handle_key(key(Key::Char('g'), KeyModifiers::NONE));
+    app.open_agenda_command();
+    assert_eq!(
+        app.current_agenda_state().unwrap().view,
+        AgendaView::Weekly {
+            week_start: next_week
+        }
+    );
+    assert!(
+        fs::read_to_string(&path)
+            .unwrap()
+            .contains("- [ ] Edited next week")
+    );
+
+    app.handle_key(key(Key::Char('t'), KeyModifiers::NONE));
+    assert!(selected_agenda_task(&app).done);
+    app.handle_key(key(Key::Char('g'), KeyModifiers::NONE));
+    assert_eq!(app.current_agenda_state().unwrap().rows.len(), 7);
+    assert!(
+        app.current_agenda_state()
+            .unwrap()
+            .rows
+            .iter()
+            .all(|row| matches!(row, AgendaRow::Header(_)))
+    );
+    // Empty-day headings cannot trigger task edits.
+    app.handle_key(key(Key::Char('e'), KeyModifiers::NONE));
+    assert_eq!(app.status, "No agenda task selected");
+    app.handle_key(key(Key::Char('['), KeyModifiers::NONE));
+    assert_eq!(
+        app.current_agenda_state().unwrap().view,
+        AgendaView::Weekly { week_start: monday }
+    );
+    app.handle_key(key(Key::Char(']'), KeyModifiers::NONE));
+    app.handle_key(key(Key::Char('.'), KeyModifiers::NONE));
+    assert_eq!(
+        app.current_agenda_state().unwrap().view,
+        AgendaView::Weekly { week_start: monday }
+    );
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
+    assert_eq!(app.editor.current().path.as_deref(), Some(path.as_path()));
+    assert_eq!(app.editor.current().line_col().0, 0);
     let _ = fs::remove_dir_all(home);
 }

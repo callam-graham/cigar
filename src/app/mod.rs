@@ -1820,6 +1820,8 @@ impl App {
                 "d/c/e/l      due/category/edit/link",
                 "a            capture task",
                 "g            refresh agenda",
+                "v            weekly / global view",
+                "[ / ] / .    previous / next / this week",
             ]);
         } else if self.editor.current().is_git_status_mode() {
             entries.extend([

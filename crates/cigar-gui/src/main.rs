@@ -789,6 +789,10 @@ fn mode_actions(
             ("Back", Key::Char('q'), M::NONE),
         ],
         MajorMode::Agenda(_) => vec![
+            ("Weekly / global", Key::Char('v'), M::NONE),
+            ("Prev week", Key::Char('['), M::NONE),
+            ("Next week", Key::Char(']'), M::NONE),
+            ("This week", Key::Char('.'), M::NONE),
             ("Open source", Key::Enter, M::NONE),
             ("Done", Key::Char('t'), M::NONE),
             ("Capture", Key::Char('a'), M::NONE),
@@ -954,7 +958,7 @@ fn mode_context(
         }
         MajorMode::Agenda(state) => {
             let details = match state.rows.get(line) {
-                Some(AgendaRow::Header(category)) => format!("Category: {category}"),
+                Some(AgendaRow::Header(heading)) => format!("Section: {heading}"),
                 Some(AgendaRow::Task(task)) => {
                     let details = format!(
                         "{}  ·  {}  ·  {}{}",

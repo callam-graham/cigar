@@ -91,9 +91,16 @@ pub enum AgendaRow {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgendaView {
+    Weekly { week_start: time::Date },
+    Global,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgendaState {
     pub agenda_path: PathBuf,
     pub rows: Vec<AgendaRow>,
+    pub view: AgendaView,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -446,7 +453,11 @@ impl Buffer {
             id,
             name: "*agenda*".to_string(),
             path: None,
-            major_mode: MajorMode::Agenda(AgendaState { agenda_path, rows }),
+            major_mode: MajorMode::Agenda(AgendaState {
+                agenda_path,
+                rows,
+                view: AgendaView::Global,
+            }),
             text: rope,
             cursor: 0,
             secondary_cursors: Vec::new(),

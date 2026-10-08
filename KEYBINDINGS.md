@@ -126,9 +126,11 @@ Page movement also centers the cursor in dired, agenda, git status/diff/blame, a
 ## Agenda Mode
 - Tasks are read from `~/Documents/agenda.md` on Linux and `~/Notes/agenda.md` on Windows
 - If the agenda file does not exist, opening/capturing prompts to create it
-- The agenda summary is grouped by category with a header for each category
+- The agenda opens in weekly view: Monday–Sunday sections show tasks due on each date, including empty days; today is marked
+- Global view lists all pending tasks grouped by category, including undated tasks and tasks due outside the displayed week
+- The chosen view and displayed week survive refreshes, task edits and reopening the agenda buffer
 - Refreshing agenda (`g`) rebuilds the summary from pending tasks in `agenda.md`
-- Toggling a task done keeps it visible in the current summary until refresh/reopen
+- Toggling a task done keeps it visible in the current summary until refresh/reopen or a view change
 - `Up` / `Down` / `PageUp` / `PageDown`: Move between agenda rows
 - `Enter`: Open `agenda.md` at the selected task
 - `t`: Toggle selected task between done and pending
@@ -137,6 +139,9 @@ Page movement also centers the cursor in dired, agenda, git status/diff/blame, a
 - `e`: Edit description
 - `l`: Follow the task link, if present
 - `g`: Refresh the agenda summary
+- `v`: Toggle weekly / global view (switching back to weekly shows the current week)
+- `[` / `]`: Previous / next week in weekly view
+- `.`: Show the current week
 - `a`: Add a new task directly from agenda mode; no source buffer or selection is required
 - New tasks prompt for description, due date (`Backspace` clears), category and priority. Choose a category with arrows and `Enter`, type its name, or use `Tab` completion. Blank input without an explicit choice leaves the category unset; editing a category to blank clears it.
 - `?`: Open the agenda mode help popup

@@ -364,6 +364,11 @@ Syntax highlighting engine.
   pane/buffer/revision and cursor/anchor origins reject late results; both workers
   are joined during final teardown.
 - Agenda `a` / `agenda-capture` add standalone tasks as well as linked captures.
+  Agenda defaults to a Monday–Sunday weekly view with dated headings and a today
+  marker. `v` toggles a global category-grouped list of all pending tasks, including
+  undated tasks; returning to weekly shows the current week. `[` / `]` browse
+  weeks and `.` returns to this week. View/week state survives refreshes, edits and
+  reopening; selected tasks are preserved across rebuilds when still visible.
   Explicit candidate navigation (including frontend pointer choice) wins on Enter
   for category/priority prompts; blank unchosen categories stay unset, and blank
   category edits clear the field.
