@@ -61,6 +61,7 @@ span (or the cursor line when there is no selection), and are a single undo step
 ## Major Modes
 - `Text` mode: Existing editing keybindings and text operations
 - Markdown files do not auto-pair single quotes
+- Terminal paste (bracketed paste) inserts text verbatim: typed `(`/`[` still auto-pair, but pasted text never triggers pairing
 - In markdown files, pressing `Enter` on a `-` list item continues the list; `- [ ]` and `- [x]` continue as a new `- [ ]` todo item; pressing `Enter` on an empty `-` item exits the list
 - `Dired` mode: Directory browser as a normal text buffer
 - `Agenda` mode: Markdown-backed task summary sourced from `~/Documents/agenda.md` on Linux and `~/Notes/agenda.md` on Windows
@@ -78,6 +79,7 @@ span (or the cursor line when there is no selection), and are a single undo step
 - `Home` / `End`: Move to line start/end
 - `PageUp` / `PageDown`: Move by half page and center the screen on the cursor (clamped at file boundaries)
 - `F3`: Center screen on current cursor line
+- `Esc`: Clear the active selection (after closing hover/diagnostics popups and secondary cursors)
 
 Page movement also centers the cursor in dired, agenda, git status/diff/blame, and the keybinding manual. Terminal scrollback and calendar page keys retain their mode-specific behavior.
 
@@ -87,7 +89,7 @@ Page movement also centers the cursor in dired, agenda, git status/diff/blame, a
 - `Right` or `Enter`: Open selected file, or enter selected directory
 - `Up` / `Down` / `PageUp` / `PageDown`: Move between dired rows
 - `?`: Open the dired mode help popup
-- `Space`: Toggle mark on selected entry
+- `Space`: Toggle mark on selected entry and advance to the next entry (stays on the last row when already there)
 - `c`: Copy selected filename(s) to clipboard text
 - `Shift+C`: Copy selected full path(s) to clipboard text
 - `.`: Toggle hidden dotfiles visibility
@@ -331,7 +333,8 @@ Press `Ctrl+Alt+C`, then one of:
 - `Esc`: Cancel minibuffer (or cancel confirmation)
 - `Backspace`: Delete one input character
 - `Left` / `Right`: Move the minibuffer cursor within editable input prompts
-- `Up` / `Down`: Navigate candidates
+- `Up` / `Down`: Navigate candidates, wrapping around at the top and bottom of the list
+- Typing re-ranks the candidate list and returns the selection to the first entry
 - `Tab`: Complete with selected candidate
 - Buffer-close picker: `Space` toggles close-tag, `Enter` closes tagged buffers, `!` starts force-close flow
 - Buffer-close save prompt: `y` save+close, `n` close without saving, `c` cancel remaining closes

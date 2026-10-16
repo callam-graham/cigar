@@ -89,11 +89,13 @@ fn terminal_cleanup_tracks_partial_setup_and_restores_in_reverse_order() {
         alternate_screen_entered: true,
         line_wrap_disabled: true,
         keyboard_enhancement_pushed: true,
+        bracketed_paste_enabled: true,
     };
     assert_eq!(
         terminal_cleanup_actions(&fully_configured),
         vec![
             TerminalCleanupAction::PopKeyboardEnhancement,
+            TerminalCleanupAction::DisableBracketedPaste,
             TerminalCleanupAction::EnableLineWrap,
             TerminalCleanupAction::LeaveAlternateScreen,
             TerminalCleanupAction::DisableRawMode,

@@ -15,8 +15,8 @@ use crate::theme::{THEMES, Theme, default_theme, find_theme};
 use anyhow::Result;
 #[cfg(feature = "terminal-frontend")]
 use crossterm::event::{
-    self, Event, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEvent, KeyEventKind, KeyModifiers,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 #[cfg(feature = "terminal-frontend")]
 use crossterm::execute;
@@ -127,6 +127,9 @@ fn fair_terminal_allowances(pending: &[usize], total: usize, quantum: usize) -> 
 #[derive(Debug)]
 pub(crate) enum AppEvent {
     Input(crate::keys::KeyPress),
+    /// Verbatim terminal bracketed-paste text. Paste must bypass key dispatch:
+    /// typed `(` auto-pairs its closer, but pasted text is inserted as-is.
+    PasteText(String),
     Resize(u16, u16),
     TerminalWake,
     LspWake,
@@ -645,6 +648,18 @@ impl MinibufferState {
         let byte_idx = self.cursor_byte_index();
         self.input.insert(byte_idx, ch);
         self.cursor += 1;
+    }
+
+    /// Inserts pasted text at the cursor as one verbatim block.
+    fn insert_str_at_cursor(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.candidate_chosen = false;
+        self.clamp_cursor();
+        let byte_idx = self.cursor_byte_index();
+        self.input.insert_str(byte_idx, text);
+        self.cursor += text.chars().count();
     }
 
     fn backspace(&mut self) {
@@ -1382,6 +1397,10 @@ impl App {
                 self.handle_key(key);
                 true
             }
+            AppEvent::PasteText(text) => {
+                self.insert_pasted_text(text);
+                true
+            }
             AppEvent::Resize(width, height) => {
                 if width == 0 || height == 0 {
                     return false;
@@ -1522,22 +1541,17 @@ impl App {
             AppEvent::FindPreviewReady { request, result } => {
                 self.apply_find_preview_result(request, result)
             }
-            AppEvent::ConsultLineReady { request, candidates } => {
-                self.apply_consult_line_result(request, candidates)
-            }
+            AppEvent::ConsultLineReady {
+                request,
+                candidates,
+            } => self.apply_consult_line_result(request, candidates),
             AppEvent::FileOpenReady {
                 generation,
                 buffer_id,
                 origin_buffer_id,
                 path,
                 result,
-            } => self.apply_file_open_result(
-                generation,
-                buffer_id,
-                origin_buffer_id,
-                path,
-                result,
-            ),
+            } => self.apply_file_open_result(generation, buffer_id, origin_buffer_id, path, result),
             AppEvent::GitGutterReady {
                 generation,
                 buffer_id,
@@ -2003,8 +2017,51 @@ impl App {
         } else {
             self.minibuffer.candidates.len()
         };
-        if self.minibuffer.selected + 1 < upper_bound {
-            self.minibuffer.selected += 1;
+        if upper_bound == 0 {
+            return;
+        }
+        self.minibuffer.selected = if self.minibuffer.selected + 1 < upper_bound {
+            self.minibuffer.selected + 1
+        } else {
+            // Wrap past the last entry back to the top of the list.
+            0
+        };
+    }
+
+    fn move_minibuffer_selection_up(&mut self, mode: MinibufferMode) {
+        let upper_bound = if Self::mode_uses_virtual_selection(mode) {
+            self.find_file_virtual_count()
+        } else {
+            self.minibuffer.candidates.len()
+        };
+        if upper_bound == 0 {
+            return;
+        }
+        self.minibuffer.selected = if self.minibuffer.selected == 0 {
+            // Wrap above the first entry back to the bottom of the list.
+            upper_bound - 1
+        } else {
+            self.minibuffer.selected - 1
+        };
+    }
+
+    /// Typing re-ranks the candidate list, so the selection returns to the
+    /// first entry. Virtual-selection modes reserve index 0 for the typed
+    /// input line, so the first candidate lives at index 1.
+    fn reset_minibuffer_selection_to_top(&mut self, mode: MinibufferMode) {
+        self.minibuffer.selected =
+            if Self::mode_uses_virtual_selection(mode) && !self.minibuffer.candidates.is_empty() {
+                1
+            } else {
+                0
+            };
+    }
+
+    fn refresh_minibuffer_state_after_input(&mut self, mode: MinibufferMode) {
+        self.refresh_candidates(mode);
+        self.reset_minibuffer_selection_to_top(mode);
+        if Self::mode_uses_preview(mode) {
+            self.apply_minibuffer_preview(mode);
         }
     }
 
@@ -5657,11 +5714,13 @@ impl App {
         let query = self.minibuffer.input.to_lowercase();
         paths
             .iter()
-            .take(MAX_CANDIDATES)
             .filter(|path| {
                 let relative = path.strip_prefix(&search_root).unwrap_or(path);
                 query.is_empty() || relative.to_string_lossy().to_lowercase().contains(&query)
             })
+            // Cap the display *after* filtering, so files later in the walk
+            // order stay reachable in repositories larger than the cap.
+            .take(MAX_CANDIDATES)
             .map(|path| {
                 let rel = path.strip_prefix(&search_root).unwrap_or(path);
                 Candidate {
@@ -5698,21 +5757,19 @@ impl App {
 
         #[cfg(test)]
         {
-            let project_root = git_repository_root(&requested_root).unwrap_or(requested_root.clone());
+            let project_root =
+                git_repository_root(&requested_root).unwrap_or(requested_root.clone());
             let files = walk_project_files(&project_root);
-            let _ = self.apply_project_files_result(
-                generation,
-                requested_root,
-                project_root,
-                files,
-            );
+            let _ =
+                self.apply_project_files_result(generation, requested_root, project_root, files);
         }
 
         #[cfg(not(test))]
         {
             let tx = self.app_event_tx.clone();
             std::thread::spawn(move || {
-                let root = git_repository_root(&requested_root).unwrap_or_else(|| requested_root.clone());
+                let root =
+                    git_repository_root(&requested_root).unwrap_or_else(|| requested_root.clone());
                 let files = walk_project_files(&root);
                 let _ = tx.send(AppEvent::ProjectFilesReady {
                     generation,
@@ -6059,8 +6116,8 @@ impl App {
             && let Some(directory) = path.parent()
         {
             #[cfg(test)]
-            let search_root = git_repository_root(directory)
-                .unwrap_or_else(|| directory.to_path_buf());
+            let search_root =
+                git_repository_root(directory).unwrap_or_else(|| directory.to_path_buf());
             #[cfg(not(test))]
             let search_root = self
                 .repository_root_cache
@@ -6068,9 +6125,7 @@ impl App {
                 .cloned()
                 .flatten()
                 .unwrap_or_else(|| directory.to_path_buf());
-            return WorkingContext {
-                search_root,
-            };
+            return WorkingContext { search_root };
         }
         WorkingContext {
             search_root: self.root_dir.clone(),
@@ -6612,9 +6667,8 @@ impl App {
         let utf16_col = char_col_to_utf16_col(&self.editor.current().text, line, col);
         match self.lsp.request_definition(&path, line, utf16_col) {
             Ok(request_id) => {
-                self.pending_lsp_navigation = Some(lsp_requests::PendingNavigation::new(
-                    self, request_id, true,
-                ));
+                self.pending_lsp_navigation =
+                    Some(lsp_requests::PendingNavigation::new(self, request_id, true));
                 self.status = "Requesting definition…".into();
             }
             Err(error) => self.status = error,
@@ -7345,6 +7399,47 @@ impl App {
         self.status = format!("Pasted {} chars", clip.chars().count());
     }
 
+    /// Inserts terminal bracketed-paste text verbatim, never reinterpreted as
+    /// keystrokes: no auto-paired delimiters, no completion triggers. Routing
+    /// follows focus — text buffers get the text, live terminal buffers get it
+    /// forwarded to the PTY, and the minibuffer treats it as prompt input.
+    fn insert_pasted_text(&mut self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        match self.focus {
+            Focus::Minibuffer(mode) => {
+                self.minibuffer.insert_str_at_cursor(&text);
+                if mode == MinibufferMode::RegexMultiCursor {
+                    self.service_regex_preview();
+                }
+                if Self::mode_has_completions(mode) {
+                    self.refresh_minibuffer_state_after_input(mode);
+                }
+            }
+            Focus::Editor => {
+                if self.editor.current().is_terminal_mode() {
+                    if !self.terminal_scrollback_is_active()
+                        && let Some(session) = self.terminal_session_for_current_buffer()
+                    {
+                        let _ = session.send_paste(&text);
+                        self.status =
+                            format!("Pasted {} chars into terminal", text.chars().count());
+                    }
+                    return;
+                }
+                if !self.editor.current().is_text_mode() {
+                    return;
+                }
+                self.delete_selection_if_any();
+                self.editor.current_mut().insert_str(&text);
+                self.on_current_buffer_changed();
+                self.ensure_cursor_visible();
+            }
+            Focus::Calendar(_) => {}
+        }
+    }
+
     fn copy_to_system_clipboard(&mut self) {
         let ranges = self.selection_ranges();
         let text = if ranges.is_empty() {
@@ -7656,6 +7751,7 @@ struct TerminalSetupState {
     alternate_screen_entered: bool,
     line_wrap_disabled: bool,
     keyboard_enhancement_pushed: bool,
+    bracketed_paste_enabled: bool,
 }
 
 #[cfg(feature = "terminal-frontend")]
@@ -7667,6 +7763,7 @@ struct UiTerminalSession {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TerminalCleanupAction {
     PopKeyboardEnhancement,
+    DisableBracketedPaste,
     EnableLineWrap,
     LeaveAlternateScreen,
     DisableRawMode,
@@ -7676,6 +7773,9 @@ fn terminal_cleanup_actions(state: &TerminalSetupState) -> Vec<TerminalCleanupAc
     let mut actions = Vec::new();
     if state.keyboard_enhancement_pushed {
         actions.push(TerminalCleanupAction::PopKeyboardEnhancement);
+    }
+    if state.bracketed_paste_enabled {
+        actions.push(TerminalCleanupAction::DisableBracketedPaste);
     }
     if state.line_wrap_disabled {
         actions.push(TerminalCleanupAction::EnableLineWrap);
@@ -7699,6 +7799,9 @@ fn unwind_terminal_setup(stdout: &mut Stdout, state: &TerminalSetupState) {
         match action {
             TerminalCleanupAction::PopKeyboardEnhancement => {
                 let _ = execute!(stdout, PopKeyboardEnhancementFlags);
+            }
+            TerminalCleanupAction::DisableBracketedPaste => {
+                let _ = execute!(stdout, DisableBracketedPaste);
             }
             TerminalCleanupAction::EnableLineWrap => {
                 let _ = execute!(stdout, EnableLineWrap);
@@ -7753,6 +7856,12 @@ fn setup_terminal() -> Result<UiTerminalSession> {
             unwind_terminal_setup(&mut stdout, &state);
             return Err(error.into());
         }
+    }
+
+    state.bracketed_paste_enabled = true;
+    if let Err(error) = execute!(stdout, EnableBracketedPaste) {
+        unwind_terminal_setup(&mut stdout, &state);
+        return Err(error.into());
     }
 
     let backend = CrosstermBackend::new(stdout);
@@ -7819,6 +7928,7 @@ fn map_terminal_event(event: Event) -> Option<AppEvent> {
         Event::Resize(width, height) if width > 0 && height > 0 => {
             Some(AppEvent::Resize(width, height))
         }
+        Event::Paste(text) if !text.is_empty() => Some(AppEvent::PasteText(text)),
         Event::Key(_)
         | Event::Resize(_, _)
         | Event::Mouse(_)

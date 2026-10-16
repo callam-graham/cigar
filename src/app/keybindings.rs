@@ -67,7 +67,10 @@ pub(super) const SECTIONS: &[KeybindingSection] = &[
             ("Ctrl+Alt+V", "Toggle macro recording"),
             ("Ctrl+Alt+G", "Replay the recorded macro"),
             ("?", "Mode help popup (non-text major modes)"),
-            ("Esc", "Close hover / diagnostics panel / secondary cursors"),
+            (
+                "Esc",
+                "Close hover / diagnostics panel / secondary cursors / selection",
+            ),
         ],
         &["Terminal buffers reserve only Ctrl+Q, Alt+X, F4, F5, F6, F7 and F8."],
     ),

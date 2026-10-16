@@ -221,7 +221,9 @@ struct StubSystemClipboard {
 fn frontend_edits_invalidate_shared_syntax_ranges() {
     use crate::frontend::{FrontendCommand, FrontendController};
     let mut app = App::new().expect("app");
-    app.editor.current_mut().replace_text("fn main() {}\n", false);
+    app.editor
+        .current_mut()
+        .replace_text("fn main() {}\n", false);
     app.editor.current_mut().place_cursor(0, false);
     app.syntax.request_buffer(app.editor.current(), Some("rs"));
     app.syntax.wait_for_idle();
@@ -347,7 +349,10 @@ fn file_open_loads_off_thread_then_switches_through_a_service_event() {
         assert!(std::time::Instant::now() < deadline, "file load timed out");
         std::thread::sleep(Duration::from_millis(1));
     }
-    assert_eq!(app.editor.current().text.to_string(), "background contents\n");
+    assert_eq!(
+        app.editor.current().text.to_string(),
+        "background contents\n"
+    );
 
     fs::remove_dir_all(root).expect("remove temporary directory");
 }
@@ -1336,7 +1341,11 @@ fn repo_with_stash_and_untouched_file() -> PathBuf {
     dir
 }
 
-fn stash_confirmation_lines(app: &mut App, dir: &Path, key_press: crate::keys::KeyPress) -> Vec<String> {
+fn stash_confirmation_lines(
+    app: &mut App,
+    dir: &Path,
+    key_press: crate::keys::KeyPress,
+) -> Vec<String> {
     app.handle_key(key(Key::F(6), KeyModifiers::NONE));
     expand_git_section(app, "Stashes");
     move_cursor_to_buffer_line_containing(app, "stash@{0}");
@@ -2379,7 +2388,8 @@ fn command_picker_copies_unicode_selection_without_changing_editor_state() {
     let copied = Rc::new(RefCell::new(Vec::new()));
     let mut app = App::new().unwrap();
     app.system_clipboard = Box::new(StubSystemClipboard {
-        copied: copied.clone(), pasted: Rc::new(RefCell::new(Ok(String::new()))),
+        copied: copied.clone(),
+        pasted: Rc::new(RefCell::new(Ok(String::new()))),
     });
     app.editor.current_mut().text = Rope::from_str("prefix é🙂\nselected\nsuffix");
     app.editor.current_mut().set_primary_selection(7, 18);
@@ -2392,7 +2402,10 @@ fn command_picker_copies_unicode_selection_without_changing_editor_state() {
     app.handle_key(key(Key::Enter, KeyModifiers::NONE));
     assert_eq!(copied.borrow().as_slice(), &["é🙂\nselected".to_string()]);
     assert_eq!(app.focus, Focus::Editor);
-    assert!(app.status.starts_with("Copied 11 chars to system clipboard"));
+    assert!(
+        app.status
+            .starts_with("Copied 11 chars to system clipboard")
+    );
     assert_eq!(app.editor.current().text, before);
     assert_eq!(app.editor.current().selection_ranges(), selections);
 }
@@ -2404,7 +2417,9 @@ fn system_clipboard_command_reports_failures_and_preserves_internal_clipboard() 
         fn write_text(&self, _: &str) -> io::Result<()> {
             Err(io::Error::other("cannot connect to desktop clipboard"))
         }
-        fn read_text(&self) -> io::Result<String> { unreachable!() }
+        fn read_text(&self) -> io::Result<String> {
+            unreachable!()
+        }
     }
     let mut app = App::new().unwrap();
     app.system_clipboard = Box::new(Unavailable);
@@ -2412,7 +2427,10 @@ fn system_clipboard_command_reports_failures_and_preserves_internal_clipboard() 
     app.clipboard.text.set_plain("previous clipboard".into());
     app.run_command(CommandId::CopyToSystemClipboard);
     assert_eq!(app.clipboard.text.text, "previous clipboard");
-    assert_eq!(app.status, "System clipboard copy failed: cannot connect to desktop clipboard");
+    assert_eq!(
+        app.status,
+        "System clipboard copy failed: cannot connect to desktop clipboard"
+    );
 }
 
 #[test]
@@ -3160,7 +3178,10 @@ fn terminal_cell_grid_is_independent_from_editor_pane_viewport() {
     assert!(app.report_frontend_viewport(0, buffer_id, revision, 0, 0, 8, 20));
     assert_eq!(app.frontend_panes()[0].rows, 8);
     assert_eq!(app.frontend_panes()[0].columns, 20);
-    assert_eq!(app.terminal_grid_for_frontend(buffer_id), Some(initial_grid));
+    assert_eq!(
+        app.terminal_grid_for_frontend(buffer_id),
+        Some(initial_grid)
+    );
 
     assert!(app.report_frontend_terminal_grid(0, buffer_id, revision, 7, 33));
     assert_eq!(app.frontend_panes()[0].rows, 8);
@@ -4082,8 +4103,16 @@ fn shared_search_macros_and_git_status_keep_multiple_panes_coherent() {
         app.handle_key(key);
     }
     assert_eq!(app.frontend_panes().len(), 2);
-    assert!(app.frontend_panes().iter().any(|pane| pane.buffer_id == first_id));
-    assert!(app.frontend_panes().iter().any(|pane| pane.buffer_id == second_id));
+    assert!(
+        app.frontend_panes()
+            .iter()
+            .any(|pane| pane.buffer_id == first_id)
+    );
+    assert!(
+        app.frontend_panes()
+            .iter()
+            .any(|pane| pane.buffer_id == second_id)
+    );
 
     app.focus = Focus::Minibuffer(MinibufferMode::Ripgrep);
     app.minibuffer.input = "needle".into();
@@ -4116,7 +4145,11 @@ fn shared_search_macros_and_git_status_keep_multiple_panes_coherent() {
     app.service_step();
     let panes = app.frontend_panes();
     assert_eq!(panes.len(), 2);
-    assert!(panes.iter().all(|pane| app.editor.find_buffer_index_by_id(pane.buffer_id).is_some()));
+    assert!(
+        panes
+            .iter()
+            .all(|pane| app.editor.find_buffer_index_by_id(pane.buffer_id).is_some())
+    );
     assert!(panes.iter().any(|pane| {
         app.editor
             .find_buffer_index_by_id(pane.buffer_id)
@@ -4349,9 +4382,14 @@ fn expansion_preserves_a_cursor_with_no_larger_region() {
     let mut app = App::new().unwrap();
     app.editor.current_mut().text = Rope::from_str("alpha beta");
     app.editor.current_mut().set_cursors(10, vec![1]);
-    app.editor.current_mut().apply_expanded_regions(&[Some((0, 10)), None]);
+    app.editor
+        .current_mut()
+        .apply_expanded_regions(&[Some((0, 10)), None]);
     app.expand_region();
-    assert_eq!(app.editor.current().selection_ranges(), vec![(0, 5), (0, 10)]);
+    assert_eq!(
+        app.editor.current().selection_ranges(),
+        vec![(0, 5), (0, 10)]
+    );
     assert_eq!(app.editor.current().cursor, 10);
     assert_eq!(app.editor.current().secondary_cursors(), &[5]);
 }
@@ -4540,7 +4578,8 @@ fn delayed_hover_is_discarded_after_typing_or_cursor_movement() {
     let pending = lsp_requests::PendingNavigation::new(&app, 100, false);
     app.pending_lsp_navigation = Some(pending);
     app.handle_key(key(Key::Char('x'), KeyModifiers::NONE));
-    app.lsp.set_test_hover_reply(100, Ok(Some("obsolete".into())));
+    app.lsp
+        .set_test_hover_reply(100, Ok(Some("obsolete".into())));
     assert!(!app.poll_lsp_navigation());
     assert!(app.hover_overlay.is_none());
     assert!(app.editor.current().text.to_string().contains('x'));
@@ -4549,7 +4588,8 @@ fn delayed_hover_is_discarded_after_typing_or_cursor_movement() {
     // Returning to the same cursor still invalidates the earlier request.
     app.handle_key(key(Key::Right, KeyModifiers::NONE));
     app.handle_key(key(Key::Left, KeyModifiers::NONE));
-    app.lsp.set_test_hover_reply(101, Ok(Some("obsolete".into())));
+    app.lsp
+        .set_test_hover_reply(101, Ok(Some("obsolete".into())));
     assert!(!app.poll_lsp_navigation());
     assert!(app.hover_overlay.is_none());
 }
@@ -4573,7 +4613,10 @@ fn delayed_definition_does_not_navigate_after_the_origin_buffer_changes() {
     assert!(!app.poll_lsp_navigation());
     assert_eq!(app.editor.current().id, id);
     assert!(
-        app.editor.buffers.iter().all(|buffer| buffer.mark_ring.is_empty())
+        app.editor
+            .buffers
+            .iter()
+            .all(|buffer| buffer.mark_ring.is_empty())
     );
     assert!(app.editor.buffers.iter().any(|buffer| buffer.id == origin));
 }
@@ -4595,7 +4638,9 @@ fn delayed_hover_applies_only_to_its_current_origin() {
 fn asynchronous_definition_file_load_places_utf16_target_and_rejects_changed_origins() {
     for cancelled in [false, true] {
         let mut app = App::new().unwrap();
-        app.editor.current_mut().replace_text("origin text\n", false);
+        app.editor
+            .current_mut()
+            .replace_text("origin text\n", false);
         let origin = app.editor.current().id;
         let path = PathBuf::from("definition-target.txt");
         let id = app.editor.alloc_id();
@@ -5056,8 +5101,7 @@ fn frontend_committed_text_dismisses_completion_for_non_trigger_characters() {
 
     let mut app = App::new().unwrap();
     app.editor.current_mut().replace_text("", false);
-    app.editor.current_mut().path =
-        Some(std::path::PathBuf::from("/tmp/frontend-completion.rs"));
+    app.editor.current_mut().path = Some(std::path::PathBuf::from("/tmp/frontend-completion.rs"));
     app.completion_popup = Some(CompletionPopupState {
         items: Vec::new(),
         selected: 0,
@@ -5381,4 +5425,174 @@ fn system_clipboard_paste_rejects_read_only_major_modes_before_reading() {
     app.frontend_clipboard = None;
     app.run_command(CommandId::PasteFromSystemClipboard);
     assert_eq!(app.editor.current().text, before);
+}
+
+#[test]
+fn consult_find_searches_files_beyond_the_first_walk_slice() {
+    // Repositories larger than the display cap must still surface every file
+    // that matches the query: the cap may only apply after filtering.
+    let dir = unique_tmp_dir();
+    let mut paths = Vec::new();
+    for i in 0..250 {
+        paths.push(dir.join(format!("pad_{:03}.txt", i)));
+    }
+    let needle = dir.join("needle_special_file.txt");
+    paths.push(needle.clone());
+
+    let mut app = App::new().expect("app");
+    app.root_dir = dir.clone();
+    app.project_files_cache = Some(paths);
+    app.open_find_file_picker();
+    app.minibuffer.input = "needle_special".into();
+    app.refresh_candidates(MinibufferMode::FindFile);
+
+    assert_eq!(app.minibuffer.candidates.len(), 1);
+    assert_eq!(
+        app.minibuffer.candidates[0].label,
+        "needle_special_file.txt"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn minibuffer_selection_wraps_at_top_and_bottom() {
+    let mut app = App::new().expect("app");
+    app.focus = Focus::Minibuffer(MinibufferMode::Command);
+    app.minibuffer.prompt = "M-x ".into();
+    app.refresh_candidates(MinibufferMode::Command);
+    let count = app.minibuffer.candidates.len();
+    assert!(count > 1, "command picker needs several candidates");
+    let last = count - 1;
+
+    app.minibuffer.selected = last;
+    app.handle_key(key(Key::Down, KeyModifiers::NONE));
+    assert_eq!(
+        app.minibuffer.selected, 0,
+        "down past the last wraps to top"
+    );
+    app.handle_key(key(Key::Up, KeyModifiers::NONE));
+    assert_eq!(
+        app.minibuffer.selected, last,
+        "up from the top wraps to last"
+    );
+
+    app.minibuffer.selected = 0;
+    app.handle_key(key(Key::Up, KeyModifiers::NONE));
+    assert_eq!(app.minibuffer.selected, last);
+    app.handle_key(key(Key::Down, KeyModifiers::NONE));
+    assert_eq!(app.minibuffer.selected, 0);
+}
+
+#[test]
+fn consult_find_selection_wraps_across_the_virtual_list() {
+    let dir = unique_tmp_dir();
+    let first = dir.join("alpha.txt");
+    let second = dir.join("beta.txt");
+    let mut app = App::new().expect("app");
+    app.root_dir = dir.clone();
+    app.project_files_cache = Some(vec![first, second]);
+    app.open_find_file_picker();
+    assert_eq!(app.minibuffer.candidates.len(), 2);
+
+    // Virtual selection: 0 is the typed input line, 1..=2 are candidates.
+    app.minibuffer.selected = 2;
+    app.handle_key(key(Key::Down, KeyModifiers::NONE));
+    assert_eq!(
+        app.minibuffer.selected, 0,
+        "down past the last wraps to input"
+    );
+    app.handle_key(key(Key::Up, KeyModifiers::NONE));
+    assert_eq!(app.minibuffer.selected, 2);
+    app.handle_key(key(Key::Up, KeyModifiers::NONE));
+    assert_eq!(app.minibuffer.selected, 1);
+    app.handle_key(key(Key::Up, KeyModifiers::NONE));
+    assert_eq!(
+        app.minibuffer.selected, 0,
+        "up past the input wraps to last"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn typing_in_the_minibuffer_moves_the_selection_to_the_top() {
+    let mut app = App::new().expect("app");
+    app.focus = Focus::Minibuffer(MinibufferMode::Command);
+    app.minibuffer.prompt = "M-x ".into();
+    app.refresh_candidates(MinibufferMode::Command);
+    assert!(app.minibuffer.candidates.len() > 3);
+
+    app.minibuffer.selected = 3;
+    app.handle_key(key(Key::Char('c'), KeyModifiers::NONE));
+    assert_eq!(
+        app.minibuffer.selected, 0,
+        "typing re-ranks the list, so the selection returns to the first entry"
+    );
+}
+
+#[test]
+fn typing_in_consult_find_selects_the_first_candidate() {
+    let dir = unique_tmp_dir();
+    let first = dir.join("alpha.txt");
+    let second = dir.join("beta.txt");
+    let mut app = App::new().expect("app");
+    app.root_dir = dir.clone();
+    app.project_files_cache = Some(vec![first, second]);
+    app.open_find_file_picker();
+    assert_eq!(app.minibuffer.selected, 1);
+
+    app.minibuffer.selected = 2;
+    app.handle_key(key(Key::Char('a'), KeyModifiers::NONE));
+    assert_eq!(
+        app.minibuffer.selected, 1,
+        "typing returns the virtual selection to the first candidate"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn escape_clears_the_active_selection() {
+    let mut app = App::new().expect("app");
+    app.editor.current_mut().replace_text("hello world", false);
+    app.editor.current_mut().set_primary_selection(0, 5);
+    assert!(!app.editor.current().selection_ranges().is_empty());
+
+    app.handle_key(key(Key::Esc, KeyModifiers::NONE));
+
+    assert!(app.editor.current().selection_ranges().is_empty());
+    assert_eq!(app.editor.current().cursor, 5, "Esc keeps the cursor");
+}
+
+#[test]
+fn bracketed_paste_inserts_verbatim_without_auto_pairs() {
+    let mut app = App::new().expect("app");
+    app.editor.current_mut().replace_text("let x", false);
+    let len = app.editor.current().text.len_chars();
+    app.editor.current_mut().cursor = len;
+
+    app.apply_app_event(AppEvent::PasteText(" (a[b]{c}) ".to_string()));
+
+    assert_eq!(
+        app.editor.current().text.to_string(),
+        "let x (a[b]{c}) ",
+        "paste must not trigger auto-paired delimiter insertion"
+    );
+}
+
+#[test]
+fn bracketed_paste_fills_the_minibuffer_input() {
+    let mut app = App::new().expect("app");
+    app.focus = Focus::Minibuffer(MinibufferMode::Command);
+    app.minibuffer.prompt = "M-x ".into();
+    app.refresh_candidates(MinibufferMode::Command);
+
+    app.apply_app_event(AppEvent::PasteText("consult".to_string()));
+
+    assert_eq!(app.minibuffer.input, "consult");
+}
+
+#[test]
+fn terminal_paste_events_map_to_verbatim_paste_text() {
+    let mapped = map_terminal_event(Event::Paste("(a)".to_string()));
+    assert!(matches!(mapped, Some(AppEvent::PasteText(text)) if text == "(a)"));
+    assert!(map_terminal_event(Event::Paste(String::new())).is_none());
 }

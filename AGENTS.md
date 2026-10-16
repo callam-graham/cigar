@@ -432,6 +432,9 @@ Syntax highlighting engine.
 ## Project Search Invariants
 - `consult-ripgrep` never scans the filesystem on the UI thread. `ripgrep_candidates`
   returns the cached results for the last completed query and schedules a new search.
+- `consult-find` candidates filter the walked file list by the query *before* the
+  `MAX_CANDIDATES` display cap, so files later in walk order stay reachable in
+  repositories larger than the cap; the cap only bounds what is displayed.
 - At most one search runs at a time; a newer query while one is in flight replaces the
   single pending slot, so only the latest query is queued.
 - Completed searches also refresh `project_files_cache` when they walked the app root,
@@ -450,6 +453,25 @@ Syntax highlighting engine.
   repository operations can move the baseline the gutter diffs against.
 - `Some(empty map)` means "tracked, no changes" (a blank gutter column is reserved);
   `None` means "no gutter" (untracked, binary, or outside a repository).
+
+## Minibuffer Picker Invariants
+- `Up`/`Down` candidate navigation wraps around both ends of the list. Virtual
+  selection modes (`FindFile`) treat index 0 as the typed input line, so the
+  wrap cycle is input line ↔ last candidate.
+- Typing or backspacing in a completions mode re-ranks the list and returns the
+  selection to the first entry (`refresh_minibuffer_state_after_input`); only
+  explicit navigation or async result landings keep a later index.
+- Editor-mode `Esc` dismisses in priority order: completion popup, hover
+  overlay, diagnostics panel, secondary cursors, then the active selection.
+
+## Bracketed Paste Invariants
+- The terminal frontend enables crossterm bracketed paste in `setup_terminal`
+  (with transactional cleanup) and maps `Event::Paste` to
+  `AppEvent::PasteText`; paste must never travel through key dispatch, because
+  typed `(`/`[` auto-pair their closer and pasted text would gain extra closers.
+- `App::insert_pasted_text` routes verbatim paste by focus: text buffers insert
+  it as one block, live terminal buffers forward it to the PTY (not during
+  scrollback), and the minibuffer treats it as prompt input.
 
 ## Terminal Scrollback Invariants
 - Scrollback state is per terminal buffer id and is only active while that buffer is

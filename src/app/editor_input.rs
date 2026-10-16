@@ -252,6 +252,11 @@ impl App {
                 self.status = "Cleared secondary cursors".to_string();
                 return;
             }
+            if !self.editor.current().selection_ranges().is_empty() {
+                self.clear_selection();
+                self.status = "Selection cleared".to_string();
+                return;
+            }
         }
         let is_terminal = self.editor.current().is_terminal_mode();
         if !is_terminal && let Some(action) = self.classify_universal_editor_action(key) {
@@ -949,7 +954,7 @@ impl App {
                 } else if matches!(mode, MinibufferMode::DiredFilter) {
                     self.update_dired_filter_preview();
                 } else if Self::mode_has_completions(mode) {
-                    self.refresh_minibuffer_state(mode);
+                    self.refresh_minibuffer_state_after_input(mode);
                 }
             }
             MinibufferAction::MoveLeft => self.minibuffer.move_cursor_left(),
@@ -960,7 +965,7 @@ impl App {
             MinibufferAction::MoveEnd => self.minibuffer.set_cursor_to_end(),
             MinibufferAction::MoveUp => {
                 self.minibuffer.candidate_chosen = true;
-                self.minibuffer.selected = self.minibuffer.selected.saturating_sub(1);
+                self.move_minibuffer_selection_up(mode);
                 if Self::mode_uses_preview(mode) {
                     self.apply_minibuffer_preview(mode);
                 }
@@ -1036,7 +1041,7 @@ impl App {
         } else if matches!(mode, MinibufferMode::DiredFilter) {
             self.update_dired_filter_preview();
         } else if Self::mode_has_completions(mode) {
-            self.refresh_minibuffer_state(mode);
+            self.refresh_minibuffer_state_after_input(mode);
         }
     }
 
