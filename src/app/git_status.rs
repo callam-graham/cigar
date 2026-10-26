@@ -720,18 +720,19 @@ pub(crate) fn create_branch_and_checkout_repo(repo_root: &Path, name: &str) -> R
     if name.is_empty() {
         return Err(anyhow!("Expected branch name"));
     }
-    let full_name: FullName = format!("refs/heads/{name}").try_into()?;
-    let head_id = repo
-        .head_id()
-        .map(|id| id.detach())
+    repo.head_id()
         .map_err(|_| anyhow!("Branch creation requires an existing HEAD commit"))?;
-    repo.reference(
-        full_name.clone(),
-        head_id,
-        PreviousValue::MustNotExist,
-        format!("branch: Created from HEAD {name}"),
+    // Git validates branch-specific names and creates the ref only if checkout
+    // succeeds. Creating the ref first can leave an unusable branch on failure.
+    let repo_root = repo
+        .workdir()
+        .ok_or_else(|| anyhow!("Repository has no worktree"))?;
+    run_git_cli(
+        repo_root,
+        &["checkout", "--quiet", "-b", name, "--"],
+        format!("Created and checked out {name}"),
     )?;
-    checkout_branch_ref(&repo, &full_name, name)
+    Ok(())
 }
 
 pub(crate) fn checkout_branch_repo(repo_root: &Path, name: &str) -> Result<()> {
@@ -2444,18 +2445,21 @@ fn drop_top_stash(repo: &gix::Repository, entry: &StashEntry) -> Result<()> {
 
 fn checkout_branch_ref(
     repo: &gix::Repository,
-    _branch_ref: &FullName,
+    branch_ref: &FullName,
     branch_name: &str,
 ) -> Result<()> {
     let repo_root = repo
         .workdir()
         .ok_or_else(|| anyhow!("Repository has no worktree"))?;
+    // A stale picker/reflog entry must never fall back to checking out a path
+    // (which could discard worktree edits), or implicitly create a tracking branch.
+    repo.find_reference(branch_ref.as_ref())?;
     // Let Git perform its normal two-tree checkout. It preserves unrelated staged and
     // unstaged edits, and rejects only paths whose contents would actually be lost
     // (including an untracked path that the destination branch would overwrite).
     run_git_cli(
         repo_root,
-        &["checkout", "--quiet", branch_name],
+        &["checkout", "--quiet", "--no-guess", branch_name, "--"],
         format!("Checked out {branch_name}"),
     )?;
     Ok(())

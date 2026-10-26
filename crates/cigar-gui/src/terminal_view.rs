@@ -298,11 +298,11 @@ impl Widget<Message, Theme, Renderer> for TerminalView {
                 });
                 let mut column = 0;
                 while column < row.len() {
-                    let style = row[column].map_or_default(|cell| cell.style);
+                    let style = row[column].map_or_else(Default::default, |cell| cell.style);
                     let start = column;
                     let mut run = String::new();
                     while column < row.len()
-                        && row[column].map_or_default(|cell| cell.style) == style
+                        && row[column].map_or_else(Default::default, |cell| cell.style) == style
                     {
                         run.push(row[column].map_or(' ', |cell| cell.ch));
                         column += 1;

@@ -703,6 +703,33 @@ fn checkout_preserves_unrelated_changes_and_only_blocks_overwritten_untracked_pa
 }
 
 #[test]
+fn git_status_branch_checkout_rejects_a_deleted_branch_matching_a_file() {
+    let dir = init_committed_repo();
+    run_git(&dir, &["branch", "tracked.txt"]);
+    run_git(&dir, &["branch", "-d", "tracked.txt"]);
+    fs::write(dir.join("tracked.txt"), "local edit\n").unwrap();
+    let result = crate::app::git_status::checkout_branch_repo(&dir, "tracked.txt");
+    assert!(
+        result.is_err(),
+        "a path checkout must not count as a branch checkout"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("tracked.txt")).unwrap(),
+        "local edit\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn git_status_branch_creation_rejects_option_names_without_leaving_a_branch() {
+    let dir = init_committed_repo();
+    assert!(crate::app::git_status::create_branch_and_checkout_repo(&dir, "-topic").is_err());
+    let repo = gix::discover(&dir).unwrap();
+    assert!(repo.find_reference("refs/heads/-topic").is_err());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn git_status_normalizes_staged_rename_and_preserves_its_source() {
     let dir = init_committed_repo();
     run_git(&dir, &["mv", "tracked.txt", "renamed.txt"]);
