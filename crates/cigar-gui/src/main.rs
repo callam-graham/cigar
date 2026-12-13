@@ -1054,6 +1054,7 @@ fn mode_context(
 fn confirmation_choices(mode: cigar_core::app::MinibufferMode) -> Vec<(&'static str, char)> {
     use cigar_core::app::MinibufferMode as M;
     match mode {
+        M::ConfirmSaveConflict => vec![("Overwrite", 'y'), ("Reload", 'r'), ("Cancel", 'n')],
         M::ConfirmQuitSave => vec![
             ("Save", 'y'),
             ("Quit", 'n'),

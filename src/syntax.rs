@@ -4,9 +4,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::text_metrics::char_width;
 use tree_sitter::{Language, Parser};
 use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter};
-use unicode_width::UnicodeWidthChar;
 
 use crate::editor::Buffer;
 use crate::style::{Style, StyledLine, StyledSpan};
@@ -618,7 +618,7 @@ fn expanded_line(buffer: &Buffer, line: usize) -> String {
             }
             _ => {
                 out.push(ch);
-                visual_col += UnicodeWidthChar::width(ch).unwrap_or(0);
+                visual_col += char_width(ch);
             }
         }
     }
@@ -658,7 +658,7 @@ fn expand_tabs_in_line(line: StyledLine) -> StyledLine {
                     visual_col += width;
                 } else {
                     expanded.push(ch);
-                    visual_col += UnicodeWidthChar::width(ch).unwrap_or(0);
+                    visual_col += char_width(ch);
                 }
             }
             StyledSpan::styled(expanded, span.style)

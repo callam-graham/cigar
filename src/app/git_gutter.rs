@@ -73,10 +73,7 @@ pub(crate) fn compute_marks_in_repo(
 /// Diffs two texts line-wise and maps the result onto buffer line markers.
 ///
 /// Identical leading and trailing lines can never carry a marker, so they are
-/// stripped before diffing. That also keeps the quadratic LCS well under the
-/// size guard in [`diff_lines`] for the localized edits a gutter cares about;
-/// without it, any file over a few hundred lines would fall back to the
-/// "delete everything, insert everything" path and light up every line.
+/// stripped first to keep the diff proportional to the edited region.
 pub(crate) fn marks_from_texts(baseline: &str, current: &str) -> GutterMarks {
     let old = split_lines(baseline);
     let new = split_lines(current);
@@ -198,9 +195,6 @@ mod tests {
 
     #[test]
     fn a_local_edit_in_a_large_file_only_marks_the_edited_line() {
-        // Both sides are far past the point where the raw LCS bails out
-        // (`old.len() * new.len() > 200_000`), so this only stays precise
-        // because identical head/tail lines are trimmed first.
         let baseline = (0..2000)
             .map(|idx| format!("line {idx}\n"))
             .collect::<String>();

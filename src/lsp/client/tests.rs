@@ -111,9 +111,9 @@ fn delayed_initialize_keeps_commands_nonblocking_and_preserves_document_order() 
     );
     manager.did_close(&path);
     wait_until(|| {
-        fs::read_to_string(fixture.root.join("messages"))
-            .unwrap_or_default()
-            .contains("textDocument/didClose")
+        // The line is complete only once its newline has been written.
+        let messages = fs::read_to_string(fixture.root.join("messages")).unwrap_or_default();
+        messages.contains("textDocument/didClose") && messages.ends_with('\n')
     });
     manager.shutdown();
     let methods: Vec<String> = fs::read_to_string(fixture.root.join("messages"))

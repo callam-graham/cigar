@@ -39,6 +39,8 @@ use ropey::Rope;
 pub(crate) mod agenda;
 mod commands;
 mod consult_line;
+#[cfg(any(feature = "terminal-frontend", test))]
+mod crash;
 pub(crate) mod dired;
 mod editor_input;
 mod frontend_clipboard;
@@ -54,8 +56,10 @@ mod panes;
 mod previews;
 mod regex_preview;
 mod region;
+mod saving;
 mod system_clipboard;
 mod terminal;
+mod user_config;
 
 use self::agenda::{
     CalendarPopupState, PendingAgendaAction, PendingAgendaCapture, PendingAgendaEdit,
@@ -63,19 +67,18 @@ use self::agenda::{
 use self::commands::run as run_command;
 use self::dired::{DiredCrumb, FileSystem, PendingInput, RealFileSystem};
 pub use self::git_gutter::{GutterMark, GutterMarks};
+pub use self::git_status::askpass_response;
 use self::git_status::{
-    checkout_branch_repo as git_checkout_branch_repo,
+    GitHttpCredentials, checkout_branch_repo as git_checkout_branch_repo,
     checkout_previous_branch_repo as git_checkout_previous_branch_repo,
     commit_repo as git_commit_repo,
     create_branch_and_checkout_repo as git_create_branch_and_checkout_repo,
     current_row as current_git_status_row, delete_branch_repo as git_delete_branch_repo,
     diff_for_target as git_diff_for_target, discard_hunk as git_discard_hunk,
-    discard_path as git_discard_path, has_http_remote as git_has_http_remote,
+    discard_path as git_discard_path, http_remote_origin as git_http_remote_origin,
     merge_branch_repo as git_merge_branch_repo, open_status_buffer,
     pull_current_branch_repo as git_pull_current_branch_repo,
-    pull_current_branch_with_http_auth as git_pull_current_branch_with_http_auth,
     push_current_branch_repo as git_push_current_branch_repo,
-    push_current_branch_with_http_auth as git_push_current_branch_with_http_auth,
     render_rows as render_git_status_rows, stage_hunk as git_stage_hunk,
     stage_path as git_stage_path, status_snapshot_with_sections,
     target_for_row as git_target_for_row, unstage_hunk as git_unstage_hunk,
@@ -151,7 +154,7 @@ pub(crate) enum AppEvent {
         generation: u64,
         repo_root: PathBuf,
         operation: GitRemoteOperation,
-        result: std::result::Result<bool, String>,
+        result: std::result::Result<Option<String>, String>,
     },
     #[cfg_attr(test, allow(dead_code))]
     GitPreviewReady {
@@ -185,10 +188,7 @@ pub(crate) enum AppEvent {
     #[cfg_attr(test, allow(dead_code))]
     GitFileWorkflowReady {
         generation: u64,
-        buffer_id: usize,
-        revision: u64,
         repo_root: PathBuf,
-        replacement: Option<String>,
         result: std::result::Result<String, String>,
     },
     #[cfg_attr(test, allow(dead_code))]
@@ -359,6 +359,7 @@ pub enum MinibufferMode {
     FindFile,
     ConfirmCreateFile,
     ConfirmCreateNote,
+    ConfirmSaveConflict,
     ConfirmQuitSave,
     ConfirmQuitTerminal,
     ConfirmKillBufferSave,
@@ -430,6 +431,8 @@ impl GitRemoteOperation {
 struct PendingGitHttpAuth {
     repo_root: PathBuf,
     operation: GitRemoteOperation,
+    /// The only `scheme://host[:port]` the credentials may be sent to.
+    origin: String,
     username: String,
 }
 
@@ -778,6 +781,7 @@ enum PendingConfirm {
     CreateNote(PathBuf),
     GitDestructive(GitDestructiveConfirmation),
     GitStageAll { repo_root: PathBuf },
+    SaveConflict { buffer_id: usize },
     QuitSave { buffer_id: usize },
     QuitTerminal { buffer_id: usize },
     KillSave { buffer_id: usize },
@@ -992,6 +996,8 @@ pub struct App {
     shutdown_complete: bool,
     clipboard: ClipboardState,
     pub root_dir: PathBuf,
+    keybindings_config_path: Option<PathBuf>,
+    user_config: user_config::UserConfig,
     dired_show_dotfiles: bool,
     dired_show_details: bool,
     dired_sort_mode: DiredSortMode,
@@ -1123,6 +1129,8 @@ impl App {
             shutdown_complete: false,
             clipboard: ClipboardState::default(),
             root_dir,
+            keybindings_config_path: user_config::default_config_path(),
+            user_config: user_config::UserConfig::default(),
             dired_show_dotfiles: false,
             dired_show_details: false,
             dired_sort_mode: DiredSortMode::ModifiedDesc,
@@ -1238,8 +1246,17 @@ impl App {
     pub fn run(&mut self) -> Result<()> {
         let mut terminal = setup_terminal()?;
         spawn_input_reader(self.app_event_tx.clone());
-        let result = self.run_loop(&mut terminal.terminal);
+        let (result, panics) = crash::catch_panics(|| self.run_loop(&mut terminal.terminal));
         let restore = restore_terminal(terminal);
+        for message in panics {
+            eprintln!("cigar: {message}");
+        }
+        let Some(result) = result else {
+            for line in self.recover_unsaved_buffers(&crash::recovery_dir()) {
+                eprintln!("{line}");
+            }
+            anyhow::bail!("the editor crashed");
+        };
         result.and(restore)
     }
 
@@ -1461,19 +1478,9 @@ impl App {
             } => self.apply_git_hunk_result(generation, buffer_id, success_status, result),
             AppEvent::GitFileWorkflowReady {
                 generation,
-                buffer_id,
-                revision,
                 repo_root,
-                replacement,
                 result,
-            } => self.apply_git_file_workflow_result(
-                generation,
-                buffer_id,
-                revision,
-                repo_root,
-                replacement,
-                result,
-            ),
+            } => self.apply_git_file_workflow_result(generation, repo_root, result),
             AppEvent::GitBlameReady {
                 generation,
                 origin_buffer_id,
@@ -2482,6 +2489,7 @@ impl App {
             | MinibufferMode::ConfirmGitStageAll
             | MinibufferMode::ConfirmForceCloseBuffers => Some("Type y or n"),
             MinibufferMode::ConfirmGitOperation => Some("Type y to proceed or n to cancel"),
+            MinibufferMode::ConfirmSaveConflict => Some("Type y, r, or n"),
             MinibufferMode::ConfirmQuitSave => Some("Type y, n, a, or c"),
             MinibufferMode::ConfirmQuitTerminal => Some("Type y or c"),
             MinibufferMode::ConfirmKillBufferSave | MinibufferMode::ConfirmKillTerminal => {
@@ -2517,6 +2525,10 @@ impl App {
                 'y' => self.resolve_git_stage_all_confirmation(true),
                 'n' => self.resolve_git_stage_all_confirmation(false),
                 _ => self.status = "Type y or n".to_string(),
+            },
+            MinibufferMode::ConfirmSaveConflict => match ch.to_ascii_lowercase() {
+                choice @ ('y' | 'r' | 'n') => self.resolve_save_conflict(choice),
+                _ => self.status = "Type y, r, or n".to_string(),
             },
             MinibufferMode::ConfirmQuitSave => match ch.to_ascii_lowercase() {
                 'y' => self.resolve_quit_save_confirmation('y'),
@@ -3291,18 +3303,15 @@ impl App {
     }
 
     fn launch_git_file_hunk(&mut self, unstage: bool, revert: bool) {
-        let Some((buffer_id, revision, repo_root, path, line)) = self.current_file_git_context()
-        else {
+        let Some((_, _, repo_root, path, line)) = self.current_file_git_context() else {
             self.status = "Git hunk actions require a saved file inside a repository".to_string();
             return;
         };
-        self.launch_git_file_hunk_at(buffer_id, revision, repo_root, path, line, unstage, revert);
+        self.launch_git_file_hunk_at(repo_root, path, line, unstage, revert);
     }
 
     fn launch_git_file_hunk_at(
         &mut self,
-        buffer_id: usize,
-        revision: u64,
         repo_root: PathBuf,
         path: PathBuf,
         line: usize,
@@ -3313,7 +3322,7 @@ impl App {
         let generation = self.git_file_workflow_generation;
         let worker_root = repo_root.clone();
         let worker_path = path.clone();
-        let run = move || -> (Option<String>, std::result::Result<String, String>) {
+        let run = move || -> std::result::Result<String, String> {
             let result = if revert {
                 git_status::revert_worktree_hunk(&worker_root, &worker_path, line)
             } else if unstage {
@@ -3321,51 +3330,30 @@ impl App {
             } else {
                 git_status::stage_worktree_hunk(&worker_root, &worker_path, line)
             };
-            match result {
-                Ok(()) => {
-                    let replacement = revert.then(|| fs::read_to_string(&worker_path)).transpose();
-                    match replacement {
-                        Ok(text) => (
-                            text,
-                            Ok(if revert {
-                                "Reverted Git hunk"
-                            } else if unstage {
-                                "Unstaged Git hunk"
-                            } else {
-                                "Staged Git hunk"
-                            }
-                            .to_string()),
-                        ),
-                        Err(err) => (None, Err(err.to_string())),
-                    }
-                }
-                Err(err) => (None, Err(err.to_string())),
+            result.map_err(|err| err.to_string())?;
+            Ok(if revert {
+                "Reverted Git hunk"
+            } else if unstage {
+                "Unstaged Git hunk"
+            } else {
+                "Staged Git hunk"
             }
+            .to_string())
         };
         self.status = "Applying Git hunk operation…".to_string();
         #[cfg(test)]
         {
-            let (replacement, result) = run();
-            self.apply_git_file_workflow_result(
-                generation,
-                buffer_id,
-                revision,
-                repo_root,
-                replacement,
-                result,
-            );
+            let result = run();
+            self.apply_git_file_workflow_result(generation, repo_root, result);
         }
         #[cfg(not(test))]
         {
             let tx = self.app_event_tx.clone();
             std::thread::spawn(move || {
-                let (replacement, result) = run();
+                let result = run();
                 let _ = tx.send(AppEvent::GitFileWorkflowReady {
                     generation,
-                    buffer_id,
-                    revision,
                     repo_root,
-                    replacement,
                     result,
                 });
             });
@@ -3375,10 +3363,7 @@ impl App {
     fn apply_git_file_workflow_result(
         &mut self,
         generation: u64,
-        buffer_id: usize,
-        revision: u64,
         repo_root: PathBuf,
-        replacement: Option<String>,
         result: std::result::Result<String, String>,
     ) -> bool {
         if generation != self.git_file_workflow_generation {
@@ -3386,12 +3371,7 @@ impl App {
         }
         match result {
             Ok(status) => {
-                if let Some(text) = replacement
-                    && let Some(idx) = self.editor.find_buffer_index_by_id(buffer_id)
-                    && self.editor.buffers[idx].text_revision == revision
-                {
-                    self.editor.buffers[idx].replace_text(&text, false);
-                }
+                self.reload_unmodified_buffers();
                 self.invalidate_git_gutter_cache();
                 self.start_git_status_refresh_with_status(repo_root, false, Some(status));
             }
@@ -3445,7 +3425,9 @@ impl App {
         let line = self.editor.current().line_col().0;
         match git_workflow::resolve_conflict_at_line(&text, line, choice) {
             Ok((resolved, target_line)) => {
-                self.editor.current_mut().replace_text_as_edit(&resolved);
+                self.editor
+                    .current_mut()
+                    .replace_text_as_edit(Rope::from_str(&resolved));
                 self.editor
                     .current_mut()
                     .set_cursor_line_col(target_line, 0);
@@ -3913,6 +3895,7 @@ impl App {
             Ok(status) => self.start_git_status_refresh_with_status(repo_root, false, Some(status)),
             Err(err) => self.status = err,
         }
+        self.reload_unmodified_buffers();
         true
     }
 
@@ -3938,14 +3921,16 @@ impl App {
         self.status = format!("Preparing {}…", operation.label());
         #[cfg(test)]
         {
-            let result = git_has_http_remote(&repo_root).map_err(|err| err.to_string());
+            let result =
+                git_http_remote_origin(&repo_root, operation).map_err(|err| err.to_string());
             self.apply_git_remote_probe_result(generation, repo_root, operation, result);
         }
         #[cfg(not(test))]
         {
             let tx = self.app_event_tx.clone();
             std::thread::spawn(move || {
-                let result = git_has_http_remote(&repo_root).map_err(|err| err.to_string());
+                let result =
+                    git_http_remote_origin(&repo_root, operation).map_err(|err| err.to_string());
                 let _ = tx.send(AppEvent::GitRemoteProbeReady {
                     generation,
                     repo_root,
@@ -3961,27 +3946,33 @@ impl App {
         generation: u64,
         repo_root: PathBuf,
         operation: GitRemoteOperation,
-        result: std::result::Result<bool, String>,
+        result: std::result::Result<Option<String>, String>,
     ) -> bool {
         if generation != self.git_remote_generation {
             return false;
         }
         match result {
-            Ok(true) => self.open_git_http_username_prompt(repo_root, operation),
-            Ok(false) => self.launch_git_remote_operation(repo_root, operation, None),
+            Ok(Some(origin)) => self.open_git_http_username_prompt(repo_root, operation, origin),
+            Ok(None) => self.launch_git_remote_operation(repo_root, operation, None),
             Err(err) => self.status = format!("{} setup failed: {err}", operation.label()),
         }
         true
     }
 
-    fn open_git_http_username_prompt(&mut self, repo_root: PathBuf, operation: GitRemoteOperation) {
+    fn open_git_http_username_prompt(
+        &mut self,
+        repo_root: PathBuf,
+        operation: GitRemoteOperation,
+        origin: String,
+    ) {
         self.pending_git_http_auth = Some(PendingGitHttpAuth {
             repo_root,
             operation,
+            origin: origin.clone(),
             username: String::new(),
         });
         self.focus = Focus::Minibuffer(MinibufferMode::GitHttpUsername);
-        self.minibuffer.prompt = format!("{} HTTP username: ", operation.label());
+        self.minibuffer.prompt = format!("{} HTTP username for {origin}: ", operation.label());
         self.minibuffer.input.clear();
         self.minibuffer.candidates.clear();
         self.minibuffer.selected = 0;
@@ -4001,7 +3992,11 @@ impl App {
         };
         pending.username = username;
         self.focus = Focus::Minibuffer(MinibufferMode::GitHttpPassword);
-        self.minibuffer.prompt = format!("{} HTTP password: ", pending.operation.label());
+        self.minibuffer.prompt = format!(
+            "{} HTTP password for {}: ",
+            pending.operation.label(),
+            pending.origin
+        );
         self.minibuffer.input.clear();
         self.minibuffer.candidates.clear();
         self.minibuffer.selected = 0;
@@ -4021,7 +4016,11 @@ impl App {
         self.launch_git_remote_operation(
             pending.repo_root,
             pending.operation,
-            Some((pending.username, password)),
+            Some(GitHttpCredentials {
+                origin: pending.origin,
+                username: pending.username,
+                password,
+            }),
         );
     }
 
@@ -4029,7 +4028,7 @@ impl App {
         &mut self,
         repo_root: PathBuf,
         operation: GitRemoteOperation,
-        credentials: Option<(String, String)>,
+        credentials: Option<GitHttpCredentials>,
     ) {
         self.git_remote_generation = self.git_remote_generation.wrapping_add(1);
         let generation = self.git_remote_generation;
@@ -4073,6 +4072,7 @@ impl App {
             }
             Err(err) => self.status = format!("{} failed: {err}", operation.label()),
         }
+        self.reload_unmodified_buffers();
     }
 
     pub(crate) fn minibuffer_input_is_sensitive(&self) -> bool {
@@ -4546,6 +4546,7 @@ impl App {
                     Some(success_status.clone()),
                 );
                 self.status = success_status;
+                self.reload_unmodified_buffers();
             }
             Err(err) => self.status = format!("Git hunk operation failed: {err}"),
         }
@@ -4980,9 +4981,7 @@ impl App {
                         .to_string();
                     return;
                 }
-                self.launch_git_file_hunk_at(
-                    buffer_id, revision, repo_root, path, line, false, true,
-                );
+                self.launch_git_file_hunk_at(repo_root, path, line, false, true);
             }
             GitDestructiveAction::DeleteBranch(name) => {
                 let worker_root = repo_root.clone();
@@ -5020,7 +5019,7 @@ impl App {
                 let worker_root = repo_root.clone();
                 self.launch_git_operation(repo_root, "Saving stash", move || {
                     self::git_status::stash_push_repo(&worker_root, Some(&message))
-                        .map(|id| format!("Saved stash {id}"))
+                        .map(|()| "Saved stash".to_string())
                         .map_err(|err| format!("Stash failed: {err}"))
                 });
             }
@@ -5524,8 +5523,9 @@ impl App {
             if self.editor.current().is_text_mode() {
                 self.sync_current_lsp_open();
             }
-            self.ensure_cursor_visible();
             self.status = format!("Switched to {}", path.display());
+            self.reload_if_unmodified(existing);
+            self.ensure_cursor_visible();
             if focus_editor {
                 self.focus = Focus::Editor;
             }
@@ -5669,29 +5669,6 @@ impl App {
             self.normalize_panes_after_buffer_change();
             self.ensure_cursor_visible();
         }
-    }
-
-    pub(crate) fn save_current_buffer(&mut self) -> Result<()> {
-        if !self.editor.current().is_text_mode() {
-            self.status = "Current buffer is not a file buffer".to_string();
-            return Ok(());
-        }
-        self.flush_pending_lsp_changes(true);
-        let (path, text) = {
-            let buffer = self.editor.current_mut();
-            let Some(path) = buffer.path.clone() else {
-                self.status = "Current buffer has no file path. Use F4 find-file.".to_string();
-                return Ok(());
-            };
-            let text = buffer.text.to_string();
-            fs::write(&path, &text)?;
-            buffer.dirty = false;
-            (path, text)
-        };
-        self.invalidate_project_search_cache();
-        self.lsp.did_save(&path, Some(text));
-        self.status = format!("Saved {}", path.display());
-        Ok(())
     }
 
     fn find_file_candidates(&mut self) -> Vec<Candidate> {
@@ -6759,7 +6736,7 @@ impl App {
                 if self.editor.current().dirty {
                     self.quit_unsaved_queue.clear();
                     self.focus = Focus::Editor;
-                    self.status = "Quit cancelled: could not save current buffer".to_string();
+                    self.status = format!("Quit cancelled. {}", self.status);
                     return;
                 }
                 self.prompt_next_quit_buffer();
@@ -6814,7 +6791,7 @@ impl App {
             if self.editor.current().dirty {
                 self.quit_unsaved_queue.clear();
                 self.focus = Focus::Editor;
-                self.status = "Quit cancelled: could not save all buffers".to_string();
+                self.status = format!("Quit cancelled. {}", self.status);
                 return;
             }
         }
@@ -7002,7 +6979,7 @@ impl App {
                 if self.editor.current().dirty {
                     self.kill_buffer_queue.clear();
                     self.focus = Focus::Editor;
-                    self.status = "Kill cancelled: could not save current buffer".to_string();
+                    self.status = format!("Kill cancelled. {}", self.status);
                     self.kill_closed_count = 0;
                     return;
                 }
@@ -7794,26 +7771,21 @@ fn should_push_keyboard_enhancement(supported: bool) -> bool {
 }
 
 #[cfg(feature = "terminal-frontend")]
-fn unwind_terminal_setup(stdout: &mut Stdout, state: &TerminalSetupState) {
+fn unwind_terminal_setup(out: &mut impl io::Write, state: &TerminalSetupState) -> io::Result<()> {
+    let mut result = Ok(());
+    // One failure must not stop the remaining modes from being undone.
     for action in terminal_cleanup_actions(state) {
-        match action {
+        result = result.and(match action {
             TerminalCleanupAction::PopKeyboardEnhancement => {
-                let _ = execute!(stdout, PopKeyboardEnhancementFlags);
+                execute!(out, PopKeyboardEnhancementFlags)
             }
-            TerminalCleanupAction::DisableBracketedPaste => {
-                let _ = execute!(stdout, DisableBracketedPaste);
-            }
-            TerminalCleanupAction::EnableLineWrap => {
-                let _ = execute!(stdout, EnableLineWrap);
-            }
-            TerminalCleanupAction::LeaveAlternateScreen => {
-                let _ = execute!(stdout, LeaveAlternateScreen);
-            }
-            TerminalCleanupAction::DisableRawMode => {
-                let _ = disable_raw_mode();
-            }
-        }
+            TerminalCleanupAction::DisableBracketedPaste => execute!(out, DisableBracketedPaste),
+            TerminalCleanupAction::EnableLineWrap => execute!(out, EnableLineWrap),
+            TerminalCleanupAction::LeaveAlternateScreen => execute!(out, LeaveAlternateScreen),
+            TerminalCleanupAction::DisableRawMode => disable_raw_mode(),
+        });
     }
+    result
 }
 
 #[cfg(feature = "terminal-frontend")]
@@ -7827,20 +7799,20 @@ fn setup_terminal() -> Result<UiTerminalSession> {
     // failed write can be partial, so cleanup must conservatively undo it.
     state.alternate_screen_entered = true;
     if let Err(error) = execute!(stdout, EnterAlternateScreen) {
-        unwind_terminal_setup(&mut stdout, &state);
+        let _ = unwind_terminal_setup(&mut stdout, &state);
         return Err(error.into());
     }
 
     state.line_wrap_disabled = true;
     if let Err(error) = execute!(stdout, DisableLineWrap) {
-        unwind_terminal_setup(&mut stdout, &state);
+        let _ = unwind_terminal_setup(&mut stdout, &state);
         return Err(error.into());
     }
 
     let keyboard_enhancement_supported = match supports_keyboard_enhancement() {
         Ok(supported) => supported,
         Err(error) => {
-            unwind_terminal_setup(&mut stdout, &state);
+            let _ = unwind_terminal_setup(&mut stdout, &state);
             return Err(error.into());
         }
     };
@@ -7853,14 +7825,14 @@ fn setup_terminal() -> Result<UiTerminalSession> {
                     | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
             )
         ) {
-            unwind_terminal_setup(&mut stdout, &state);
+            let _ = unwind_terminal_setup(&mut stdout, &state);
             return Err(error.into());
         }
     }
 
     state.bracketed_paste_enabled = true;
     if let Err(error) = execute!(stdout, EnableBracketedPaste) {
-        unwind_terminal_setup(&mut stdout, &state);
+        let _ = unwind_terminal_setup(&mut stdout, &state);
         return Err(error.into());
     }
 
@@ -7869,7 +7841,7 @@ fn setup_terminal() -> Result<UiTerminalSession> {
         Ok(terminal) => Ok(UiTerminalSession { terminal, state }),
         Err(error) => {
             let mut stdout = io::stdout();
-            unwind_terminal_setup(&mut stdout, &state);
+            let _ = unwind_terminal_setup(&mut stdout, &state);
             Err(error.into())
         }
     }
@@ -7976,17 +7948,11 @@ fn is_in_git_dir(path: &Path) -> bool {
 fn run_git_remote_operation(
     repo_root: &Path,
     operation: GitRemoteOperation,
-    credentials: Option<(String, String)>,
+    credentials: Option<GitHttpCredentials>,
 ) -> Result<String> {
-    match (operation, credentials) {
-        (GitRemoteOperation::Push, Some((username, password))) => {
-            git_push_current_branch_with_http_auth(repo_root, &username, &password)
-        }
-        (GitRemoteOperation::Pull, Some((username, password))) => {
-            git_pull_current_branch_with_http_auth(repo_root, &username, &password)
-        }
-        (GitRemoteOperation::Push, None) => git_push_current_branch_repo(repo_root),
-        (GitRemoteOperation::Pull, None) => git_pull_current_branch_repo(repo_root),
+    match operation {
+        GitRemoteOperation::Push => git_push_current_branch_repo(repo_root, credentials.as_ref()),
+        GitRemoteOperation::Pull => git_pull_current_branch_repo(repo_root, credentials.as_ref()),
     }
 }
 
@@ -8193,39 +8159,8 @@ fn find_literal_matches(buffer: &Buffer, needle: &str) -> Vec<(usize, usize)> {
 
 #[cfg(feature = "terminal-frontend")]
 fn restore_terminal(mut session: UiTerminalSession) -> Result<()> {
-    let mut first_error = None;
-
-    if session.state.keyboard_enhancement_pushed
-        && let Err(error) = execute!(session.terminal.backend_mut(), PopKeyboardEnhancementFlags)
-        && first_error.is_none()
-    {
-        first_error = Some(error);
-    }
-    if session.state.line_wrap_disabled
-        && let Err(error) = execute!(session.terminal.backend_mut(), EnableLineWrap)
-        && first_error.is_none()
-    {
-        first_error = Some(error);
-    }
-    if session.state.alternate_screen_entered
-        && let Err(error) = execute!(session.terminal.backend_mut(), LeaveAlternateScreen)
-        && first_error.is_none()
-    {
-        first_error = Some(error);
-    }
-    if let Err(error) = session.terminal.show_cursor()
-        && first_error.is_none()
-    {
-        first_error = Some(error);
-    }
-    if session.state.raw_mode_enabled
-        && let Err(error) = disable_raw_mode()
-        && first_error.is_none()
-    {
-        first_error = Some(error);
-    }
-
-    first_error.map_or(Ok(()), |error| Err(error.into()))
+    let restored = unwind_terminal_setup(session.terminal.backend_mut(), &session.state);
+    Ok(restored.and(session.terminal.show_cursor())?)
 }
 
 impl Drop for App {

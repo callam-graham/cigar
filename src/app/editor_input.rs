@@ -404,7 +404,7 @@ impl App {
                 self.open_command_prompt("M-x ".to_string());
             }
             EditorAction::SaveBuffer => {
-                let _ = self.save_current_buffer();
+                self.save_command();
             }
             EditorAction::Cut => self.cut_selection(),
             EditorAction::Copy => self.copy_selection(),

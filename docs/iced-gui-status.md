@@ -16,10 +16,9 @@ are isolated in the explicitly selected GUI package. Iced is pinned to 0.14.0
 with advanced widgets, Tokio timers, X11, Wayland, and the tiny-skia software renderer.
 A Linux desktop with a working X11 or Wayland session and system fonts is needed
 to launch. The prototype requests the system monospace font. No GPU renderer or
-GUI release artifact has been added. Forgejo CI and the terminal release workflow
-validate the GUI package separately (Linux tests/build and Windows GNU cross-build),
-but only the terminal executable is packaged and published. Cross-building does
-not establish that the GUI launches or behaves correctly on Windows.
+GUI release artifact has been added. CI validates the GUI package separately
+(Linux tests/build and Windows GNU cross-build), but only the terminal
+executable is packaged. Cross-building does not establish that the GUI launches or behaves correctly on Windows.
 
 The dependency graph was checked with `cargo tree --locked -p cigar-gui -e normal`:
 the GUI's direct core dependency disables default features, and the resulting graph
@@ -342,14 +341,14 @@ Do not advance packaging or release gates until both platforms pass execution.
 
 ## Pipeline review (2026-09-26)
 
-- Forgejo CI and terminal release validation now run explicit terminal and GUI
+- CI and terminal release validation now run explicit terminal and GUI
   package checks. The GUI runs Linux all-target checks, 36 unit tests, a Linux
   build, and a Windows GNU cross-build; terminal package tests, release builds,
   Debian validation and published artifacts retain their existing scope.
 - Local Linux checks/builds passed for both packages (427 terminal tests passed,
   12 ignored; 36 GUI tests passed). Windows cross-build could not be reproduced
   on this host: the Rust target installed, but `x86_64-w64-mingw32-gcc` is absent.
-  Forgejo installs `gcc-mingw-w64-x86-64` for that build. Windows execution and
+  CI installs `gcc-mingw-w64-x86-64` for that build. Windows execution and
   graphical interaction remain unverified.
 
 ## Split and mode presentation pass (2026-09-26)

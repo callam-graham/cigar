@@ -33,7 +33,7 @@ sed "s/@VERSION@/$version/" "$template" > "$stage/PKGBUILD"
 install -m 0755 "$binary" "$stage/cigar"
 install -m 0644 "$root/LICENSE" "$stage/LICENSE"
 
-# makepkg intentionally refuses to run as root. Forgejo's container jobs run as
+# makepkg intentionally refuses to run as root. Container CI jobs often run as
 # root, so hand the isolated staging directory to the standard unprivileged user.
 if [ "$(id -u)" -eq 0 ]; then
     command -v runuser >/dev/null 2>&1 || {

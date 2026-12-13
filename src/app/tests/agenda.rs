@@ -55,6 +55,13 @@ fn agenda_path_for(home: &Path) -> PathBuf {
     home.join("Notes").join("agenda.md")
 }
 
+fn configure_categories(app: &mut App, dir: &Path, categories: &str) {
+    let config = dir.join("keybindings");
+    fs::write(&config, format!("agenda-categories = {categories}\n")).unwrap();
+    app.keybindings_config_path = Some(config);
+    app.reload_user_config();
+}
+
 // Existing task-action tests use the global view so fixed due dates remain visible.
 fn open_global_agenda(app: &mut App) {
     app.open_agenda_command();
@@ -118,6 +125,7 @@ fn agenda_capture_writes_markdown_task_with_selection_link() {
     fs::write(&source, "alpha\nbeta\n").expect("write source");
 
     let mut app = App::new().expect("app");
+    configure_categories(&mut app, &home, "General, Home");
     app.editor.current_mut().path = Some(source.clone());
     app.editor.current_mut().text = Rope::from_str("alpha\nbeta\n");
     app.editor.current_mut().set_primary_selection(0, 5);
@@ -260,6 +268,7 @@ fn leader_k_starts_agenda_capture() {
 #[test]
 fn agenda_category_accepts_typed_tab_and_pointer_choices() {
     use crate::frontend::{FrontendCommand, FrontendController};
+    let dir = unique_tmp_dir();
     for choice in ["typed", "tab", "pointer"] {
         let mut app = App::new().unwrap();
         app.pending_agenda = Some(PendingAgendaState::Capture(PendingAgendaCapture {
@@ -270,7 +279,8 @@ fn agenda_category_accepts_typed_tab_and_pointer_choices() {
             link: None,
         }));
         app.focus = Focus::Minibuffer(MinibufferMode::AgendaCaptureCategory);
-        let expected = crate::app::agenda::agenda_categories()[1].to_string();
+        configure_categories(&mut app, &dir, "General, Errands");
+        let expected = "Errands".to_string();
         if choice == "typed" {
             app.minibuffer.set_input(expected.to_lowercase());
             app.refresh_candidates(MinibufferMode::AgendaCaptureCategory);
@@ -295,6 +305,7 @@ fn agenda_category_accepts_typed_tab_and_pointer_choices() {
             Focus::Minibuffer(MinibufferMode::AgendaCapturePriority)
         );
     }
+    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -497,6 +508,7 @@ fn agenda_edit_prompts_update_underlying_markdown() {
     .expect("write agenda");
 
     let mut app = App::new().expect("app");
+    configure_categories(&mut app, &home, "General, Work");
     open_global_agenda(&mut app);
 
     app.handle_key(key(Key::Char('e'), KeyModifiers::NONE));
@@ -885,5 +897,94 @@ fn agenda_weekly_toggle_navigation_and_edits_preserve_task_origins() {
     app.handle_key(key(Key::Enter, KeyModifiers::NONE));
     assert_eq!(app.editor.current().path.as_deref(), Some(path.as_path()));
     assert_eq!(app.editor.current().line_col().0, 0);
+    let _ = fs::remove_dir_all(home);
+}
+
+#[test]
+fn agenda_changes_follow_a_task_that_moved_and_keep_everything_else() {
+    let _lock = lock_agenda_env();
+    let home = unique_tmp_dir();
+    let path = home.join("agenda.md");
+    let _guard = set_agenda_path(&path);
+    let task = "- [ ] Pay bill | due:2026-03-19 | note:keep me | category:Home\r\n";
+    fs::write(&path, task).unwrap();
+
+    let mut app = App::new().unwrap();
+    configure_categories(&mut app, &home, "Home, Work");
+    open_global_agenda(&mut app);
+
+    // Something else adds a task above the displayed one.
+    fs::write(&path, format!("# Tasks\r\n- [ ] Other\r\n{task}")).unwrap();
+    app.handle_key(key(Key::Char('t'), KeyModifiers::NONE));
+    let done = task.replace("[ ]", "[x]");
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        format!("# Tasks\r\n- [ ] Other\r\n{done}")
+    );
+    app.handle_key(key(Key::Char('t'), KeyModifiers::NONE));
+
+    app.handle_key(key(Key::Char('c'), KeyModifiers::NONE));
+    app.minibuffer.input = "Work".to_string();
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        format!(
+            "# Tasks\r\n- [ ] Other\r\n{}",
+            task.replace("Home", "Work")
+        )
+    );
+    let _ = fs::remove_dir_all(home);
+}
+
+#[test]
+fn agenda_refuses_to_change_a_task_that_is_gone() {
+    let _lock = lock_agenda_env();
+    let home = unique_tmp_dir();
+    let path = home.join("agenda.md");
+    let _guard = set_agenda_path(&path);
+    fs::write(&path, "- [ ] Displayed\n").unwrap();
+    let mut app = App::new().unwrap();
+    open_global_agenda(&mut app);
+
+    fs::write(&path, "- [ ] Different task\n").unwrap();
+    app.handle_key(key(Key::Char('t'), KeyModifiers::NONE));
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "- [ ] Different task\n"
+    );
+    assert!(app.status.contains("refresh"), "{}", app.status);
+
+    app.handle_key(key(Key::Char('e'), KeyModifiers::NONE));
+    app.minibuffer.input = "Renamed".to_string();
+    app.handle_key(key(Key::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "- [ ] Different task\n"
+    );
+    assert_eq!(app.focus, Focus::Editor);
+    let _ = fs::remove_dir_all(home);
+}
+
+#[test]
+fn agenda_never_overwrites_external_changes_with_unsaved_edits() {
+    let _lock = lock_agenda_env();
+    let home = unique_tmp_dir();
+    let path = home.join("agenda.md");
+    let _guard = set_agenda_path(&path);
+    fs::write(&path, "- [ ] Task\n").unwrap();
+    let mut app = App::new().unwrap();
+    app.open_path(&path).unwrap();
+    open_global_agenda(&mut app);
+
+    let index = app.editor.find_buffer_by_path(&path).unwrap();
+    app.editor.buffers[index].replace_text("- [ ] Task\nunsaved\n", true);
+    fs::write(&path, "- [ ] Task\nfrom elsewhere\n").unwrap();
+    app.handle_key(key(Key::Char('t'), KeyModifiers::NONE));
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "- [ ] Task\nfrom elsewhere\n"
+    );
+    assert!(app.status.contains("changed on disk"), "{}", app.status);
+    assert!(app.editor.buffers[index].dirty);
     let _ = fs::remove_dir_all(home);
 }

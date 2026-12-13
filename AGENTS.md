@@ -13,8 +13,10 @@ an existing terminal frontend. The architecture is split into:
 
 ## Entry Point
 - `src/main.rs`
-- Preserves the terminal CLI (`--health`, `--git-askpass`, and initial path) and
-  starts `cigar_core::App` from the library.
+- Preserves the terminal CLI (`--health` and initial path) and starts
+  `cigar_core::App` from the library.
+- Doubles as `GIT_ASKPASS`: when `CIGAR_GIT_ORIGIN` is set, the only argument is
+  Git's prompt. `askpass_response` answers only for that `scheme://host[:port]`.
 
 ## Crate and frontend boundary
 - `src/lib.rs` is the real `cigar_core` library target. It exposes editor state,
@@ -24,8 +26,8 @@ an existing terminal frontend. The architecture is split into:
 - The terminal frontend is the production frontend. `crates/cigar-gui` is an
   isolated Iced 0.14.0 custom-widget prototype; see `docs/iced-gui-plan.md` and
   `docs/iced-gui-status.md` for implemented behavior and remaining gates.
-  Forgejo CI and terminal release validation test/build the GUI on Linux and
-  cross-build it for Windows GNU, but do not publish it. Do not add GUI release
+  GitHub Actions CI (`.github/workflows/ci.yml`) tests/builds the GUI on Linux and
+  cross-builds it for Windows GNU, but does not publish anything. Do not add GUI release
   artifacts until a real Linux and Windows GUI target is implemented and verified.
 - GUI viewport state lives in `crates/cigar-gui/src/viewport.rs`: per-buffer
   logical windows, bounded visible-line limits, fractional wheel scrolling, and
@@ -93,9 +95,31 @@ High-level orchestration of editor behavior.
   - regex-based dired filtering via minibuffer, with live updates while typing, a persistent status-bar indicator, and `Esc` restoration of the prior filter
   - file operations (mark/copy/cut/paste/delete)
   - dired toggles (dotfiles/details), with dotfiles hidden by default and toggle state persisted for the editor session
-  - dired goto-leader destination mapping
   - dired visit history (breadcrumb trail) used by `Backspace`
   - `FileSystem` trait + real filesystem implementation.
+
+- `src/app/user_config.rs`
+- Dired goto destinations (`key = directory` lines) and agenda categories
+  (`agenda-categories = First, Second`), parsed from `~/.config/cigar/keybindings`.
+  Nothing else is user-configurable. The file is reread each time the goto popup
+  or a category prompt opens; invalid lines are reported in the popup. A missing
+  file binds only `h` to home and offers only the `General` category.
+- Tests never read the real config: set `App::keybindings_config_path` explicitly.
+
+- `src/app/saving.rs`, `src/file_io.rs`
+- All buffer saves and reloads. `write_file` replaces files atomically through a
+  temporary sibling (in place for hard links, other owners and unwritable
+  directories). `Buffer::disk` is the last known disk state; `changed_on_disk`
+  compares metadata first and contents only when that differs.
+- `save_command` (Ctrl+S) prompts on an external change. `save_current_buffer` is
+  for non-interactive callers and fails instead. Both report through `App::status`.
+- Finished Git operations call `reload_unmodified_buffers`; buffers with unsaved
+  edits are never replaced. Reloads are ordinary undoable edits.
+
+- `src/app/crash.rs`
+- `App::run` catches panics: the terminal is restored, panic messages from all
+  threads are printed afterwards, and modified text buffers are copied to
+  `$XDG_STATE_HOME/cigar/recovered` (default `~/.local/state`).
 
 - `src/app/editor_input.rs`
 - Keyboard input handling for editor mode, leader keys, dired goto-leader, and minibuffer key handling.
@@ -138,10 +162,9 @@ High-level orchestration of editor behavior.
     in-memory buffer text
   - mapping of diff ops onto a sparse `line -> GutterMark` map
     (`Added` / `Modified` / `Deleted`)
-- Identical leading/trailing lines are trimmed before diffing. This is required for
-  correctness, not just speed: `git_status::diff_lines` degrades to
-  "delete everything, insert everything" once `old.len() * new.len() > 200_000`,
-  which would otherwise mark every line of any file over a few hundred lines.
+- Identical leading/trailing lines are trimmed before diffing, for speed.
+  `git_status::diff_lines` is a real Myers diff at any size; hunk stage, unstage
+  and discard depend on it keeping separate edits separate.
 - Contains no `App` state so it can run on a background worker; the app schedules it
   and receives results via `AppEvent::GitGutterReady`.
 
@@ -253,6 +276,12 @@ Ratatui rendering layer.
 - Text buffers can render line numbers in three modes: `none` (default), `relative`, or `absolute`.
 - Consult-line paints the selected candidate's full visible text row with the theme selection background while the picker is active. Accept/cancel removes the preview highlight.
 - Cursor centering is reapplied after the next active-pane measurement so closing a picker centers against the expanded editor surface. PageUp/PageDown keep their half-page movement and center the resulting cursor, clamped to document edges.
+- `draw` finishes with `neutralize_control_characters` over the whole frame, so file
+  contents and names can never send escape sequences to the terminal. Each control
+  character occupies one cell; `text_metrics::char_width` must agree.
+- The status box title shows `App::status`, the only place messages and errors appear.
+- Popups are clipped to the frame and LSP annotations past the last line are skipped;
+  `overlays_fit_every_terminal_size` draws them at small sizes.
 - Terminal redraws hide the hardware cursor before painting changed cells to avoid exposing transient drawing positions.
 - Text buffers can render a two-column git change gutter between the line-number gutter and the text, driven entirely by `App::has_git_gutter` / `App::git_gutter_row_marks`.
 - Terminal buffers render a scrollback row selection by repainting the selection background over the already-drawn rows, and suppress the terminal cursor while scrollback is active.
@@ -372,6 +401,7 @@ Syntax highlighting engine.
   Explicit candidate navigation (including frontend pointer choice) wins on Enter
   for category/priority prompts; blank unchosen categories stay unset, and blank
   category edits clear the field.
+- Data-loss, crash and credential regressions: `src/app/tests/data_safety.rs`.
 - Git gutter diff-mapping unit tests: `src/app/git_gutter.rs`.
 - Terminal screen/key-encoding unit tests: `src/app/terminal.rs`.
 - LSP worker/process tests: `src/lsp/client/tests.rs`, using a mock server subprocess for delayed/failed initialization, ordered synchronization, independent requests, restart cancellation, reaping and editor responsiveness. App tests use immediate domain-result hooks for deterministic stale-origin checks.
@@ -489,6 +519,7 @@ Syntax highlighting engine.
   - `Up` on first row goes to last row.
   - `Down` on last row goes to first row.
 - Marking via `Space` toggles mark and advances to next row when possible.
+- `RealFileSystem` refuses to copy or move a directory into itself (symlinks resolved). Moves fall back to copy-and-delete only across devices.
 - File operations requiring confirmation are confirmation-gated in minibuffer (`y/n`), including delete and archive.
 - `Ctrl+V` clears staged dired file clipboard for both copy and cut flows after paste.
 - Dired records a crumb (directory + selected entry) on every successful directory change, capped at `DIRED_HISTORY_LIMIT`. `Backspace` pops the trail, restores the remembered selection, and skips directories that no longer exist. Stepping back never pushes a crumb, so the trail cannot ping-pong; route new directory changes through `open_dired` so they are recorded.
@@ -496,9 +527,11 @@ Syntax highlighting engine.
 - Dired creation refreshes with the newly created file or directory selected.
 - `Ctrl+Alt+Z` / `M-x comment-current-line` toggles a file-type-aware comment on the current text line.
 - `Enter` on image files launches `feh`; `Enter` on video files launches `mpv`; on Linux `Enter` on PDF files launches `evince`; missing programs surface an error in the status line.
-- Dired goto leader paths that depend on home should be derived from `$HOME` (e.g. `g t` -> `~/Projects/project`).
+- Dired goto directories come only from the user's config file; never hardcode machine-specific paths.
 - Text buffers show a cursor-anchored LSP completion popup, inline diagnostics, and dim inlay hints when the active server supports them.
-- Git status `/` searches commit messages across all refs on a background worker and displays up to 100 reusable `Log Search` rows. Stash rows support preview, confirmed apply/pop/drop, and confirmed branch-from-stash.
+- Git status `/` searches commit messages across all refs on a background worker and displays up to 100 reusable `Log Search` rows. Stash rows support preview, confirmed apply/pop/drop, and confirmed branch-from-stash. Apply and pop run `git stash --index`, so untracked files and the reflog survive. Hunk operations refuse files that are not UTF-8 and paths that are, or pass through, symlinks.
+- Git mutations that touch the worktree or create commits run the `git` CLI through `git_command`; gix is for reads and index edits. Discard restores the staged version (`git restore`), or cleans an untracked path, and refuses anything containing another repository. Commits run hooks, honour signing settings and keep merge parents.
+- Agenda changes find the task by content (`locate_agenda_task`), never by line number alone, and rewrite only the changed field. They refuse when the task is gone, or when `agenda.md` changed on disk under unsaved edits.
 - The editor maintains both an internal text clipboard and OS clipboard commands (`copy-to-system-clipboard`, `paste-from-system-clipboard`).
 
 ## AI Contributor Checklist

@@ -1,11 +1,11 @@
 use anyhow::{Result, anyhow};
 use gix::bstr::{BString, ByteSlice};
-use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog};
-use gix::refs::{FullName, Target};
+use gix::refs::FullName;
 use gix::status::Item;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use super::App;
 use crate::editor::{Buffer, GitChangeKind, GitStatusRow, GitTarget, MajorMode};
@@ -15,7 +15,6 @@ struct StashEntry {
     index: usize,
     name: String,
     stash_oid: gix::hash::ObjectId,
-    previous_oid: gix::hash::ObjectId,
 }
 
 #[derive(Clone, Debug)]
@@ -53,6 +52,7 @@ const DEFERRED_SECTIONS: [&str; 5] = [
 
 const LOG_SEARCH_LIMIT: usize = 100;
 
+#[cfg(test)]
 pub(crate) fn status_snapshot(path: &Path) -> Result<GitStatusSnapshot> {
     status_snapshot_with_sections(path, &HashSet::new())
 }
@@ -618,80 +618,118 @@ pub(crate) fn unstage_path(repo_root: &Path, rel_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Drops the unstaged changes to one path, or removes it if it is untracked. Git
+/// does the work because it never writes or deletes through a symlink.
 pub(crate) fn discard_path(repo_root: &Path, rel_path: &Path) -> Result<()> {
-    let repo = gix::discover(repo_root)?;
-    if let Some(head_entry) = head_entry_for_path(&repo, rel_path)? {
-        restore_head_entry_to_worktree(&repo, rel_path, &head_entry)?;
-    } else {
-        let full_path = repo_root.join(rel_path);
-        remove_worktree_path(&full_path)?;
+    let full_path = repo_root.join(rel_path);
+    if contains_git_repository(&full_path)? {
+        return Err(anyhow!(
+            "{} contains another Git repository; delete it from dired if you mean to",
+            rel_path.display()
+        ));
     }
-
+    let repo = gix::discover(repo_root)?;
+    let index = repo.index_or_empty()?;
+    let rel_bstr = repo_relative_bstring(rel_path);
+    let stages = index
+        .entries()
+        .iter()
+        .filter(|entry| entry.path(&index) == rel_bstr.as_slice())
+        .map(|entry| entry.stage())
+        .collect::<Vec<_>>();
+    let args: &[&str] = if stages.is_empty() {
+        if full_path.symlink_metadata().is_err() {
+            return Err(anyhow!("{} no longer exists", rel_path.display()));
+        }
+        &["clean", "--quiet", "--force", "-d"]
+    } else if stages.contains(&gix::index::entry::Stage::Unconflicted) {
+        &["restore", "--worktree"]
+    } else {
+        // A conflicted path has no single staged version to go back to.
+        &["restore", "--worktree", "--source=HEAD"]
+    };
+    let output = git_command(repo_root)
+        .arg("--literal-pathspecs")
+        .args(args)
+        .arg("--")
+        .arg(rel_path)
+        .output()?;
+    git_output_result(output, args, String::new())?;
     Ok(())
 }
 
+/// Whether `path` is, or holds at any depth, the worktree of another repository.
+fn contains_git_repository(path: &Path) -> Result<bool> {
+    match path.symlink_metadata() {
+        Ok(metadata) if metadata.is_dir() => {}
+        _ => return Ok(false),
+    }
+    if path.join(".git").symlink_metadata().is_ok() {
+        return Ok(true);
+    }
+    for entry in std::fs::read_dir(path)? {
+        if contains_git_repository(&entry?.path())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) fn commit_repo(repo_root: &Path, message: &str) -> Result<gix::hash::ObjectId> {
-    let repo = gix::discover(repo_root)?;
-    let index = repo.index_or_empty()?;
-    let tree_id = write_tree_from_index(&repo, &index)?;
-    let head_tree_id = repo.head_tree_id_or_empty()?.detach();
-    if tree_id == head_tree_id {
+    // Concluding a merge is a commit even when it changes no files.
+    let merging = gix::discover(repo_root)?
+        .git_dir()
+        .join("MERGE_HEAD")
+        .exists();
+    if !merging && !has_staged_changes(repo_root)? {
         return Err(anyhow!("No staged changes to commit"));
     }
-
-    let parents = repo
-        .head_id()
-        .map(|id| vec![id.detach()])
-        .unwrap_or_default();
-    let commit_id = repo.commit("HEAD", message, tree_id, parents)?.detach();
-    Ok(commit_id)
+    run_git_commit(repo_root, &[], message)
 }
 
 pub(crate) fn amend_head_commit_repo(
     repo_root: &Path,
     message: &str,
 ) -> Result<gix::hash::ObjectId> {
-    let repo = gix::discover(repo_root)?;
-    let head_commit = repo
-        .head_commit()
-        .map_err(|_| anyhow!("Amend requires an existing HEAD commit"))?;
-    let head_tree_id = head_commit.tree_id()?.detach();
-    let head_summary = head_commit
-        .message()?
-        .summary()
-        .to_str_lossy()
-        .trim()
-        .to_string();
-    let index = repo.index_or_empty()?;
-    let tree_id = write_tree_from_index(&repo, &index)?;
-    if tree_id == head_tree_id && message.trim() == head_summary {
+    if message.trim() == head_commit_message(repo_root)?.trim() && !has_staged_changes(repo_root)? {
         return Err(anyhow!("No staged changes or message change to amend"));
     }
+    run_git_commit(repo_root, &["--amend"], message)
+}
 
-    let parents = head_commit
-        .parent_ids()
-        .map(|id| id.detach())
-        .collect::<Vec<_>>();
-    let commit = repo.new_commit(message, tree_id, parents)?;
-    let commit_id = commit.id;
-    let head_ref: FullName = match repo.head_name()? {
-        Some(name) => name,
-        None => "HEAD".try_into()?,
-    };
-    repo.edit_reference(RefEdit {
-        change: Change::Update {
-            log: LogChange {
-                mode: RefLog::AndReference,
-                force_create_reflog: false,
-                message: format!("commit (amend): {}", message.trim()).into(),
-            },
-            expected: PreviousValue::MustExistAndMatch(Target::Object(head_commit.id)),
-            new: Target::Object(commit_id),
-        },
-        name: head_ref,
-        deref: false,
-    })?;
-    Ok(commit_id)
+fn has_staged_changes(repo_root: &Path) -> Result<bool> {
+    let args = ["diff", "--cached", "--quiet"];
+    let output = git_command(repo_root).args(args).output()?;
+    match output.status.code() {
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        _ => git_output_result(output, &args, String::new()).map(|_| false),
+    }
+}
+
+/// Commits through Git so that merge parents, hooks, signing and the original
+/// author of an amended commit are all respected.
+fn run_git_commit(
+    repo_root: &Path,
+    extra_args: &[&str],
+    message: &str,
+) -> Result<gix::hash::ObjectId> {
+    let mut args = vec!["commit", "--quiet", "--cleanup=whitespace", "--file=-"];
+    args.extend(extra_args);
+    let mut child = git_command(repo_root)
+        .args(&args)
+        // A terminal passphrase prompt would draw over the editor.
+        .env_remove("GPG_TTY")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // If Git stopped early, its own error below is the useful one.
+        let _ = stdin.write_all(message.as_bytes());
+    }
+    git_output_result(child.wait_with_output()?, &args, String::new())?;
+    Ok(gix::discover(repo_root)?.head_id()?.detach())
 }
 
 pub(crate) fn head_commit_message(repo_root: &Path) -> Result<String> {
@@ -787,139 +825,158 @@ pub(crate) fn merge_branch_repo(repo_root: &Path, name: &str) -> Result<String> 
     )
 }
 
-pub(crate) fn push_current_branch_repo(repo_root: &Path) -> Result<String> {
-    run_git_cli(repo_root, &["push"], "Pushed current branch".to_string())
-}
-
-pub(crate) fn push_current_branch_with_http_auth(
+pub(crate) fn push_current_branch_repo(
     repo_root: &Path,
-    username: &str,
-    password: &str,
+    credentials: Option<&GitHttpCredentials>,
 ) -> Result<String> {
     run_git_cli_with_http_auth(
         repo_root,
         &["push"],
         "Pushed current branch".to_string(),
-        username,
-        password,
+        credentials,
     )
 }
 
-pub(crate) fn pull_current_branch_repo(repo_root: &Path) -> Result<String> {
-    run_git_cli(
-        repo_root,
-        &["pull", "--ff-only"],
-        "Pulled current branch".to_string(),
-    )
-}
-
-pub(crate) fn pull_current_branch_with_http_auth(
+pub(crate) fn pull_current_branch_repo(
     repo_root: &Path,
-    username: &str,
-    password: &str,
+    credentials: Option<&GitHttpCredentials>,
 ) -> Result<String> {
     run_git_cli_with_http_auth(
         repo_root,
         &["pull", "--ff-only"],
         "Pulled current branch".to_string(),
-        username,
-        password,
+        credentials,
     )
 }
 
-pub(crate) fn has_http_remote(repo_root: &Path) -> Result<bool> {
-    let output = Command::new("git")
-        .args(["config", "--get-regexp", r"^remote\..*\.(url|pushurl)$"])
-        .current_dir(repo_root)
-        .output()?;
-    if !output.status.success() {
-        return Ok(false);
-    }
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| line.split_once(char::is_whitespace).map(|(_, url)| url.trim()))
-        .any(|url| matches!(url.to_ascii_lowercase().as_str(), value if value.starts_with("http://") || value.starts_with("https://"))))
+/// Credentials typed for one server. They reach Git only through
+/// [`askpass_response`], which checks which server is asking.
+#[derive(Clone)]
+pub(crate) struct GitHttpCredentials {
+    pub origin: String,
+    pub username: String,
+    pub password: String,
 }
 
-pub(crate) fn stash_push_repo(
+/// The `scheme://host[:port]` that a push or pull of the current branch will
+/// contact, or `None` when that remote does not use HTTP(S).
+pub(crate) fn http_remote_origin(
     repo_root: &Path,
-    message: Option<&str>,
-) -> Result<gix::hash::ObjectId> {
-    let repo = gix::discover(repo_root)?;
-    let head_id = repo
-        .head_id()
-        .map(|id| id.detach())
-        .map_err(|_| anyhow!("Stash requires an existing HEAD commit"))?;
-    let head_tree_id = repo.head_tree_id()?.detach();
-    let index = repo.index_or_empty()?;
-    let index_tree_id = write_tree_from_index(&repo, &index)?;
-
-    let (staged_rows, unstaged_rows, _) = worktree_status_rows(&repo)?;
-    let status_rows = staged_rows.into_iter().chain(unstaged_rows);
-    let mut tracked_paths = HashSet::new();
-    let mut unstaged_tracked_paths = Vec::new();
-    for row in status_rows {
-        let GitStatusRow::File {
-            path, kind, staged, ..
-        } = row
-        else {
-            continue;
-        };
-        if !staged && matches!(kind, GitChangeKind::Untracked) {
-            continue;
-        }
-        tracked_paths.insert(path.clone());
-        if !staged {
-            unstaged_tracked_paths.push(path);
+    operation: super::GitRemoteOperation,
+) -> Result<Option<String>> {
+    let git = |args: &[&str]| -> Result<Option<String>> {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(repo_root)
+            .output()?;
+        let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        Ok((output.status.success() && !value.is_empty()).then_some(value))
+    };
+    let pushing = matches!(operation, super::GitRemoteOperation::Push);
+    let branch = git(&["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+    let mut keys = Vec::new();
+    if pushing {
+        keys.extend(
+            branch
+                .iter()
+                .map(|name| format!("branch.{name}.pushRemote")),
+        );
+        keys.push("remote.pushDefault".to_string());
+    }
+    keys.extend(branch.iter().map(|name| format!("branch.{name}.remote")));
+    let mut remote = None;
+    for key in keys {
+        remote = git(&["config", "--get", &key])?;
+        if remote.is_some() {
+            break;
         }
     }
-    if tracked_paths.is_empty() {
+    // Like Git: the only remote there is, otherwise `origin`.
+    let remote = match remote {
+        Some(remote) => remote,
+        None => git(&["remote"])?
+            .filter(|names| names.lines().count() == 1)
+            .unwrap_or_else(|| "origin".to_string()),
+    };
+    let mut args = vec!["remote", "get-url"];
+    if pushing {
+        args.push("--push");
+    }
+    args.extend(["--", &remote]);
+    // `branch.<name>.remote` may hold a URL instead of a remote's name.
+    let url = git(&args)?.unwrap_or(remote);
+    Ok(url::Url::parse(&url)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https"))
+        .map(|url| url.origin().ascii_serialization()))
+}
+
+/// Answers a `GIT_ASKPASS` prompt such as `Password for 'https://me@host': `, but
+/// only when the server asking is the one the credentials were typed for. Git
+/// also prompts for submodules and redirects, which can be on other hosts.
+pub fn askpass_response(
+    prompt: &str,
+    origin: &str,
+    username: &str,
+    password: &str,
+) -> Option<String> {
+    let asking = prompt.split_once('\'')?.1.rsplit_once('\'')?.0;
+    let asking = url::Url::parse(asking).ok()?;
+    let allowed = url::Url::parse(origin).ok()?;
+    let upgraded_to_https = allowed.scheme() == "http"
+        && asking.scheme() == "https"
+        && allowed.port().is_none()
+        && asking.port().is_none()
+        && allowed.host() == asking.host();
+    if asking.origin() != allowed.origin() && !upgraded_to_https {
+        return None;
+    }
+    let wants_username = prompt
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with("username");
+    Some(if wants_username { username } else { password }.to_string())
+}
+
+pub(crate) fn stash_push_repo(repo_root: &Path, message: Option<&str>) -> Result<()> {
+    if !has_tracked_changes(repo_root)? {
         return Err(anyhow!("No tracked changes to stash"));
     }
-
-    let mut worktree_index = gix::index::File::clone(&*index);
-    let (mut pipeline, _) = repo.filter_pipeline(None)?;
-    for rel_path in &unstaged_tracked_paths {
-        stage_path_into_index(repo_root, &mut pipeline, &mut worktree_index, rel_path)?;
+    let mut args = vec!["stash", "push", "--quiet"];
+    if let Some(message) = message.map(str::trim).filter(|value| !value.is_empty()) {
+        args.extend(["--message", message]);
     }
-    let worktree_tree_id = write_tree_from_index(&repo, &worktree_index)?;
-    if worktree_tree_id == head_tree_id && index_tree_id == head_tree_id {
-        return Err(anyhow!("No tracked changes to stash"));
-    }
+    run_git_cli(repo_root, &args, String::new())?;
+    Ok(())
+}
 
-    let branch = super::helpers::detect_git_branch(repo_root);
-    let label = stash_label(&branch, message);
-    let index_commit = repo.new_commit(format!("index on {label}"), index_tree_id, [head_id])?;
-    let stash_commit = repo.new_commit(
-        format!("WIP on {label}"),
-        worktree_tree_id,
-        [head_id, index_commit.id],
-    )?;
-
-    update_stash_ref(&repo, stash_commit.id, &label)?;
-    reset_index_to_head(&repo, head_tree_id)?;
-    restore_tracked_paths_to_head(&repo, &tracked_paths)?;
-
-    Ok(stash_commit.id)
+fn has_tracked_changes(repo_root: &Path) -> Result<bool> {
+    let args = ["status", "--porcelain", "--untracked-files=no"];
+    let output = git_command(repo_root).args(args).output()?;
+    Ok(!git_output_result(output, &args, String::new())?.is_empty())
 }
 
 pub(crate) fn apply_stash(repo_root: &Path, index: usize) -> Result<()> {
-    let repo = gix::discover(repo_root)?;
-    ensure_repo_clean_for_stash_apply(repo_root)?;
-    let entry = stash_entry(&repo, index)?;
-    apply_stash_entry(&repo, &entry)?;
+    check_stash_applies_here(repo_root, index)?;
+    // Git restores the untracked files and index state that a stash can hold.
+    run_git_cli(
+        repo_root,
+        &["stash", "apply", "--index", &format!("stash@{{{index}}}")],
+        format!("Applied stash@{{{index}}}"),
+    )?;
     Ok(())
 }
 
 pub(crate) fn pop_stash(repo_root: &Path, index: usize) -> Result<()> {
-    let repo = gix::discover(repo_root)?;
-    ensure_repo_clean_for_stash_apply(repo_root)?;
-    let entry = stash_entry(&repo, index)?;
-    if entry.index != 0 {
+    if index != 0 {
         return Err(anyhow!("Only stash@{{0}} pop is supported right now"));
     }
-    apply_stash_entry(&repo, &entry)?;
-    drop_top_stash(&repo, &entry)?;
+    check_stash_applies_here(repo_root, index)?;
+    run_git_cli(
+        repo_root,
+        &["stash", "pop", "--index", &format!("stash@{{{index}}}")],
+        format!("Popped stash@{{{index}}}"),
+    )?;
     Ok(())
 }
 
@@ -1040,12 +1097,14 @@ fn tree_blob_entries(
 
 pub(crate) fn stage_hunk(repo_root: &Path, target: &GitTarget, diff_line: usize) -> Result<()> {
     let preview = diff_preview_for_target(repo_root, target)?;
+    preview.ensure_text()?;
     let GitTarget::File { path, staged, .. } = target else {
         return Err(anyhow!("Hunk staging is only available for file diffs"));
     };
     if *staged {
         return Err(anyhow!("Use `u` to unstage hunks from a staged diff"));
     }
+    ensure_regular_file(repo_root, path)?;
     let hunk = preview
         .current_hunk(diff_line)
         .ok_or_else(|| anyhow!("No diff hunk at the cursor"))?;
@@ -1061,12 +1120,14 @@ pub(crate) fn stage_hunk(repo_root: &Path, target: &GitTarget, diff_line: usize)
 
 pub(crate) fn unstage_hunk(repo_root: &Path, target: &GitTarget, diff_line: usize) -> Result<()> {
     let preview = diff_preview_for_target(repo_root, target)?;
+    preview.ensure_text()?;
     let GitTarget::File { path, staged, .. } = target else {
         return Err(anyhow!("Hunk unstaging is only available for file diffs"));
     };
     if !*staged {
         return Err(anyhow!("Use `s` to stage hunks from an unstaged diff"));
     }
+    ensure_regular_file(repo_root, path)?;
     let hunk = preview
         .current_hunk(diff_line)
         .ok_or_else(|| anyhow!("No diff hunk at the cursor"))?;
@@ -1082,12 +1143,14 @@ pub(crate) fn unstage_hunk(repo_root: &Path, target: &GitTarget, diff_line: usiz
 
 pub(crate) fn discard_hunk(repo_root: &Path, target: &GitTarget, diff_line: usize) -> Result<()> {
     let preview = diff_preview_for_target(repo_root, target)?;
+    preview.ensure_text()?;
     let GitTarget::File { path, staged, .. } = target else {
         return Err(anyhow!("Hunk discard is only available for file diffs"));
     };
     if *staged {
         return Err(anyhow!("Discarding staged hunks is not supported"));
     }
+    ensure_regular_file(repo_root, path)?;
     let hunk = preview
         .current_hunk(diff_line)
         .ok_or_else(|| anyhow!("No diff hunk at the cursor"))?;
@@ -1218,12 +1281,23 @@ struct DiffPreview {
     name: String,
     text: String,
     old_exists: bool,
+    /// Invalid UTF-8 was replaced for display.
+    lossy: bool,
     old_lines: Vec<String>,
     new_lines: Vec<String>,
     hunks: Vec<DiffHunk>,
 }
 
 impl DiffPreview {
+    /// Hunk operations rebuild the whole file from the diff's lines, so they must
+    /// not run when those lines only approximate the file's bytes.
+    fn ensure_text(&self) -> Result<()> {
+        if self.lossy {
+            return Err(anyhow!("Hunk operations need a UTF-8 file"));
+        }
+        Ok(())
+    }
+
     fn current_hunk(&self, diff_line: usize) -> Option<&DiffHunk> {
         self.hunks
             .iter()
@@ -1265,6 +1339,10 @@ fn diff_preview_for_target(repo_root: &Path, target: &GitTarget) -> Result<DiffP
                 name: format!("*git-diff:{}*", path.display()),
                 text: rendered.text,
                 old_exists: old.is_some(),
+                lossy: [&old, &new]
+                    .into_iter()
+                    .flatten()
+                    .any(|bytes| std::str::from_utf8(bytes).is_err()),
                 old_lines: rendered.old_lines,
                 new_lines: rendered.new_lines,
                 hunks: rendered.hunks,
@@ -1277,6 +1355,7 @@ fn diff_preview_for_target(repo_root: &Path, target: &GitTarget) -> Result<DiffP
                 name: format!("*git-diff:stash@{{{index}}}*"),
                 text: diff,
                 old_exists: false,
+                lossy: false,
                 old_lines: Vec::new(),
                 new_lines: Vec::new(),
                 hunks: Vec::new(),
@@ -1289,6 +1368,7 @@ fn diff_preview_for_target(repo_root: &Path, target: &GitTarget) -> Result<DiffP
                 name: format!("*git-diff:commit:{}*", entry.short_id),
                 text: diff,
                 old_exists: false,
+                lossy: false,
                 old_lines: Vec::new(),
                 new_lines: Vec::new(),
                 hunks: Vec::new(),
@@ -1402,7 +1482,6 @@ fn list_stashes(repo: &gix::Repository) -> Result<Vec<StashEntry>> {
             index,
             name: message,
             stash_oid: line.new_oid,
-            previous_oid: line.previous_oid,
         });
     }
     Ok(entries)
@@ -1613,11 +1692,17 @@ fn stash_entry(repo: &gix::Repository, index: usize) -> Result<StashEntry> {
         .ok_or_else(|| anyhow!("stash@{{{index}}} not found"))
 }
 
+fn git_command(repo_root: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.current_dir(repo_root);
+    // Tests must not run the developer's hooks or sign with their key.
+    #[cfg(test)]
+    command.env("GIT_CONFIG_GLOBAL", "/dev/null");
+    command
+}
+
 fn run_git_cli(repo_root: &Path, args: &[&str], success_message: String) -> Result<String> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(repo_root)
-        .output()?;
+    let output = git_command(repo_root).args(args).output()?;
     git_output_result(output, args, success_message)
 }
 
@@ -1625,9 +1710,11 @@ fn run_git_cli_with_http_auth(
     repo_root: &Path,
     args: &[&str],
     success_message: String,
-    username: &str,
-    password: &str,
+    credentials: Option<&GitHttpCredentials>,
 ) -> Result<String> {
+    let Some(credentials) = credentials else {
+        return run_git_cli(repo_root, args, success_message);
+    };
     let askpass = std::env::current_exe()?;
     let output = Command::new("git")
         .args(args)
@@ -1635,8 +1722,9 @@ fn run_git_cli_with_http_auth(
         .env("GIT_ASKPASS", askpass)
         .env("GIT_ASKPASS_REQUIRE", "force")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("CIGAR_GIT_USERNAME", username)
-        .env("CIGAR_GIT_PASSWORD", password)
+        .env("CIGAR_GIT_ORIGIN", &credentials.origin)
+        .env("CIGAR_GIT_USERNAME", &credentials.username)
+        .env("CIGAR_GIT_PASSWORD", &credentials.password)
         .output()?;
     git_output_result(output, args, success_message)
 }
@@ -1667,24 +1755,6 @@ fn git_output_result(
             }
         ))
     }
-}
-
-fn write_tree_from_index(
-    repo: &gix::Repository,
-    index: &gix::index::File,
-) -> Result<gix::hash::ObjectId> {
-    let mut editor = repo.empty_tree().edit()?;
-    for entry in index.entries() {
-        if entry.stage() != gix::index::entry::Stage::Unconflicted {
-            return Err(anyhow!("Conflicted index entries are not supported yet"));
-        }
-        let mode = entry
-            .mode
-            .to_tree_entry_mode()
-            .ok_or_else(|| anyhow!("Unsupported index entry mode for {}", entry.path(index)))?;
-        editor.upsert(entry.path(index), mode.kind(), entry.id)?;
-    }
-    Ok(editor.write()?.detach())
 }
 
 fn first_actionable_row(rows: &[GitStatusRow], collapsed_sections: &HashSet<String>) -> usize {
@@ -1767,6 +1837,31 @@ fn write_index_text(repo_root: &Path, rel_path: &Path, content: Option<Vec<u8>>)
 
     clear_index_extensions(&mut index);
     index.write(Default::default())?;
+    Ok(())
+}
+
+/// Hunk operations write text, so they only make sense for regular files. A
+/// symlink anywhere along the path would redirect them to another file, possibly
+/// outside the repository.
+fn ensure_regular_file(repo_root: &Path, rel_path: &Path) -> Result<()> {
+    let mut path = repo_root.to_path_buf();
+    let mut through_symlink = false;
+    for component in rel_path.components() {
+        path.push(component);
+        through_symlink |= path
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.is_symlink());
+    }
+    let repo = gix::discover(repo_root)?;
+    let index = repo.index_or_empty()?;
+    let tracked_symlink = index
+        .entry_by_path(repo_relative_bstring(rel_path).as_ref())
+        .is_some_and(|entry| entry.mode == gix::index::entry::Mode::SYMLINK);
+    if through_symlink || tracked_symlink {
+        return Err(anyhow!(
+            "Hunk operations do not work on symlinks; use the whole file instead"
+        ));
+    }
     Ok(())
 }
 
@@ -1970,13 +2065,6 @@ fn repo_has_changes(repo_root: &Path) -> Result<bool> {
     Ok(iter.next().transpose()?.is_some())
 }
 
-fn stash_label(branch: &Option<String>, message: Option<&str>) -> String {
-    match message.map(str::trim).filter(|value| !value.is_empty()) {
-        Some(message) => message.to_string(),
-        None => format!("{} worktree state", branch.as_deref().unwrap_or("detached")),
-    }
-}
-
 struct RenderedDiff {
     text: String,
     old_lines: Vec<String>,
@@ -2081,48 +2169,36 @@ pub(crate) enum DiffOp {
     Insert(String),
 }
 
+/// Line diff using Git's own default algorithm, so separate edits stay separate
+/// however long the file is.
 pub(crate) fn diff_lines(old: &[String], new: &[String]) -> Vec<DiffOp> {
-    if old.len().saturating_mul(new.len()) > 200_000 {
-        let mut ops = old.iter().cloned().map(DiffOp::Delete).collect::<Vec<_>>();
-        ops.extend(new.iter().cloned().map(DiffOp::Insert));
-        return ops;
-    }
+    use gix::diff::blob::{Algorithm, diff, intern::InternedInput};
 
-    let mut lcs = vec![vec![0usize; new.len() + 1]; old.len() + 1];
-    for i in (0..old.len()).rev() {
-        for j in (0..new.len()).rev() {
-            lcs[i][j] = if old[i] == new[j] {
-                lcs[i + 1][j + 1] + 1
-            } else {
-                lcs[i + 1][j].max(lcs[i][j + 1])
-            };
-        }
-    }
+    let mut input = InternedInput::default();
+    input.update_before(old.iter().map(String::as_str));
+    input.update_after(new.iter().map(String::as_str));
+    let mut changes = Vec::new();
+    diff(
+        Algorithm::Myers,
+        &input,
+        |before: std::ops::Range<u32>, after: std::ops::Range<u32>| {
+            changes.push((
+                before.start as usize..before.end as usize,
+                after.start as usize..after.end as usize,
+            ));
+        },
+    );
 
-    let mut i = 0;
-    let mut j = 0;
-    let mut ops = Vec::new();
-    while i < old.len() && j < new.len() {
-        if old[i] == new[j] {
-            ops.push(DiffOp::Equal(old[i].clone()));
-            i += 1;
-            j += 1;
-        } else if lcs[i + 1][j] >= lcs[i][j + 1] {
-            ops.push(DiffOp::Delete(old[i].clone()));
-            i += 1;
-        } else {
-            ops.push(DiffOp::Insert(new[j].clone()));
-            j += 1;
-        }
+    let equal = |lines: &[String]| lines.iter().cloned().map(DiffOp::Equal).collect::<Vec<_>>();
+    let mut ops = Vec::with_capacity(old.len().max(new.len()));
+    let mut old_pos = 0;
+    for (before, after) in changes {
+        ops.extend(equal(&old[old_pos..before.start]));
+        old_pos = before.end;
+        ops.extend(old[before].iter().cloned().map(DiffOp::Delete));
+        ops.extend(new[after].iter().cloned().map(DiffOp::Insert));
     }
-    while i < old.len() {
-        ops.push(DiffOp::Delete(old[i].clone()));
-        i += 1;
-    }
-    while j < new.len() {
-        ops.push(DiffOp::Insert(new[j].clone()));
-        j += 1;
-    }
+    ops.extend(equal(&old[old_pos..]));
     ops
 }
 
@@ -2219,50 +2295,6 @@ fn push_diff_line(out: &mut Vec<String>, prefix: char, line: &str) {
     }
 }
 
-fn update_stash_ref(
-    repo: &gix::Repository,
-    stash_commit_id: gix::hash::ObjectId,
-    label: &str,
-) -> Result<()> {
-    update_stash_ref_to(repo, stash_commit_id, &format!("stash: {label}"))
-}
-
-fn update_stash_ref_to(
-    repo: &gix::Repository,
-    stash_commit_id: gix::hash::ObjectId,
-    reflog_message: &str,
-) -> Result<()> {
-    let stash_ref: FullName = "refs/stash".try_into()?;
-    repo.edit_reference(RefEdit {
-        change: Change::Update {
-            log: LogChange {
-                mode: RefLog::AndReference,
-                force_create_reflog: true,
-                message: reflog_message.into(),
-            },
-            expected: PreviousValue::Any,
-            new: Target::Object(stash_commit_id),
-        },
-        name: stash_ref,
-        deref: false,
-    })?;
-    Ok(())
-}
-
-fn reset_index_to_head(repo: &gix::Repository, head_tree_id: gix::hash::ObjectId) -> Result<()> {
-    let mut index = repo.index_from_tree(&head_tree_id)?;
-    clear_index_extensions(&mut index);
-    index.write(Default::default())?;
-    Ok(())
-}
-
-fn reset_index_to_tree(repo: &gix::Repository, tree_id: gix::hash::ObjectId) -> Result<()> {
-    let mut index = repo.index_from_tree(&tree_id)?;
-    clear_index_extensions(&mut index);
-    index.write(Default::default())?;
-    Ok(())
-}
-
 fn head_entry_for_path<'repo>(
     repo: &'repo gix::Repository,
     rel_path: &Path,
@@ -2271,115 +2303,25 @@ fn head_entry_for_path<'repo>(
     Ok(tree.lookup_entry_by_path(rel_path)?)
 }
 
-fn restore_head_entry_to_worktree(
-    repo: &gix::Repository,
-    rel_path: &Path,
-    head_entry: &gix::object::tree::Entry<'_>,
-) -> Result<()> {
-    let full_path = repo
-        .workdir()
-        .ok_or_else(|| anyhow!("Repository has no worktree"))?
-        .join(rel_path);
-    if let Some(parent) = full_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    match head_entry.mode().kind() {
-        gix::object::tree::EntryKind::Blob | gix::object::tree::EntryKind::BlobExecutable => {
-            let (mut pipeline, _) = repo.filter_pipeline(None)?;
-            let blob = head_entry.object()?.into_blob();
-            let rela = repo_relative_bstring(rel_path);
-            let bytes = match pipeline.convert_to_worktree(
-                &blob.data,
-                rela.as_ref(),
-                gix::filter::plumbing::driver::apply::Delay::Forbid,
-            )? {
-                gix::filter::plumbing::pipeline::convert::ToWorktreeOutcome::Unchanged(buf)
-                | gix::filter::plumbing::pipeline::convert::ToWorktreeOutcome::Buffer(buf) => {
-                    buf.to_vec()
-                }
-                gix::filter::plumbing::pipeline::convert::ToWorktreeOutcome::Process(
-                    gix::filter::plumbing::driver::apply::MaybeDelayed::Immediate(mut read),
-                ) => {
-                    let mut out = Vec::new();
-                    std::io::copy(&mut read, &mut out)?;
-                    out
-                }
-                gix::filter::plumbing::pipeline::convert::ToWorktreeOutcome::Process(
-                    gix::filter::plumbing::driver::apply::MaybeDelayed::Delayed(_),
-                ) => return Err(anyhow!("Delayed filter output is not supported here")),
-            };
-            std::fs::write(&full_path, bytes)?;
-            set_executable_bit(&full_path, head_entry.mode().kind())?;
-        }
-        gix::object::tree::EntryKind::Link => {
-            let blob = head_entry.object()?.into_blob();
-            remove_worktree_path(&full_path)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::symlink;
-                let target =
-                    std::path::PathBuf::from(String::from_utf8_lossy(&blob.data).to_string());
-                symlink(target, &full_path)?;
-            }
-            #[cfg(not(unix))]
-            {
-                std::fs::write(&full_path, &blob.data)?;
-            }
-        }
-        _ => return Err(anyhow!("Unsupported entry kind for discard")),
-    }
-    Ok(())
-}
-
-fn restore_tracked_paths_to_head(
-    repo: &gix::Repository,
-    tracked_paths: &HashSet<PathBuf>,
-) -> Result<()> {
-    let repo_root = repo
-        .workdir()
-        .ok_or_else(|| anyhow!("Repository has no worktree"))?;
-    for rel_path in tracked_paths {
-        if let Some(head_entry) = head_entry_for_path(repo, rel_path)? {
-            restore_head_entry_to_worktree(repo, rel_path, &head_entry)?;
-        } else {
-            remove_worktree_path(&repo_root.join(rel_path))?;
-        }
-    }
-    Ok(())
-}
-
-fn apply_stash_entry(repo: &gix::Repository, entry: &StashEntry) -> Result<()> {
+fn check_stash_applies_here(repo_root: &Path, index: usize) -> Result<()> {
+    let repo = gix::discover(repo_root)?;
+    ensure_repo_clean_for_stash_apply(repo_root)?;
+    let entry = stash_entry(&repo, index)?;
     let current_head = repo
         .head_id()
         .map(|id| id.detach())
         .map_err(|_| anyhow!("Stash apply requires an existing HEAD commit"))?;
     let stash_commit = repo.find_object(entry.stash_oid)?.into_commit();
-    let mut parents = stash_commit.parent_ids();
-    let base_head = parents
+    let base_head = stash_commit
+        .parent_ids()
         .next()
         .ok_or_else(|| anyhow!("Malformed stash: missing base parent"))?
-        .detach();
-    let index_parent = parents
-        .next()
-        .ok_or_else(|| anyhow!("Malformed stash: missing index parent"))?
         .detach();
     if current_head != base_head {
         return Err(anyhow!(
             "Stash apply/pop currently requires the current HEAD to match the stash base"
         ));
     }
-
-    let worktree_tree_id = stash_commit.tree_id()?.detach();
-    let index_tree_id = repo
-        .find_object(index_parent)?
-        .into_commit()
-        .tree_id()?
-        .detach();
-
-    reset_index_to_tree(repo, index_tree_id)?;
-    let paths = union_tree_paths(repo, base_head, worktree_tree_id)?;
-    restore_paths_to_tree(repo, worktree_tree_id, &paths)?;
     Ok(())
 }
 
@@ -2415,34 +2357,6 @@ fn tree_paths(repo: &gix::Repository, tree_id: gix::hash::ObjectId) -> Result<Ha
         .collect())
 }
 
-fn restore_paths_to_tree(
-    repo: &gix::Repository,
-    tree_id: gix::hash::ObjectId,
-    paths: &HashSet<PathBuf>,
-) -> Result<()> {
-    let repo_root = repo
-        .workdir()
-        .ok_or_else(|| anyhow!("Repository has no worktree"))?;
-    let tree = repo.find_object(tree_id)?.into_tree();
-    for rel_path in paths {
-        if let Some(entry) = tree.lookup_entry_by_path(rel_path)? {
-            restore_head_entry_to_worktree(repo, rel_path, &entry)?;
-        } else {
-            remove_worktree_path(&repo_root.join(rel_path))?;
-        }
-    }
-    Ok(())
-}
-
-fn drop_top_stash(repo: &gix::Repository, entry: &StashEntry) -> Result<()> {
-    if entry.previous_oid.is_null() {
-        repo.find_reference("refs/stash")?.delete()?;
-        return Ok(());
-    }
-    update_stash_ref_to(repo, entry.previous_oid, "pop")?;
-    Ok(())
-}
-
 fn checkout_branch_ref(
     repo: &gix::Repository,
     branch_ref: &FullName,
@@ -2475,26 +2389,6 @@ fn remove_worktree_path(path: &Path) -> Result<()> {
         std::fs::remove_dir_all(path)?;
     } else {
         std::fs::remove_file(path)?;
-    }
-    Ok(())
-}
-
-fn set_executable_bit(path: &Path, kind: gix::object::tree::EntryKind) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(path)?.permissions();
-        let mode = if matches!(kind, gix::object::tree::EntryKind::BlobExecutable) {
-            0o755
-        } else {
-            0o644
-        };
-        perms.set_mode(mode);
-        std::fs::set_permissions(path, perms)?;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (path, kind);
     }
     Ok(())
 }

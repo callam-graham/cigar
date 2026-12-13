@@ -1,10 +1,11 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::Result;
 use ropey::Rope;
+
+use crate::file_io::DiskSnapshot;
 
 /// Name of the single shared keybinding-manual buffer.
 pub const KEYBINDINGS_BUFFER_NAME: &str = "*keybindings*";
@@ -319,6 +320,8 @@ pub struct Buffer {
     /// or edit invalidates the goal automatically, instead of every call site
     /// having to remember to clear it.
     goal_col: Option<(usize, usize)>,
+    /// What this buffer last read from or wrote to its file.
+    pub(crate) disk: Option<DiskSnapshot>,
 }
 
 impl Buffer {
@@ -343,6 +346,7 @@ impl Buffer {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             goal_col: self.goal_col,
+            disk: None,
         }
     }
 
@@ -366,11 +370,12 @@ impl Buffer {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             goal_col: None,
+            disk: None,
         }
     }
 
     pub fn from_path(id: usize, path: PathBuf) -> Result<Self> {
-        let content = fs::read_to_string(&path)?;
+        let (disk, text) = DiskSnapshot::read(&path)?;
         let name = path
             .file_name()
             .and_then(|v| v.to_str())
@@ -381,7 +386,7 @@ impl Buffer {
             name,
             path: Some(path),
             major_mode: MajorMode::Text,
-            text: Rope::from_str(&content),
+            text,
             cursor: 0,
             secondary_cursors: Vec::new(),
             selection_anchor: None,
@@ -393,6 +398,7 @@ impl Buffer {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             goal_col: None,
+            disk: Some(disk),
         })
     }
 
@@ -419,6 +425,7 @@ impl Buffer {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             goal_col: None,
+            disk: None,
         }
     }
 
@@ -444,6 +451,7 @@ impl Buffer {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             goal_col: None,
+            disk: None,
         }
     }
 
@@ -470,6 +478,7 @@ impl Buffer {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             goal_col: None,
+            disk: None,
         }
     }
 
@@ -495,6 +504,7 @@ impl Buffer {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             goal_col: None,
+            disk: None,
         }
     }
 
@@ -528,6 +538,7 @@ impl Buffer {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             goal_col: None,
+            disk: None,
         }
     }
 
@@ -565,6 +576,7 @@ impl Buffer {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             goal_col: None,
+            disk: None,
         }
     }
 
@@ -605,6 +617,7 @@ impl Buffer {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             goal_col: None,
+            disk: None,
         }
     }
 
@@ -641,6 +654,7 @@ impl Buffer {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             goal_col: None,
+            disk: None,
         }
     }
 
@@ -711,9 +725,9 @@ impl Buffer {
         self.redo_stack.clear();
     }
 
-    pub(crate) fn replace_text_as_edit(&mut self, text: &str) {
+    pub(crate) fn replace_text_as_edit(&mut self, text: Rope) {
         self.record_undo_snapshot();
-        self.text = Rope::from_str(text);
+        self.text = text;
         self.cursor = self.cursor.min(self.text.len_chars());
         self.clear_selection();
         self.clear_secondary_cursors();
@@ -1042,7 +1056,8 @@ impl Buffer {
         let mut indentation = IndentationInference::new(&source, preferred_indent_unit);
         let positions = self.sorted_unique_cursors();
         let old_primary = self.cursor;
-        let mut delta = 0usize;
+        let mut delta = 0isize;
+        let mut replaced_to = 0usize;
         let mut new_primary = old_primary;
         let mut new_secondary = Vec::new();
 
@@ -1053,8 +1068,16 @@ impl Buffer {
                 None
             };
             let edit = newline_insert(&source, pos, context, markdown_lists);
-            let start = edit.start + delta;
-            let end = edit.end + delta;
+            if edit.start < replaced_to {
+                // A previous cursor already replaced this whole line.
+                if pos == old_primary {
+                    new_primary = new_secondary.pop().unwrap_or(new_primary);
+                }
+                continue;
+            }
+            replaced_to = edit.end;
+            let start = edit.start.saturating_add_signed(delta);
+            let end = edit.end.saturating_add_signed(delta);
             self.text.remove(start..end);
             self.text.insert(start, &edit.insert);
             let new_pos = start + edit.cursor_offset;
@@ -1063,8 +1086,8 @@ impl Buffer {
             } else {
                 new_secondary.push(new_pos);
             }
-            let removed_len = edit.end.saturating_sub(edit.start);
-            delta += edit.insert.chars().count().saturating_sub(removed_len);
+            // Ending a bullet list removes more than it inserts.
+            delta += edit.insert.chars().count() as isize - (edit.end - edit.start) as isize;
         }
 
         self.finish_multi_cursor_edit(new_primary, new_secondary);
@@ -3140,6 +3163,32 @@ mod tests {
         b.insert_newline_with_smart_indent(false, None, true);
         assert_eq!(b.text.to_string(), "\n");
         assert_eq!(b.cursor, 1);
+    }
+
+    /// Ending a list removes text, so later cursors move backwards.
+    #[test]
+    fn multi_cursor_markdown_newline_ends_several_lists() {
+        for (source, cursors, expected) in [
+            ("- \n- ", vec![2, 5], "\n\n"),
+            ("- \n- \nimportant\n", vec![2, 5], "\n\nimportant\n"),
+            // Two cursors in one empty bullet end it once.
+            ("- \nimportant\n", vec![1, 2], "\nimportant\n"),
+            ("- \n- item\n", vec![2, 9], "\n- item\n- \n"),
+        ] {
+            for primary in 0..cursors.len() {
+                let mut buffer = Buffer::empty_for_path(1, "list.md".into());
+                buffer.replace_text(source, false);
+                let mut secondary = cursors.clone();
+                buffer.cursor = secondary.remove(primary);
+                buffer.secondary_cursors = secondary;
+                buffer.secondary_selection_anchors = vec![None];
+                buffer.insert_newline_with_smart_indent(true, None, true);
+                assert_eq!(buffer.text, expected, "{source:?}");
+                assert!(buffer.cursor <= buffer.text.len_chars());
+                buffer.undo();
+                assert_eq!(buffer.text, source);
+            }
+        }
     }
 
     #[test]

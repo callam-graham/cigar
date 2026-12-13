@@ -4,7 +4,6 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use crate::keys::{Key, KeyModifiers, KeyPress};
 use anyhow::Result;
 use flate2::Compression;
 use flate2::read::GzDecoder;
@@ -168,22 +167,8 @@ impl FileSystem for RealFileSystem {
     }
 
     fn copy_path_recursive(&self, source: &Path, destination: &Path) -> io::Result<()> {
-        if source.is_dir() {
-            fs::create_dir_all(destination)?;
-            for entry in fs::read_dir(source)? {
-                let entry = entry?;
-                let src = entry.path();
-                let dst = destination.join(entry.file_name());
-                self.copy_path_recursive(&src, &dst)?;
-            }
-            Ok(())
-        } else {
-            if let Some(parent) = destination.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::copy(source, destination)?;
-            Ok(())
-        }
+        ensure_outside(&fs::canonicalize(source)?, destination)?;
+        copy_tree(source, destination)
     }
 
     fn remove_path_recursive(&self, path: &Path) -> io::Result<()> {
@@ -195,15 +180,19 @@ impl FileSystem for RealFileSystem {
     }
 
     fn move_path(&self, source: &Path, destination: &Path) -> io::Result<()> {
+        // A symlink itself can move into the directory it points to.
+        if !source.symlink_metadata()?.is_symlink() {
+            ensure_outside(&fs::canonicalize(source)?, destination)?;
+        }
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent)?;
         }
         match fs::rename(source, destination) {
-            Ok(()) => Ok(()),
-            Err(_) => {
+            Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
                 self.copy_path_recursive(source, destination)?;
                 self.remove_path_recursive(source)
             }
+            result => result,
         }
     }
 
@@ -225,6 +214,39 @@ impl FileSystem for RealFileSystem {
     fn path_exists(&self, path: &Path) -> bool {
         path.exists()
     }
+}
+
+/// Fails if `destination` is `source` or inside it, where a recursive copy would
+/// keep finding the files it had just written. `source` must be canonical.
+fn ensure_outside(source: &Path, destination: &Path) -> io::Result<()> {
+    // The destination does not exist yet, so resolve the part of it that does.
+    let inside = destination
+        .ancestors()
+        .find_map(|path| fs::canonicalize(path).ok())
+        .is_some_and(|existing| existing.starts_with(source));
+    if inside {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot put a directory inside itself",
+        ));
+    }
+    Ok(())
+}
+
+fn copy_tree(source: &Path, destination: &Path) -> io::Result<()> {
+    if source.is_dir() {
+        fs::create_dir_all(destination)?;
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            copy_tree(&entry.path(), &destination.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::copy(source, destination)?;
+    Ok(())
 }
 
 pub fn build_rows(entries: &[DiredEntry], show_details: bool) -> Vec<DiredRow> {
@@ -455,7 +477,7 @@ fn duplicate_destination(fs: &dyn FileSystem, source: &Path, target_dir: &Path) 
 }
 
 #[cfg(windows)]
-fn home_dir() -> Option<PathBuf> {
+pub(super) fn home_dir() -> Option<PathBuf> {
     std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
         .or_else(|| {
@@ -466,43 +488,8 @@ fn home_dir() -> Option<PathBuf> {
 }
 
 #[cfg(not(windows))]
-fn home_dir() -> Option<PathBuf> {
+pub(super) fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
-}
-
-pub fn goto_destination_from_key(key: KeyPress) -> Option<Option<PathBuf>> {
-    let home = home_dir();
-    match (key.code, key.modifiers) {
-        #[cfg(windows)]
-        (Key::Char('h'), _) => Some(home),
-        #[cfg(not(windows))]
-        (Key::Char('.'), _) => Some(home.map(|p| p.join(".dotfiles"))),
-        #[cfg(not(windows))]
-        (Key::Char('p'), _) => Some(home.map(|p| p.join("Projects"))),
-        #[cfg(not(windows))]
-        (Key::Char('d'), _) => Some(home.map(|p| p.join("Documents"))),
-        #[cfg(not(windows))]
-        (Key::Char('o'), _) => Some(home.map(|p| p.join("Documents/Obsidian"))),
-        #[cfg(not(windows))]
-        (Key::Char('h'), _) => Some(home),
-        #[cfg(not(windows))]
-        (Key::Char('s'), _) => Some(Some(PathBuf::from("/mnt/ssd1"))),
-        #[cfg(not(windows))]
-        (Key::Char('n'), _) => Some(home.map(|p| p.join("Documents").join("Notes"))),
-        #[cfg(not(windows))]
-        (Key::Char(ch), m) if m.contains(KeyModifiers::SHIFT) && ch.eq_ignore_ascii_case(&'n') => {
-            Some(Some(PathBuf::from("/mnt/data1")))
-        }
-        #[cfg(not(windows))]
-        (Key::Char(ch), m) if m.contains(KeyModifiers::SHIFT) && ch.eq_ignore_ascii_case(&'d') => {
-            Some(home.map(|p| p.join("Downloads")))
-        }
-        #[cfg(not(windows))]
-        (Key::Char('c'), _) => Some(home.map(|p| p.join("Projects/cigar"))),
-        #[cfg(not(windows))]
-        (Key::Char('t'), _) => Some(home.map(|p| p.join("Projects/project"))),
-        _ => None,
-    }
 }
 
 fn archive_relative_paths(paths: &[PathBuf], cwd: &Path) -> Vec<PathBuf> {
@@ -1302,11 +1289,6 @@ impl App {
         };
     }
 
-    pub(super) fn start_dired_goto_leader(&mut self) {
-        self.pending_input = PendingInput::DiredGoto;
-        self.status_info("Dired goto: press target key");
-    }
-
     pub(super) fn open_dired_filter_prompt(&mut self) {
         let Some(_) = self.current_dired_state() else {
             return;
@@ -1360,27 +1342,6 @@ impl App {
             .and(self.dired_filter_query.as_deref())
     }
 
-    pub(super) fn dired_goto_from_leader_key(&mut self, key: KeyPress) {
-        if key.code == Key::Esc {
-            self.status_warn("Dired goto cancelled");
-            return;
-        }
-
-        let Some(target) = goto_destination_from_key(key) else {
-            self.status_warn("Unknown dired goto key");
-            return;
-        };
-        let Some(target) = target else {
-            self.status_error("Home directory is not available");
-            return;
-        };
-        if !self.fs.path_exists(&target) {
-            self.status_warn(format!("Path does not exist: {}", target.display()));
-            return;
-        }
-        let _ = self.open_dired(target, true);
-    }
-
     pub(super) fn dired_copy_entries(&mut self) {
         let paths = self.dired_selected_paths();
         if paths.is_empty() {
@@ -1424,6 +1385,7 @@ impl App {
             let filesystem = RealFileSystem;
             let mut ok = 0usize;
             let mut skipped = 0usize;
+            let mut problem = String::new();
             for source in sources {
                 let Some(name) = source.file_name() else {
                     skipped += 1;
@@ -1443,15 +1405,19 @@ impl App {
                     }
                     FileClipboardMode::Cut => filesystem.move_path(&source, &destination),
                 };
-                if result.is_ok() {
-                    ok += 1;
-                } else {
-                    skipped += 1;
+                match result {
+                    Ok(()) => ok += 1,
+                    Err(err) => {
+                        skipped += 1;
+                        problem = format!(": {err}");
+                    }
                 }
             }
             Ok(match mode {
-                FileClipboardMode::Copy => format!("Copied {ok} entries ({skipped} skipped)"),
-                FileClipboardMode::Cut => format!("Moved {ok} entries ({skipped} skipped)"),
+                FileClipboardMode::Copy => {
+                    format!("Copied {ok} entries ({skipped} skipped{problem})")
+                }
+                FileClipboardMode::Cut => format!("Moved {ok} entries ({skipped} skipped{problem})"),
             })
         });
     }
@@ -1845,37 +1811,5 @@ mod tests {
         );
         state.replace_entries(Vec::new());
         assert_eq!(state.details_name_width(), 0);
-    }
-
-    #[test]
-    fn goto_destination_mapping_resolves_known_keys() {
-        #[cfg(windows)]
-        let event = KeyPress::new(Key::Char('h'), KeyModifiers::NONE);
-        #[cfg(not(windows))]
-        let event = KeyPress::new(Key::Char('s'), KeyModifiers::NONE);
-
-        let target = goto_destination_from_key(event)
-            .expect("known key")
-            .expect("resolved path");
-
-        #[cfg(windows)]
-        assert!(target.is_absolute());
-        #[cfg(not(windows))]
-        assert_eq!(target, PathBuf::from("/mnt/ssd1"));
-    }
-
-    #[test]
-    #[cfg(not(windows))]
-    fn goto_destination_mapping_uses_notes_and_shift_n_on_linux() {
-        let home = std::env::var_os("HOME").map(PathBuf::from).expect("home");
-        let notes = goto_destination_from_key(KeyPress::new(Key::Char('n'), KeyModifiers::NONE))
-            .expect("notes key")
-            .expect("notes path");
-        let nvme = goto_destination_from_key(KeyPress::new(Key::Char('N'), KeyModifiers::SHIFT))
-            .expect("nvme key")
-            .expect("nvme path");
-
-        assert_eq!(notes, home.join("Documents").join("Notes"));
-        assert_eq!(nvme, PathBuf::from("/mnt/data1"));
     }
 }

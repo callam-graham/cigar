@@ -255,6 +255,7 @@ impl MinibufferController {
             | MinibufferMode::ConfirmCreateNote
             | MinibufferMode::ConfirmGitOperation
             | MinibufferMode::ConfirmGitStageAll
+            | MinibufferMode::ConfirmSaveConflict
             | MinibufferMode::ConfirmQuitSave
             | MinibufferMode::ConfirmQuitTerminal
             | MinibufferMode::ConfirmKillBufferSave
@@ -338,6 +339,8 @@ impl MinibufferController {
                 .copied()
                 .map(|pos| {
                     let buffer = app.editor.current();
+                    // Text after the mark may have been deleted since.
+                    let pos = pos.min(buffer.text.len_chars());
                     let line_idx = buffer.text.char_to_line(pos);
                     let mut text = buffer.text.line(line_idx).to_string();
                     if text.ends_with('\n') {
@@ -368,6 +371,7 @@ impl MinibufferController {
             | MinibufferMode::ConfirmCreateAgenda
             | MinibufferMode::ConfirmGitOperation
             | MinibufferMode::ConfirmGitStageAll
+            | MinibufferMode::ConfirmSaveConflict
             | MinibufferMode::ConfirmQuitSave
             | MinibufferMode::ConfirmQuitTerminal
             | MinibufferMode::ConfirmKillBufferSave

@@ -597,8 +597,8 @@ fn multi_cursor_lines(app: &mut App) {
 }
 
 fn save_buffer(app: &mut App) {
-    let _ = app.save_current_buffer();
     app.focus = Focus::Editor;
+    app.save_command();
 }
 
 fn lsp_health(app: &mut App) {

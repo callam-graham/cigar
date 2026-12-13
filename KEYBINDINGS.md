@@ -3,6 +3,8 @@
 ## Core
 - `Ctrl+Q`: Quit (prompts for unsaved buffers)
 - `Ctrl+S`: Save current buffer
+  - If the file changed on disk since it was opened, a prompt offers `y` overwrite, `r` reload (undoable) or `n` cancel
+  - The result, including any failure, is shown in the status box title
 - `Ctrl+X` / `Ctrl+C` / `Ctrl+V`: Cut / copy / paste
 - `M-x copy-to-system-clipboard`: Copy the current selection (or the whole buffer when nothing is selected) to the OS clipboard
 - `M-x paste-from-system-clipboard`: Paste from the OS clipboard at point
@@ -105,20 +107,18 @@ Page movement also centers the cursor in dired, agenda, git status/diff/blame, a
 - `z`: Archive marked entries (or current entry) into a `.zip` file with confirmation
 - `Shift+Z`: Archive marked entries (or current entry) into a `.tar.gz` file with confirmation
 - `g`: Dired goto leader popup
-  - On Windows:
-  - `g h`: home directory
-  - On Linux:
-  - `g .`: `~/.dotfiles`
-  - `g p`: `~/Projects`
-  - `g d`: `~/Documents`
-  - `g n`: `~/Documents/Notes`
-  - `g o`: `~/Documents/Obsidian`
-  - `g h`: `~`
-  - `g s`: `/mnt/ssd1`
-  - `g Shift+N`: `/mnt/data1`
-  - `g Shift+D`: `~/Downloads`
-  - `g c`: `~/Projects/cigar`
-  - `g t`: `~/Projects/project`
+  - Directories come from `~/.config/cigar/keybindings` (`%USERPROFILE%\.config\cigar\keybindings` on Windows), one `key = directory` per line:
+
+    ```text
+    # Lines starting with # are comments. Keys are single, case-sensitive characters.
+    h = ~
+    d = ~/Documents
+    D = ~/Downloads
+    ```
+
+  - Directories must be absolute or start with `~/`
+  - The file is reread each time the popup opens; invalid lines are listed in the popup
+  - Without the file, only `g h` (home directory) is bound
 - Only one dired buffer is kept open at a time (opening another reuses it)
 - The visit trail records every directory change (entering, parent, goto), holds the last 64, and is not rewound by stepping back
 - Dired shows a preview pane on the right for the highlighted file or directory contents
@@ -132,12 +132,19 @@ Page movement also centers the cursor in dired, agenda, git status/diff/blame, a
 - Global view lists all pending tasks grouped by category, including undated tasks and tasks due outside the displayed week
 - The chosen view and displayed week survive refreshes, task edits and reopening the agenda buffer
 - Refreshing agenda (`g`) rebuilds the summary from pending tasks in `agenda.md`
+- If a task was changed or removed in the file since the summary was built, toggling or editing it is refused until a refresh
 - Toggling a task done keeps it visible in the current summary until refresh/reopen or a view change
 - `Up` / `Down` / `PageUp` / `PageDown`: Move between agenda rows
 - `Enter`: Open `agenda.md` at the selected task
 - `t`: Toggle selected task between done and pending
 - `d`: Edit due date via calendar popup (`Backspace` clears it)
 - `c`: Edit category
+  - Categories come from one line in `~/.config/cigar/keybindings`; without it only `General` is offered:
+
+    ```text
+    agenda-categories = General, Errands, Work
+    ```
+
 - `e`: Edit description
 - `l`: Follow the task link, if present
 - `g`: Refresh the agenda summary
@@ -194,7 +201,7 @@ status line shows `SCROLLBACK`.
 - `n` / `p`: Jump to the next / previous visible section
 - `s`: Stage the current item, or confirm staging all unstaged paths from the `Unstaged` section header
 - `u`: Unstage the current file item, or confirm applying the selected stash row
-- `k`: Discard the current file item, with confirmation
+- `k`: Discard the current file item, with confirmation. Staged changes are kept; untracked files are deleted, but never a directory containing another Git repository
 - `c`: Start a commit flow
 - `Shift+C`: Open the git commit actions popup
 - `A`: Amend `HEAD` from the selected latest commit row

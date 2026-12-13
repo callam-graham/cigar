@@ -627,7 +627,7 @@ fn hint_request_range_clamps_at_the_buffer_edges() {
     assert_eq!(app.hint_request_range((5, 8), 3), (0, 3));
 }
 
-fn run_git(dir: &Path, args: &[&str]) {
+pub(super) fn run_git(dir: &Path, args: &[&str]) {
     let status = Command::new("git")
         .args([
             "-c",
@@ -644,7 +644,7 @@ fn run_git(dir: &Path, args: &[&str]) {
     assert!(status.success(), "git {:?} failed", args);
 }
 
-fn init_committed_repo() -> PathBuf {
+pub(super) fn init_committed_repo() -> PathBuf {
     let dir = unique_tmp_dir();
     run_git(&dir, &["init", "-q"]);
     run_git(&dir, &["config", "user.name", "Cigar Test"]);
@@ -836,7 +836,7 @@ fn init_tracking_repo_with_local_ahead_commit() -> PathBuf {
     dir
 }
 
-fn init_tracking_repo_pair() -> (PathBuf, PathBuf) {
+pub(super) fn init_tracking_repo_pair() -> (PathBuf, PathBuf) {
     let dir = unique_tmp_dir();
     let remote = unique_tmp_dir();
     run_git(&remote, &["init", "--bare", "-q"]);
@@ -1181,7 +1181,7 @@ fn git_status_z_stashes_tracked_change() {
         .expect("git stash log");
     assert_eq!(
         String::from_utf8_lossy(&stash.stdout).trim(),
-        "WIP on shelve tracked"
+        "On master: shelve tracked"
     );
     assert!(
         app.editor
@@ -2079,7 +2079,7 @@ fn git_status_http_push_prompts_for_masked_credentials_and_can_cancel() {
     );
     assert!(app.minibuffer.prompt.contains("HTTP username"));
 
-    for ch in "callam".chars() {
+    for ch in "user".chars() {
         app.handle_key(key(Key::Char(ch), KeyModifiers::NONE));
     }
     app.handle_key(key(Key::Enter, KeyModifiers::NONE));

@@ -8,7 +8,8 @@ Cigar 1.3.3 has one repository and two Cargo targets:
   integration boundary.
 - `cigar` is the existing terminal binary. It consumes `cigar_core` and retains
   terminal setup, Crossterm/Ratatui rendering, embedded PTYs, keybindings, and
-  the `--help`, `--version`, `--health`, `--git-askpass`, and initial-path CLI behavior.
+  the `--help`, `--version`, `--health`, and initial-path CLI behavior. Git also
+  runs it as `GIT_ASKPASS` to answer HTTP credential prompts.
 
 Build and test the terminal editor with:
 

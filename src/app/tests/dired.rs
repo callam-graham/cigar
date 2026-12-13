@@ -912,43 +912,40 @@ fn dired_goto_missing_target_keeps_buffer_and_sets_error_status() {
     let mut app = App::new_with_initial_path(Some(home.clone())).expect("app");
     let before = app.editor.current().path.clone();
 
-    let missing = [
-        (
-            key(Key::Char('.'), KeyModifiers::NONE),
-            home.join(".dotfiles"),
-        ),
-        (
-            key(Key::Char('o'), KeyModifiers::NONE),
-            home.join("Documents/Obsidian"),
-        ),
-        (
-            key(Key::Char('D'), KeyModifiers::SHIFT),
-            home.join("Downloads"),
-        ),
-        (
-            key(Key::Char('t'), KeyModifiers::NONE),
-            home.join("Projects/project"),
-        ),
-        (
-            key(Key::Char('n'), KeyModifiers::NONE),
-            PathBuf::from("/mnt/data1"),
-        ),
-        (
-            key(Key::Char('s'), KeyModifiers::NONE),
-            PathBuf::from("/mnt/ssd1"),
-        ),
-    ]
-    .into_iter()
-    .find(|(_, path)| !path.exists());
-
-    let Some((goto_key, _)) = missing else {
-        return;
-    };
+    let tmp = unique_tmp_dir();
+    let config = tmp.join("keybindings");
+    let missing = tmp.join("missing");
+    fs::write(&config, format!("m = {}\n", missing.display())).expect("write config");
+    app.keybindings_config_path = Some(config);
 
     app.handle_key(key(Key::Char('g'), KeyModifiers::NONE));
-    app.handle_key(goto_key);
+    app.handle_key(key(Key::Char('m'), KeyModifiers::NONE));
     assert_eq!(app.editor.current().path, before);
     assert!(app.status.starts_with("Path does not exist:"));
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn dired_goto_follows_the_config_file_and_picks_up_edits() {
+    let tmp = unique_tmp_dir();
+    let (first, second) = (tmp.join("first"), tmp.join("second"));
+    fs::create_dir_all(&first).expect("mkdir first");
+    fs::create_dir_all(&second).expect("mkdir second");
+    let config = tmp.join("keybindings");
+    let mut app = App::new_with_initial_path(Some(tmp.clone())).expect("app");
+    app.keybindings_config_path = Some(config.clone());
+
+    for target in [&first, &second] {
+        fs::write(&config, format!("W = {}\n", target.display())).expect("write config");
+        app.handle_key(key(Key::Char('g'), KeyModifiers::NONE));
+        assert!(
+            app.dired_goto_popup_entries()
+                .contains(&format!("W   {}", target.display()))
+        );
+        app.handle_key(key(Key::Char('W'), KeyModifiers::SHIFT));
+        assert_eq!(app.editor.current().path.as_ref(), Some(target));
+    }
+    let _ = fs::remove_dir_all(tmp);
 }
 
 #[test]

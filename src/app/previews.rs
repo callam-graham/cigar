@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io::Read;
 
 use super::*;
+use crate::file_io::DiskSnapshot;
 
 const FIND_PREVIEW_DEBOUNCE: Duration = Duration::from_millis(120);
 const FIND_PREVIEW_MAX_BYTES: u64 = 2 * 1024 * 1024;
@@ -59,7 +60,7 @@ pub(super) struct PreviewState {
     find_request: Option<FindPreviewRequest>,
     find_inflight: Option<u64>,
     // Only bounded, fully loaded text is cached, never a truncated editable file.
-    find_cache: VecDeque<(PathBuf, Rope)>,
+    find_cache: VecDeque<(PathBuf, DiskSnapshot)>,
 }
 
 impl App {
@@ -248,7 +249,8 @@ impl App {
                 .remove(index)
                 .expect("cached preview");
             let mut buffer = Buffer::empty_for_path(self.editor.alloc_id(), path.clone());
-            buffer.text = cached.1.clone();
+            buffer.text = cached.1.text().clone();
+            buffer.disk = Some(cached.1.clone());
             self.previews.find_cache.push_front(cached);
             self.install_find_preview(buffer);
             return;
@@ -332,9 +334,9 @@ impl App {
         self.previews
             .find_cache
             .retain(|(path, _)| *path != request.path);
-        self.previews
-            .find_cache
-            .push_front((request.path, buffer.text.clone()));
+        if let Some(disk) = buffer.disk.clone() {
+            self.previews.find_cache.push_front((request.path, disk));
+        }
         self.previews.find_cache.truncate(FIND_PREVIEW_CACHE_SIZE);
         self.install_find_preview(buffer);
         true
@@ -387,6 +389,7 @@ fn load_find_preview(id: usize, path: &Path) -> std::result::Result<Buffer, Stri
         let text = String::from_utf8(bytes)?;
         let mut buffer = Buffer::empty_for_path(id, path.to_path_buf());
         buffer.text = Rope::from_str(&text);
+        buffer.disk = Some(DiskSnapshot::new(&metadata, buffer.text.clone()));
         Ok(buffer)
     };
     load().map_err(|error| error.to_string())

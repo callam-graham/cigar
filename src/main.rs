@@ -1,25 +1,31 @@
 use anyhow::Result;
-use cigar_core::{App, lsp};
+use cigar_core::{App, askpass_response, lsp};
 use std::path::PathBuf;
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Git runs `GIT_ASKPASS` with the prompt as its only argument.
+    if std::env::var_os("CIGAR_GIT_ORIGIN").is_some() {
+        let prompt = args.first().map(String::as_str).unwrap_or_default();
+        let env = |name| std::env::var(name).unwrap_or_default();
+        let Some(value) = askpass_response(
+            prompt,
+            &env("CIGAR_GIT_ORIGIN"),
+            &env("CIGAR_GIT_USERNAME"),
+            &env("CIGAR_GIT_PASSWORD"),
+        ) else {
+            eprintln!("cigar: refusing to send credentials to another server: {prompt}");
+            std::process::exit(1);
+        };
+        println!("{value}");
+        return Ok(());
+    }
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         print_help();
         return Ok(());
     }
     if args.iter().any(|arg| arg == "--version" || arg == "-V") {
         println!("cigar {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
-    }
-    if args.first().is_some_and(|arg| arg == "--git-askpass") {
-        let prompt = args.get(1).map(String::as_str).unwrap_or_default();
-        let value = if prompt.to_ascii_lowercase().contains("username") {
-            std::env::var("CIGAR_GIT_USERNAME").unwrap_or_default()
-        } else {
-            std::env::var("CIGAR_GIT_PASSWORD").unwrap_or_default()
-        };
-        println!("{value}");
         return Ok(());
     }
     if args.iter().any(|arg| arg == "--health") {

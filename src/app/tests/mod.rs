@@ -118,6 +118,7 @@ fn lockfile_resolves_one_crossterm_version() {
 
 mod agenda;
 mod core;
+mod data_safety;
 mod dired;
 mod keybindings;
 mod perf;

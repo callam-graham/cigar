@@ -7,9 +7,12 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   test:
-    runs-on: linux-amd64
+    runs-on: ubuntu-latest
     container:
       image: docker.io/library/node:22-trixie
     steps:

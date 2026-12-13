@@ -10,13 +10,15 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::GutterMark;
 use crate::app::dired::{self, DiredStyleKey};
-use crate::app::git_workflow::BLAME_SEPARATOR;
+use crate::app::git_workflow::{
+    BLAME_AUTHOR_WIDTH, BLAME_COMMIT_WIDTH, BLAME_SEPARATOR, BLAME_SUMMARY_WIDTH,
+};
 use crate::app::keybindings::{
     entry_columns as keybindings_entry_columns, row_text as keybindings_row_text,
 };
 use crate::app::{App, Focus, LineNumberMode, MinibufferMode, SplitOrientation};
 use crate::editor::{AgendaRow, Buffer, GitBlameState, GitStatusRow, KeybindingsRow, MajorMode};
-use crate::text_metrics::char_col_to_screen_col;
+use crate::text_metrics::{char_col_to_screen_col, char_width, expand_tabs};
 const EDITOR_HORIZONTAL_PADDING: u16 = 1;
 
 impl From<crate::style::Color> for Color {
@@ -83,6 +85,39 @@ impl From<crate::style::StyledLine> for Line<'static> {
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
+    draw_editor(frame, app);
+    neutralize_control_characters(frame.buffer_mut());
+}
+
+/// The backend writes cell contents to the terminal as they are, so a control
+/// character from a file, file name or commit message would be executed there.
+/// Runs over the finished frame so that no widget can be missed.
+fn neutralize_control_characters(buffer: &mut ratatui::buffer::Buffer) {
+    for cell in &mut buffer.content {
+        if !cell.symbol().contains(char::is_control) {
+            continue;
+        }
+        let visible = cell
+            .symbol()
+            .chars()
+            .map(|ch| match ch {
+                '\t' => ' ',
+                '\0'..='\x1f' => char::from_u32(0x2400 + ch as u32).unwrap_or('\u{fffd}'),
+                '\x7f' => '\u{2421}',
+                ch if ch.is_control() => '\u{fffd}',
+                ch => ch,
+            })
+            .collect::<String>();
+        cell.set_symbol(&visible);
+    }
+}
+
+/// Popups keep a minimum size, which can exceed a very small terminal.
+fn popup_area(frame: &Frame, area: Rect) -> Rect {
+    area.intersection(frame.area())
+}
+
+fn draw_editor(frame: &mut Frame, app: &mut App) {
     frame.render_widget(
         Block::default().style(Style::default().bg(app.theme.ui.editor_bg.into())),
         frame.area(),
@@ -507,10 +542,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 .border_style(Style::default().fg(app.theme.ui.gutter_other.into()));
             let inner = block.inner(preview_area);
             frame.render_widget(block, preview_area);
-            let preview = Text::from(
-                app.dired_preview_text_for_buffer(buffer_idx)
-                    .unwrap_or("(preview unavailable)"),
-            );
+            let preview = app
+                .dired_preview_text_for_buffer(buffer_idx)
+                .unwrap_or("(preview unavailable)")
+                .lines()
+                .map(|line| Line::from(expand_tabs(line, 0)))
+                .collect::<Vec<_>>();
             frame.render_widget(Clear, inner);
             frame.render_widget(Paragraph::new(preview), inner);
         }
@@ -551,7 +588,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let status_style = Style::default().fg(app.theme.ui.gutter_current.into());
     let status_block = Block::default()
         .borders(Borders::ALL)
-        .title("Status")
+        .title(status_title(&app.status, status_area.width))
         .style(status_style)
         .border_style(Style::default().fg(app.theme.ui.minibuffer_annotation.into()));
     frame.render_widget(status_block, status_area);
@@ -808,6 +845,7 @@ fn draw_git_destructive_confirmation(frame: &mut Frame, app: &App, lines: &[Stri
         width,
         height,
     };
+    let area = popup_area(frame, area);
     frame.render_widget(Clear, area);
     let block = Block::default()
         .title(" Confirm destructive Git operation ")
@@ -1142,6 +1180,30 @@ fn git_status_lines(
         .collect()
 }
 
+/// The latest message belongs in the border: it stays visible without taking a
+/// row or competing with the status fields.
+fn status_title(status: &str, area_width: u16) -> String {
+    let message = status.split_whitespace().collect::<Vec<_>>().join(" ");
+    if message.is_empty() || message == "Ready" {
+        return "Status".to_string();
+    }
+    let title = format!("Status: {message}");
+    let available = usize::from(area_width.saturating_sub(2));
+    if UnicodeWidthStr::width(title.as_str()) <= available {
+        return title;
+    }
+    let mut width = 1;
+    let mut short = title
+        .chars()
+        .take_while(|ch| {
+            width += char_width(*ch);
+            width <= available
+        })
+        .collect::<String>();
+    short.push('…');
+    short
+}
+
 fn git_diff_lines(
     app: &App,
     buffer: &Buffer,
@@ -1177,7 +1239,7 @@ fn git_diff_lines(
             } else {
                 Style::default().fg(app.theme.syntax.variable.into())
             };
-            Line::from(Span::styled(text.to_string(), style.patch(row_style))).style(row_style)
+            Line::from(Span::styled(expand_tabs(text, 0), style.patch(row_style))).style(row_style)
         })
         .collect()
 }
@@ -1204,6 +1266,12 @@ fn git_blame_lines(
                 Style::default()
             };
             let columns = row.columns();
+            let text_col = BLAME_COMMIT_WIDTH
+                + 1
+                + BLAME_AUTHOR_WIDTH
+                + 1
+                + BLAME_SUMMARY_WIDTH
+                + BLAME_SEPARATOR.len();
             // The cursor row's commit is highlighted on every line it owns, so
             // `n`/`p` commit navigation shows the extent of the jump target.
             let same_commit = cursor_commit == Some(row.commit.as_str());
@@ -1241,7 +1309,7 @@ fn git_blame_lines(
                         .patch(row_style),
                 ),
                 Span::styled(
-                    columns.text,
+                    expand_tabs(&columns.text, text_col),
                     Style::default()
                         .fg(app.theme.syntax.variable.into())
                         .patch(row_style),
@@ -1354,6 +1422,7 @@ fn draw_leader_popup(frame: &mut Frame, app: &App) {
         width,
         height,
     };
+    let area = popup_area(frame, area);
     frame.render_widget(Clear, area);
     let block = Block::default()
         .title(app.leader_popup_title())
@@ -1376,8 +1445,24 @@ fn draw_leader_popup(frame: &mut Frame, app: &App) {
 }
 
 fn draw_dired_goto_popup(frame: &mut Frame, app: &App) {
-    let width = 36u16.min(frame.area().width.saturating_sub(2));
-    let height = 14u16.min(frame.area().height.saturating_sub(2));
+    let items = app
+        .dired_goto_popup_entries()
+        .into_iter()
+        .map(|line| {
+            Line::styled(
+                line,
+                Style::default().fg(app.theme.ui.gutter_current.into()),
+            )
+        })
+        .collect::<Vec<_>>();
+    let content_width = items.iter().map(Line::width).max().unwrap_or(0);
+    let width = u16::try_from(content_width + 2)
+        .unwrap_or(u16::MAX)
+        .max(36)
+        .min(frame.area().width.saturating_sub(2));
+    let height = u16::try_from(items.len() + 2)
+        .unwrap_or(u16::MAX)
+        .min(frame.area().height.saturating_sub(2));
     let area = Rect {
         x: frame
             .area()
@@ -1398,32 +1483,6 @@ fn draw_dired_goto_popup(frame: &mut Frame, app: &App) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    #[cfg(windows)]
-    let entries = ["h   home", "Esc cancel"];
-    #[cfg(not(windows))]
-    let entries = [
-        ".   ~/.dotfiles",
-        "p   ~/Projects",
-        "d   ~/Documents",
-        "o   ~/Documents/Obsidian",
-        "h   ~",
-        "s   /mnt/ssd1",
-        "n   /mnt/data1:",
-        "D   ~/Downloads",
-        "c   ~/Projects/cigar",
-        "t   /Projects/project",
-        "Esc cancel",
-    ];
-    let items = entries
-        .iter()
-        .take(inner.height as usize)
-        .map(|line| {
-            ListItem::new(Span::styled(
-                *line,
-                Style::default().fg(app.theme.ui.gutter_current.into()),
-            ))
-        })
-        .collect::<Vec<_>>();
     frame.render_widget(List::new(items), inner);
 }
 
@@ -1624,7 +1683,7 @@ fn draw_jump_labels(
             continue;
         }
         let y_off = target.line - viewport_top;
-        if y_off as u16 >= text_area.height {
+        if y_off >= usize::from(text_area.height) {
             continue;
         }
         let screen_col = char_col_to_screen_col(buffer, target.line, target.col);
@@ -1646,7 +1705,7 @@ fn draw_jump_labels(
 }
 
 fn draw_hover_overlay(frame: &mut Frame, lines: &[String]) {
-    let area = centered_rect(frame.area(), 90, 12);
+    let area = popup_area(frame, centered_rect(frame.area(), 90, 12));
     frame.render_widget(Clear, area);
     let block = Block::default().title("Hover").borders(Borders::ALL);
     let inner = block.inner(area);
@@ -1670,11 +1729,12 @@ fn draw_inline_lsp_annotations(
 ) {
     let buf = frame.buffer_mut();
     for diag in app.current_inline_diagnostics() {
-        if diag.line < viewport_top {
+        // The server may still be describing a longer, earlier version.
+        if diag.line < viewport_top || diag.line >= buffer.line_count() {
             continue;
         }
         let y_off = diag.line - viewport_top;
-        if y_off as u16 >= text_area.height {
+        if y_off >= usize::from(text_area.height) {
             continue;
         }
         let line_char_len = visible_line_char_len(buffer, diag.line);
@@ -1691,7 +1751,7 @@ fn draw_inline_lsp_annotations(
         };
         for col in start_visual.max(viewport_left)..end_visual {
             let visible_col = col - viewport_left;
-            if visible_col as u16 >= text_area.width {
+            if visible_col >= usize::from(text_area.width) {
                 break;
             }
             if let Some(cell) =
@@ -1742,11 +1802,11 @@ fn draw_inline_lsp_annotations(
     line_notes.sort_by(|a, b| a.0.cmp(&b.0));
     let mut rendered_lines = std::collections::HashSet::new();
     for (line, label, color) in line_notes {
-        if !rendered_lines.insert(line) || line < viewport_top {
+        if line < viewport_top || line >= buffer.line_count() || !rendered_lines.insert(line) {
             continue;
         }
         let y_off = line - viewport_top;
-        if y_off as u16 >= text_area.height {
+        if y_off >= usize::from(text_area.height) {
             continue;
         }
         let line_char_len = visible_line_char_len(buffer, line);
@@ -1757,7 +1817,7 @@ fn draw_inline_lsp_annotations(
         let visible_col = line_visual_end
             .saturating_sub(viewport_left)
             .saturating_add(1);
-        if visible_col as u16 >= text_area.width {
+        if visible_col >= usize::from(text_area.width) {
             continue;
         }
         buf.set_stringn(
@@ -1819,7 +1879,7 @@ fn draw_completion_popup(
     } else {
         text_area
             .y
-            .saturating_add(cursor_screen_row.saturating_sub(height.saturating_sub(1)))
+            .saturating_add(cursor_screen_row.saturating_sub(height))
     };
     let area = Rect {
         x,
@@ -1827,6 +1887,7 @@ fn draw_completion_popup(
         width,
         height,
     };
+    let area = popup_area(frame, area);
     frame.render_widget(Clear, area);
     let block = Block::default()
         .title("Completion")
@@ -1887,6 +1948,7 @@ fn draw_diagnostics_panel(frame: &mut Frame, app: &App) {
         width: 48.min(frame.area().width.saturating_sub(2)),
         height: frame.area().height.saturating_sub(3),
     };
+    let area = popup_area(frame, area);
     frame.render_widget(Clear, area);
     let block = Block::default().title("Diagnostics").borders(Borders::ALL);
     let inner = block.inner(area);
@@ -2519,6 +2581,19 @@ mod tests {
         assert!(agenda_text(&app, &rows, 0, 10_000, 3).lines.is_empty());
         assert!(agenda_text(&app, &rows, 0, usize::MAX, 3).lines.is_empty());
         assert!(agenda_text(&app, &rows, 0, 5_000, 0).lines.is_empty());
+    }
+
+    #[test]
+    fn dired_goto_popup_fits_any_window() {
+        let app = App::new().expect("app");
+        for width in 1..60 {
+            for height in 1..20 {
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal
+                    .draw(|frame| super::draw_dired_goto_popup(frame, &app))
+                    .unwrap();
+            }
+        }
     }
 
     #[test]

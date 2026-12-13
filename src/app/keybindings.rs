@@ -245,7 +245,17 @@ pub(super) const SECTIONS: &[KeybindingSection] = &[
             "Backspace restores the entry that was selected in the directory it returns to, and skips directories that were deleted.",
         ],
     ),
-    section("Dired Goto (g, then)", DIRED_GOTO_ENTRIES, &[]),
+    section(
+        "Dired Goto (g, then)",
+        &[
+            ("configured key", "Open the directory bound to that key"),
+            ("Esc", "Cancel"),
+        ],
+        &[
+            "Directories come from ~/.config/cigar/keybindings, one `key = directory` per line.",
+            "The popup lists them. Edits apply the next time it opens; without the file, h opens home.",
+        ],
+    ),
     section(
         "Agenda Mode",
         &[
@@ -264,6 +274,7 @@ pub(super) const SECTIONS: &[KeybindingSection] = &[
         ],
         &[
             "Tasks come from ~/Documents/agenda.md on Linux and ~/Notes/agenda.md on Windows.",
+            "Categories come from `agenda-categories = First, Second` in ~/.config/cigar/keybindings.",
             "Weekly view groups due tasks under Monday–Sunday headings, including empty days and a today marker.",
             "Global view lists all pending tasks by category, including undated tasks. Switching back shows the current week.",
             "Toggling a task done keeps it visible until the next refresh or view change.",
@@ -393,6 +404,7 @@ pub(super) const SECTIONS: &[KeybindingSection] = &[
         ],
         &[
             "Confirm prompts take typed answers: y/n, y/n/c, or y/n/a/c depending on the prompt.",
+            "Save prompt when the file changed on disk: y overwrites, r reloads (undoable), n cancels.",
             "Buffer-close save prompt: y saves and closes, n closes without saving, c cancels the rest.",
         ],
     ),
@@ -409,24 +421,6 @@ pub(super) const SECTIONS: &[KeybindingSection] = &[
         ],
         &["Used by the agenda due-date capture and edit flows."],
     ),
-];
-
-#[cfg(windows)]
-const DIRED_GOTO_ENTRIES: &[(&str, &str)] = &[("h", "Home directory")];
-
-#[cfg(not(windows))]
-const DIRED_GOTO_ENTRIES: &[(&str, &str)] = &[
-    ("h", "~"),
-    (".", "~/.dotfiles"),
-    ("p", "~/Projects"),
-    ("d", "~/Documents"),
-    ("n", "~/Documents/Notes"),
-    ("o", "~/Documents/Obsidian"),
-    ("c", "~/Projects/cigar"),
-    ("t", "~/Projects/project"),
-    ("s", "/mnt/ssd1"),
-    ("Shift+N", "/mnt/data1"),
-    ("Shift+D", "~/Downloads"),
 ];
 
 /// Builds every row of the manual, static sections first and the generated

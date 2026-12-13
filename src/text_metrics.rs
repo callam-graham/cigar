@@ -25,7 +25,32 @@ fn display_width(ch: char, current_col: usize) -> usize {
         let step = TAB_WIDTH - (current_col % TAB_WIDTH);
         return step.max(1);
     }
+    char_width(ch)
+}
+
+/// Control characters have no width of their own but are drawn as one visible
+/// placeholder cell (see `ui::neutralize_control_characters`).
+pub(crate) fn char_width(ch: char) -> usize {
+    if ch.is_control() {
+        return 1;
+    }
     UnicodeWidthChar::width(ch).unwrap_or(0)
+}
+
+/// Replaces tabs with spaces for text drawn from screen column `start_col`.
+pub(crate) fn expand_tabs(text: &str, start_col: usize) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut col = start_col;
+    for ch in text.chars() {
+        let width = display_width(ch, col);
+        if ch == '\t' {
+            out.extend(std::iter::repeat_n(' ', width));
+        } else {
+            out.push(ch);
+        }
+        col += width;
+    }
+    out
 }
 
 #[cfg(test)]

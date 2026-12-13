@@ -8,6 +8,7 @@ use super::*;
 use crate::editor::{
     AgendaLink, AgendaPriority, AgendaRow, AgendaState, AgendaTask, AgendaView, Buffer, MajorMode,
 };
+use crate::file_io::{DiskSnapshot, changed_on_disk, write_file};
 
 const AGENDA_FILE_NAME: &str = "agenda.md";
 
@@ -35,25 +36,22 @@ pub(super) struct PendingAgendaCapture {
 
 #[derive(Clone, Debug)]
 pub(super) struct PendingAgendaEdit {
-    pub source_line: usize,
+    /// The task as it was displayed when the edit started.
+    pub task: AgendaTask,
     pub kind: AgendaEditKind,
+}
+
+enum AgendaChange {
+    ToggleDone,
+    Description(String),
+    DueDate(Option<String>),
+    Category(String),
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct CalendarPopupState {
     pub selected: Date,
     pub today: Date,
-}
-
-pub(super) fn agenda_categories() -> &'static [&'static str] {
-    #[cfg(windows)]
-    {
-        &["General", "Meetings", "Documentation"]
-    }
-    #[cfg(not(windows))]
-    {
-        &["General", "Home", "Work"]
-    }
 }
 
 pub(super) fn agenda_priorities() -> &'static [&'static str] {
@@ -310,6 +308,8 @@ fn escape_agenda_field(value: &str) -> String {
         match ch {
             '\\' => escaped.push_str("\\\\"),
             '|' => escaped.push_str("\\|"),
+            // A task is one line; pasted text can contain breaks.
+            '\r' | '\n' => escaped.push(' '),
             _ => escaped.push(ch),
         }
     }
@@ -551,39 +551,131 @@ fn agenda_summary_text(rows: &[AgendaRow]) -> String {
     }
 }
 
-fn replace_line(text: &str, source_line: usize, replacement: &str) -> Result<String> {
-    let mut lines = text.lines().map(ToString::to_string).collect::<Vec<_>>();
-    if source_line >= lines.len() {
-        return Err(anyhow!("Agenda task is out of date"));
+/// Finds the line that now holds `task`. Lines can be added or removed after the
+/// agenda was displayed, so the remembered position is only a hint and a
+/// different task is never accepted in its place.
+fn locate_agenda_task(text: &str, task: &AgendaTask) -> Option<usize> {
+    let same = |candidate: &AgendaTask| {
+        *candidate
+            == AgendaTask {
+                source_line: candidate.source_line,
+                ..task.clone()
+            }
+    };
+    let matches = parse_agenda_tasks(text)
+        .into_iter()
+        .filter(same)
+        .map(|candidate| candidate.source_line)
+        .collect::<Vec<_>>();
+    matches
+        .iter()
+        .find(|line| **line == task.source_line)
+        .or_else(|| matches.first())
+        .copied()
+}
+
+/// Applies `change` to one task line, leaving every other line, every other
+/// field and the line endings exactly as written.
+fn change_agenda_line(text: &str, source_line: usize, change: &AgendaChange) -> String {
+    text.split_inclusive('\n')
+        .enumerate()
+        .map(|(index, line)| {
+            if index != source_line {
+                return line.to_string();
+            }
+            let body = line.trim_end_matches(['\r', '\n']);
+            let ending = &line[body.len()..];
+            format!("{}{ending}", change_agenda_task(body, change))
+        })
+        .collect()
+}
+
+fn change_agenda_task(line: &str, change: &AgendaChange) -> String {
+    // Every task line starts with `- [ ] ` or `- [x] `.
+    let (checkbox, rest) = line.split_at("- [ ] ".len());
+    if matches!(change, AgendaChange::ToggleDone) {
+        let toggled = if checkbox == "- [ ] " {
+            "- [x] "
+        } else {
+            "- [ ] "
+        };
+        return format!("{toggled}{rest}");
     }
-    lines[source_line] = replacement.to_string();
-    let mut output = lines.join("\n");
-    if text.ends_with('\n') {
-        output.push('\n');
+    let mut fields = split_agenda_fields(rest);
+    match change {
+        AgendaChange::ToggleDone => {}
+        AgendaChange::Description(description) => fields[0] = escape_agenda_field(description),
+        AgendaChange::DueDate(due) => {
+            set_agenda_field(&mut fields, "due", due.as_deref().unwrap_or("-"));
+        }
+        AgendaChange::Category(category) if category.is_empty() => {
+            set_agenda_field(&mut fields, "category", "-");
+        }
+        AgendaChange::Category(category) => set_agenda_field(&mut fields, "category", category),
     }
-    Ok(output)
+    format!("{checkbox}{}", fields.join(" | "))
+}
+
+fn set_agenda_field(fields: &mut Vec<String>, name: &str, value: &str) {
+    let description = fields.remove(0);
+    let is_field = |field: &String| {
+        field
+            .split_once(':')
+            .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+    };
+    let position = fields.iter().position(is_field).unwrap_or(fields.len());
+    fields.retain(|field| !is_field(field));
+    fields.insert(position, format!("{name}:{}", escape_agenda_field(value)));
+    fields.insert(0, description);
 }
 
 impl App {
-    fn read_agenda_text(&self, path: &PathBuf) -> Result<String> {
-        if let Some(idx) = self.editor.find_buffer_by_path(path)
-            && self.editor.buffers[idx].is_text_mode()
-        {
-            return Ok(self.editor.buffers[idx].text.to_string());
+    /// The agenda as it should be shown and edited: an open text buffer wins over
+    /// the file, unless the file has changed underneath it.
+    fn read_agenda_text(&mut self, path: &Path) -> Result<String> {
+        let Some(idx) = self
+            .editor
+            .find_buffer_by_path(path)
+            .filter(|idx| self.editor.buffers[*idx].is_text_mode())
+        else {
+            return Ok(fs::read_to_string(path)?);
+        };
+        self.reload_if_unmodified(idx);
+        let buffer = &self.editor.buffers[idx];
+        if buffer.dirty && changed_on_disk(path, buffer.disk.as_ref(), &buffer.text) {
+            return Err(anyhow!(
+                "it changed on disk and its buffer has unsaved edits; save or reload that buffer first"
+            ));
         }
-        Ok(fs::read_to_string(path)?)
+        Ok(buffer.text.to_string())
     }
 
-    fn write_agenda_text(&mut self, path: &PathBuf, text: String) -> Result<()> {
-        fs::write(path, &text)?;
+    fn write_agenda_text(&mut self, path: &Path, text: String) -> Result<()> {
+        write_file(path, text.as_bytes())?;
         if let Some(idx) = self.editor.find_buffer_by_path(path)
             && self.editor.buffers[idx].is_text_mode()
         {
-            self.editor.buffers[idx].replace_text(&text, false);
+            let contents = Rope::from_str(&text);
+            if let Some(disk) = DiskSnapshot::written(path, contents.clone()) {
+                self.set_buffer_to_disk(idx, disk, contents);
+            }
         }
         self.invalidate_project_search_cache();
         self.lsp.did_save(path, Some(text));
         Ok(())
+    }
+
+    /// Writes one change to the agenda file and returns the task's current line.
+    fn change_task(&mut self, task: &AgendaTask, change: &AgendaChange) -> Result<usize> {
+        let path = self
+            .current_agenda_state()
+            .map(|state| state.agenda_path.clone())
+            .ok_or_else(|| anyhow!("no agenda task is selected"))?;
+        let text = self.read_agenda_text(&path)?;
+        let line = locate_agenda_task(&text, task)
+            .ok_or_else(|| anyhow!("the task changed in {}; press g to refresh", path.display()))?;
+        self.write_agenda_text(&path, change_agenda_line(&text, line, change))?;
+        Ok(line)
     }
 
     pub(super) fn current_agenda_state(&self) -> Option<&AgendaState> {
@@ -610,12 +702,13 @@ impl App {
     }
 
     pub(super) fn agenda_categories_candidates(&self) -> Vec<Candidate> {
-        agenda_categories()
-            .iter()
+        self.user_config
+            .agenda_categories()
+            .into_iter()
             .map(|category| Candidate {
-                label: (*category).to_string(),
+                label: category.clone(),
                 annotation: "category".to_string(),
-                action: CandidateAction::Theme((*category).to_string()),
+                action: CandidateAction::Theme(category),
             })
             .collect()
     }
@@ -843,9 +936,10 @@ impl App {
             return;
         };
         if self.open_path(&agenda_path).is_ok() {
-            self.editor
-                .current_mut()
-                .set_cursor_line_col(task.source_line, 0);
+            let buffer = self.editor.current_mut();
+            let line =
+                locate_agenda_task(&buffer.text.to_string(), &task).unwrap_or(task.source_line);
+            buffer.set_cursor_line_col(line, 0);
             self.center_cursor_in_view();
             self.status = format!("Opened {} at task", agenda_path.display());
         }
@@ -880,28 +974,18 @@ impl App {
             self.status = "No agenda task selected".to_string();
             return;
         };
-        let Some(agenda_path) = self
-            .current_agenda_state()
-            .map(|state| state.agenda_path.clone())
-        else {
-            self.status = "No agenda task selected".to_string();
-            return;
+        let source_line = match self.change_task(&task, &AgendaChange::ToggleDone) {
+            Ok(line) => line,
+            Err(err) => {
+                self.status = format!("Task not updated: {err}");
+                return;
+            }
         };
-        let Ok(text) = self.read_agenda_text(&agenda_path) else {
-            self.status = format!("Failed to read {}", agenda_path.display());
-            return;
+        let updated = AgendaTask {
+            source_line,
+            done: !task.done,
+            ..task.clone()
         };
-        let mut updated = task.clone();
-        updated.done = !updated.done;
-        let Ok(next_text) = replace_line(&text, task.source_line, &serialize_agenda_task(&updated))
-        else {
-            self.status = "Failed to update agenda task".to_string();
-            return;
-        };
-        if let Err(err) = self.write_agenda_text(&agenda_path, next_text) {
-            self.status = format!("Failed to write {}: {err}", agenda_path.display());
-            return;
-        }
         let row_idx = self.editor.current().line_col().0;
         if let MajorMode::Agenda(state) = &mut self.editor.current_mut().major_mode {
             if let Some(AgendaRow::Task(current)) = state.rows.iter_mut().find(
@@ -1014,6 +1098,7 @@ impl App {
                 };
                 capture.due_date = value;
                 let selected_category = capture.category.clone();
+                self.reload_user_config();
                 self.focus = Focus::Minibuffer(MinibufferMode::AgendaCaptureCategory);
                 self.minibuffer.prompt = "agenda category ".to_string();
                 self.minibuffer.set_input(selected_category.clone());
@@ -1032,46 +1117,7 @@ impl App {
                     self.focus = Focus::Editor;
                     return;
                 };
-                let Some(path) = self
-                    .current_agenda_state()
-                    .map(|state| state.agenda_path.clone())
-                else {
-                    self.status = "No agenda task selected".to_string();
-                    self.focus = Focus::Editor;
-                    return;
-                };
-                let Ok(text) = self.read_agenda_text(&path) else {
-                    self.status = format!("Failed to read {}", path.display());
-                    self.focus = Focus::Editor;
-                    return;
-                };
-                let mut tasks = parse_agenda_tasks(&text);
-                let Some(task) = tasks
-                    .iter_mut()
-                    .find(|task| task.source_line == edit.source_line)
-                else {
-                    self.status = "Agenda task no longer exists".to_string();
-                    self.focus = Focus::Editor;
-                    return;
-                };
-                task.due_date = value;
-                let replacement = serialize_agenda_task(task);
-                let Ok(next_text) = replace_line(&text, edit.source_line, &replacement) else {
-                    self.status = "Failed to update agenda task".to_string();
-                    self.focus = Focus::Editor;
-                    return;
-                };
-                if let Err(err) = self.write_agenda_text(&path, next_text) {
-                    self.status = format!("Failed to write {}: {err}", path.display());
-                    self.focus = Focus::Editor;
-                    return;
-                }
-                self.pending_agenda = None;
-                if let Err(err) = self.open_agenda_summary(Some(edit.source_line), true) {
-                    self.status = format!("Failed to refresh agenda: {err}");
-                    return;
-                }
-                self.status = "Agenda task updated".to_string();
+                self.submit_agenda_change(&edit.task, &AgendaChange::DueDate(value));
             }
             _ => {
                 self.focus = Focus::Editor;
@@ -1129,10 +1175,10 @@ impl App {
         } else if category.is_empty() {
             Some(String::new())
         } else {
-            agenda_categories()
-                .iter()
+            self.user_config
+                .agenda_categories()
+                .into_iter()
                 .find(|item| item.eq_ignore_ascii_case(category))
-                .map(|item| (*item).to_string())
                 .or_else(|| {
                     self.minibuffer
                         .candidates
@@ -1230,7 +1276,7 @@ impl App {
             return;
         };
         self.pending_agenda = Some(PendingAgendaState::Edit(PendingAgendaEdit {
-            source_line: task.source_line,
+            task: task.clone(),
             kind: AgendaEditKind::Description,
         }));
         self.focus = Focus::Minibuffer(MinibufferMode::AgendaEditDescription);
@@ -1247,7 +1293,7 @@ impl App {
             return;
         };
         self.pending_agenda = Some(PendingAgendaState::Edit(PendingAgendaEdit {
-            source_line: task.source_line,
+            task: task.clone(),
             kind: AgendaEditKind::DueDate,
         }));
         let initial = task
@@ -1264,9 +1310,10 @@ impl App {
             return;
         };
         self.pending_agenda = Some(PendingAgendaState::Edit(PendingAgendaEdit {
-            source_line: task.source_line,
+            task: task.clone(),
             kind: AgendaEditKind::Category,
         }));
+        self.reload_user_config();
         self.focus = Focus::Minibuffer(MinibufferMode::AgendaEditCategory);
         self.minibuffer.prompt = "agenda category ".to_string();
         self.minibuffer.set_input(task.category);
@@ -1285,33 +1332,14 @@ impl App {
             self.status = "No agenda edit in progress".to_string();
             return;
         };
-        let Some(path) = self
-            .current_agenda_state()
-            .map(|state| state.agenda_path.clone())
-        else {
-            self.status = "No agenda task selected".to_string();
-            return;
-        };
-        let Ok(text) = self.read_agenda_text(&path) else {
-            self.status = format!("Failed to read {}", path.display());
-            return;
-        };
-        let mut tasks = parse_agenda_tasks(&text);
-        let Some(task) = tasks
-            .iter_mut()
-            .find(|task| task.source_line == edit.source_line)
-        else {
-            self.status = "Agenda task no longer exists".to_string();
-            return;
-        };
-        match edit.kind {
+        let change = match edit.kind {
             AgendaEditKind::Description => {
                 let description = self.minibuffer.input.trim();
                 if description.is_empty() {
                     self.status = "Task description is required".to_string();
                     return;
                 }
-                task.description = description.to_string();
+                AgendaChange::Description(description.to_string())
             }
             AgendaEditKind::DueDate => {
                 let due = self.minibuffer.input.trim();
@@ -1319,11 +1347,7 @@ impl App {
                     self.status = "Expected date in YYYY-MM-DD format".to_string();
                     return;
                 }
-                task.due_date = if due.is_empty() {
-                    None
-                } else {
-                    Some(due.to_string())
-                };
+                AgendaChange::DueDate((!due.is_empty()).then(|| due.to_string()))
             }
             AgendaEditKind::Category => {
                 let value = self.minibuffer.input.trim();
@@ -1335,10 +1359,10 @@ impl App {
                 } else if value.is_empty() {
                     Some(String::new())
                 } else {
-                    agenda_categories()
-                        .iter()
+                    self.user_config
+                        .agenda_categories()
+                        .into_iter()
                         .find(|item| item.eq_ignore_ascii_case(value))
-                        .map(|item| (*item).to_string())
                         .or_else(|| {
                             self.minibuffer
                                 .candidates
@@ -1350,27 +1374,25 @@ impl App {
                     self.status = "Choose a valid agenda category".to_string();
                     return;
                 };
-                task.category = next;
+                AgendaChange::Category(next)
             }
-        }
-        let replacement = serialize_agenda_task(task);
-        let Ok(next_text) = replace_line(&text, edit.source_line, &replacement) else {
-            self.status = "Failed to update agenda task".to_string();
-            return;
         };
-        if let Err(err) = self.write_agenda_text(&path, next_text) {
-            self.status = format!("Failed to write {}: {err}", path.display());
-            return;
-        }
+        self.submit_agenda_change(&edit.task, &change);
+    }
+
+    fn submit_agenda_change(&mut self, task: &AgendaTask, change: &AgendaChange) {
         self.pending_agenda = None;
+        self.focus = Focus::Editor;
         self.minibuffer.input.clear();
         self.minibuffer.candidates.clear();
         self.minibuffer.selected = 0;
-        if let Err(err) = self.open_agenda_summary(Some(edit.source_line), true) {
-            self.status = format!("Failed to refresh agenda: {err}");
-            return;
-        }
-        self.status = "Agenda task updated".to_string();
+        let updated = self
+            .change_task(task, change)
+            .and_then(|line| self.open_agenda_summary(Some(line), true));
+        self.status = match updated {
+            Ok(()) => "Agenda task updated".to_string(),
+            Err(err) => format!("Task not updated: {err}"),
+        };
     }
 }
 

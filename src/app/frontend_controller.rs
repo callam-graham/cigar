@@ -234,7 +234,10 @@ impl FrontendController for App {
                 self.request_quit();
                 Ok(())
             }
-            FrontendCommand::Save => self.save_current_buffer(),
+            FrontendCommand::Save => {
+                self.save_command();
+                Ok(())
+            }
             FrontendCommand::Undo => {
                 self.undo_edit();
                 Ok(())
